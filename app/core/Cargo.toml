@@ -18,6 +18,9 @@ thiserror = "2"
 unicode-normalization = "0.1"
 # Width and height from a picture's first bytes.
 imagesize = "0.15"
+emojis = "0.8"
+# The list of real domain endings, so that example.com is a link and notes.txt is not.
+psl = "2"
 keyring = { version = "3", features = ["windows-native"] }
 
 [dev-dependencies]

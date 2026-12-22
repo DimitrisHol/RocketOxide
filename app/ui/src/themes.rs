@@ -1,7 +1,7 @@
 //! Colour themes: Omarchy's files (MIT, see ../themes), how they become the toolkit's colours, and the list to pick from.
 
 use crate::settings::Settings;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -36,6 +36,49 @@ fn name(choice: Choice) -> String {
 
 fn saved(cx: &App) -> Choice {
     Settings::get("theme", cx).and_then(find)
+}
+
+fn is_light(i: usize) -> bool {
+    FILES[i].1.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| k.trim() == "mode" && v.trim() == "\"light\"")
+}
+
+fn favourites(cx: &App) -> Vec<usize> {
+    Settings::get("favourite_themes", cx).unwrap_or("").split(',').filter_map(|s| find(s.trim())).collect()
+}
+
+/// One line of the list. A favourite is there twice: at the top, and in its own section.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Line {
+    Title(&'static str),
+    Theme { choice: Choice, on_top: bool },
+}
+
+fn lines(typed: &str, favourites: &[usize]) -> Vec<Line> {
+    let fits = |c: Choice| name(c).to_lowercase().contains(typed);
+    let mut out = vec![];
+    if fits(None) {
+        out.push(Line::Theme { choice: None, on_top: false });
+    }
+    let sections: [(&str, bool, &dyn Fn(usize) -> bool); 3] = [
+        ("Favourites", true, &|i| favourites.contains(&i)),
+        ("Light themes", false, &is_light),
+        ("Dark themes", false, &|i| !is_light(i)),
+    ];
+    for (title, on_top, belongs) in sections {
+        let themes: Vec<_> = (0..FILES.len()).filter(|i| belongs(*i) && fits(Some(*i))).map(|i| Line::Theme { choice: Some(i), on_top }).collect();
+        if !themes.is_empty() {
+            out.push(Line::Title(title));
+            out.extend(themes);
+        }
+    }
+    out
+}
+
+/// Where `line` is now. If it is gone, the same theme elsewhere, or else the first theme.
+fn place(shown: &[Line], line: Option<Line>) -> usize {
+    let theme = |l: &Line| match l { Line::Theme { choice, .. } => Some(*choice), _ => None };
+    let same = line.and_then(|line| shown.iter().position(|l| *l == line).or_else(|| shown.iter().position(|l| theme(l) == theme(&line))));
+    same.or_else(|| shown.iter().position(|l| theme(l).is_some())).unwrap_or(0)
 }
 
 // ---- colours
@@ -260,7 +303,7 @@ pub fn apply_saved(window: &mut Window, cx: &mut App) {
 
 // ---- the list to pick from
 
-actions!(rocketoxide, [PickTheme, NextTheme, PreviousTheme, CancelThemes]);
+actions!(rocketoxide, [PickTheme, NextTheme, PreviousTheme, FavouriteTheme, CancelThemes]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -268,13 +311,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CancelThemes, Some("Themes > Input")),
         KeyBinding::new("down", NextTheme, Some("Themes > Input")),
         KeyBinding::new("up", PreviousTheme, Some("Themes > Input")),
+        KeyBinding::new("ctrl-f", FavouriteTheme, Some("Themes > Input")),
     ]);
 }
 
 struct Open {
     /// What to go back to.
     was: Choice,
-    shown: Vec<Choice>,
+    shown: Vec<Line>,
+    /// The line the keys have reached.
     chosen: usize,
     focus_before: Option<FocusHandle>,
 }
@@ -288,6 +333,15 @@ pub struct Picker {
 }
 
 const LINE: f32 = 30.;
+
+impl Open {
+    fn choice(&self) -> Option<Choice> {
+        match self.shown.get(self.chosen) {
+            Some(Line::Theme { choice, .. }) => Some(*choice),
+            _ => None,
+        }
+    }
+}
 
 impl Picker {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -321,8 +375,8 @@ impl Picker {
             return;
         }
         let was = saved(cx);
-        let shown: Vec<Choice> = std::iter::once(None).chain((0..FILES.len()).map(Some)).collect();
-        let chosen = shown.iter().position(|c| *c == was).unwrap_or(0);
+        let shown = lines("", &favourites(cx));
+        let chosen = place(&shown, Some(Line::Theme { choice: was, on_top: true }));
         self.open = Some(Open { was, shown, chosen, focus_before: window.focused(cx) });
         self.filter.update(cx, |f, cx| {
             f.set_value("", window, cx);
@@ -335,31 +389,48 @@ impl Picker {
     /// Shows the theme on the line the keys have reached.
     fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
-        if let Some(choice) = open.shown.get(open.chosen) {
+        if let Some(choice) = open.choice() {
             self.scroll.scroll_to_item(open.chosen, ScrollStrategy::Center);
-            apply(*choice, window, cx);
+            apply(choice, window, cx);
         }
         cx.notify();
     }
 
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.open else { return };
-        open.chosen = (open.chosen as isize + by).clamp(0, open.shown.len().max(1) as isize - 1) as usize;
-        self.preview(window, cx);
+        let mut next = open.chosen;
+        while let Some(line) = next.checked_add_signed(by).and_then(|i| { next = i; open.shown.get(i) }) {
+            if matches!(line, Line::Theme { .. }) {
+                open.chosen = next;
+                return self.preview(window, cx);
+            }
+        }
     }
 
     fn narrow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.filter.read(cx).value().to_lowercase();
-        let Some(open) = &mut self.open else { return };
-        let before = open.shown.get(open.chosen).copied();
-        open.shown = std::iter::once(None).chain((0..FILES.len()).map(Some))
-            .filter(|c| name(*c).to_lowercase().contains(typed.trim())).collect();
-        open.chosen = open.shown.iter().position(|c| Some(*c) == before).unwrap_or(0);
+        self.list_again(cx);
         self.preview(window, cx);
     }
 
+    fn list_again(&mut self, cx: &mut Context<Self>) {
+        let shown = lines(self.filter.read(cx).value().to_lowercase().trim(), &favourites(cx));
+        let Some(open) = &mut self.open else { return };
+        open.chosen = place(&shown, open.shown.get(open.chosen).copied());
+        open.shown = shown;
+        self.scroll.scroll_to_item(open.chosen, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    /// Adds a theme to the favourites, or takes it out. The theme being tried stays the same.
+    fn favourite(&mut self, theme: usize, cx: &mut Context<Self>) {
+        let mut list = favourites(cx);
+        if list.contains(&theme) { list.retain(|i| *i != theme) } else { list.push(theme) }
+        Settings::set("favourite_themes", &list.iter().map(|i| FILES[*i].0).collect::<Vec<_>>().join(","), cx);
+        self.list_again(cx);
+    }
+
     fn keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(choice) = self.open.as_ref().and_then(|o| o.shown.get(o.chosen).copied()) else { return };
+        let Some(choice) = self.open.as_ref().and_then(Open::choice) else { return };
         Settings::set("theme", choice.map_or("windows", |i| FILES[i].0), cx);
         apply(choice, window, cx);
         self.close(window, cx);
@@ -381,11 +452,18 @@ impl Picker {
 
     fn draw_line(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
-        let Some((open, choice)) = self.open.as_ref().and_then(|o| Some((o, *o.shown.get(i)?))) else { return div().into_any_element() };
+        let Some((open, line)) = self.open.as_ref().and_then(|o| Some((o, *o.shown.get(i)?))) else { return div().into_any_element() };
+        let (choice, on_top) = match line {
+            Line::Theme { choice, on_top } => (choice, on_top),
+            Line::Title(title) => return div().relative().h(px(LINE)).w_full().px_4().flex().items_end().pb_1()
+                .when(i > 0, |d| d.child(div().absolute().top(px(5.)).left_2().right_2().h(px(1.)).bg(t.border)))
+                .child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(title)).into_any_element(),
+        };
+        let favourite = choice.is_some_and(|c| favourites(cx).contains(&c));
         let colours = choice.map(|c| Palette::new(FILES[c].1).swatches());
-        let row = h_flex().id(SharedString::from(format!("theme-{}", choice.map_or("windows", |c| FILES[c].0))))
+        let row = h_flex().id(SharedString::from(format!("{}-{}", if on_top { "favourite" } else { "theme" }, choice.map_or("windows", |c| FILES[c].0))))
             .role(Role::Button).aria_label(name(choice))
-            .h(px(LINE)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+            .group("theme").h(px(LINE)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(i == open.chosen, |d| d.bg(t.list_active)).when(i != open.chosen, |d| d.hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(open) = &mut this.open {
@@ -395,6 +473,13 @@ impl Picker {
             }))
             .child(div().w(px(16.)).flex_none().when(choice == open.was, |d| d.child(Icon::new(IconName::Check).small())))
             .child(div().flex_1().min_w_0().truncate().child(name(choice)))
+            .when_some(choice, |d, c| d.child(div().when(!favourite && i != open.chosen, |d| d.invisible().group_hover("theme", |d| d.visible()))
+                .child(Button::new("star").ghost().xsmall().tooltip(if favourite { "Remove from favourites (Ctrl+F)" } else { "Add to favourites (Ctrl+F)" })
+                    .icon(Icon::new(IconName::Star).text_color(if favourite { t.warning } else { t.muted_foreground }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation(); // a click on the line itself picks the theme
+                        this.favourite(c, cx);
+                    })))))
             .children(colours.into_iter().flatten().map(|c| div().size(px(12.)).flex_none().rounded_sm().border_1().border_color(t.input).bg(rgb(c.number()))));
         div().w_full().px_2().child(row.test_support()).into_any_element()
     }
@@ -404,18 +489,20 @@ impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().absolute() };
         let t = cx.theme();
-        let height = (open.shown.len() as f32 * LINE).min(f32::from(window.viewport_size().height) - 110.);
+        let height = (open.shown.len() as f32 * LINE).min(f32::from(window.viewport_size().height) - 135.);
         let lines = uniform_list("themes", open.shown.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(i, cx)).collect::<Vec<_>>()))
             .track_scroll(&self.scroll).h(px(height));
         let panel = v_flex().w(px(320.)).py_2().gap_1().rounded_lg().border_1().border_color(t.input).shadow_lg()
             .bg(t.sidebar).text_color(t.foreground).occlude()
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.cancel(window, cx)))
             .child(div().px_2().child(Input::new(&self.filter).id("theme-filter").small().aria_label("Filter themes")))
-            .child(lines);
+            .child(lines)
+            .child(div().px_4().text_xs().text_color(t.muted_foreground).child(if open.shown.is_empty() { "No theme has that name" } else { "Enter: use   Ctrl+F: favourite   Esc: cancel" }));
         // Off to the right, so that the chat list and the messages show the theme being tried.
         div().absolute().top_0().left_0().size_full().flex().items_start().justify_end().p_4().occlude().key_context("Themes")
             .on_action(cx.listener(|this, _: &NextTheme, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTheme, window, cx| this.step(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &FavouriteTheme, _, cx| if let Some(theme) = this.open.as_ref().and_then(Open::choice).flatten() { this.favourite(theme, cx) }))
             .on_action(cx.listener(|this, _: &CancelThemes, window, cx| this.cancel(window, cx)))
             .child(panel)
     }
@@ -483,6 +570,24 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn favourites_come_first_and_stay_in_their_section() {
+        let (nord, white) = (find("nord").unwrap(), find("white").unwrap());
+        let all = lines("", &[nord, white]);
+        let titles: Vec<_> = all.iter().enumerate().filter_map(|(i, l)| match l { Line::Title(t) => Some((i, *t)), _ => None }).collect();
+        assert_eq!(titles, [(1, "Favourites"), (4, "Light themes"), (10, "Dark themes")]);
+        assert_eq!(all.len(), 1 + 3 + 2 + FILES.len());
+        for (i, (_, file)) in FILES.iter().enumerate() {
+            assert_eq!(is_light(i), !Palette::new(file).dark);
+        }
+        assert_eq!(lines("nord", &[]), [Line::Title("Dark themes"), Line::Theme { choice: Some(nord), on_top: false }]);
+        // Taken out of the favourites, the same theme stays chosen, further down.
+        let at = place(&lines("", &[white]), Some(Line::Theme { choice: Some(nord), on_top: true }));
+        assert_eq!(lines("", &[white])[at], Line::Theme { choice: Some(nord), on_top: false });
+        assert_eq!(place(&lines("nord", &[]), None), 1, "never a title");
+        assert!(lines("no such theme", &[]).is_empty());
     }
 
     #[test]

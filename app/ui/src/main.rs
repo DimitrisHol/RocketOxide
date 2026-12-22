@@ -3,6 +3,7 @@
 mod format;
 mod rows;
 mod settings;
+mod taskbar;
 mod window;
 
 use gpui_kit::component::Theme;
@@ -20,13 +21,16 @@ fn data_folder() -> PathBuf {
 
 fn main() {
     let settings = settings::Settings::load(&data_folder());
-    let config = Config { data: data_folder(), remember: std::env::var_os("RO_FORGET_LOGIN").is_none() };
+    // Set in settings.txt, or for one start only with --read-only.
+    let read_only = settings.read_only() || std::env::args().any(|a| a == "--read-only");
+    let config = Config { data: data_folder(), remember: std::env::var_os("RO_FORGET_LOGIN").is_none(), read_only };
     let database = config.database();
     let started = engine::start(config).and_then(|(handle, events)| Ok((handle, events, Store::open(&database)?, Store::open(&database)?)));
 
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(settings);
+        cx.set_app_identity("RocketOxide", "RocketOxide");
         window::bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
@@ -39,7 +43,7 @@ fn main() {
         match started {
             Ok((engine, events, store, search)) => gpui_kit::open_window(options, cx, move |window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
-                cx.new(|cx| window::ChatWindow::new(engine, events, store, search, window, cx))
+                cx.new(|cx| window::ChatWindow::new(engine, events, store, search, read_only, window, cx))
             }).detach_and_log_err(cx),
             Err(e) => {
                 let why = SharedString::from(e.to_string());

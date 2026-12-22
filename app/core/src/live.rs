@@ -1,10 +1,12 @@
-//! The one live connection. The server sends every new message, change and status over it.
+//! The one live connection. The server sends every new message, change and status over it,
+//! and it carries what the user changes: messages sent, and chats marked as read or unread.
 
 use crate::api::{Session, check_server};
-use crate::gate::{Gate, backoff};
-use crate::model::{Message, RoomInfo, Status, Subscription};
+use crate::gate::{Gate, Outcome, Write, backoff};
+use crate::model::{Message, Notification, RoomInfo, Status, Subscription};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -23,7 +25,18 @@ pub enum Live {
     ChatGone(String),
     Room(RoomInfo),
     Status(String, Status),
+    Notification(Notification),
+    /// The answer to `Ask::Write` with this key.
+    Written { key: u32, result: Result<Value, String> },
 }
+
+pub enum Ask {
+    /// The chat on screen, whose deletions we follow.
+    Open(Option<String>),
+    Write { key: u32, what: Write, params: Value },
+}
+
+pub const DROPPED: &str = "The connection dropped, so this may not have been sent.";
 
 /// How long a chat must stay open before we ask for its deletions, so quick switching stays free.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -35,13 +48,13 @@ enum End {
     Closed,
 }
 
-/// Runs until the session ends or the app closes `watch`, the channel that names the open chat.
-pub async fn run(session: Session, gate: Arc<Gate>, mut watch: UnboundedReceiver<Option<String>>, out: UnboundedSender<Live>) {
+/// Runs until the session ends or the app closes `asks`.
+pub async fn run(session: Session, gate: Arc<Gate>, mut asks: UnboundedReceiver<Ask>, out: UnboundedSender<Live>) {
     let mut open: Option<String> = None;
     let mut attempt = 0;
     loop {
         let started = Instant::now();
-        match connection(&session, &gate, &mut watch, &mut open, &out).await {
+        match connection(&session, &gate, &mut asks, &mut open, &out).await {
             End::Closed => return,
             End::LoggedOut => {
                 let _ = out.send(Live::LoggedOut);
@@ -60,13 +73,17 @@ pub async fn run(session: Session, gate: Arc<Gate>, mut watch: UnboundedReceiver
         loop {
             tokio::select! {
                 _ = sleep_until(end) => break,
-                w = watch.recv() => match w { Some(rid) => open = rid, None => return },
+                a = asks.recv() => match a {
+                    Some(Ask::Open(rid)) => open = rid,
+                    Some(Ask::Write { key, .. }) => { let _ = out.send(Live::Written { key, result: Err(DROPPED.into()) }); }
+                    None => return,
+                },
             }
         }
     }
 }
 
-async fn connection(s: &Session, gate: &Gate, watch: &mut UnboundedReceiver<Option<String>>, open: &mut Option<String>, out: &UnboundedSender<Live>) -> End {
+async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>, open: &mut Option<String>, out: &UnboundedSender<Live>) -> End {
     let Ok(mut url) = check_server(&s.server) else { return End::LoggedOut };
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     if url.set_scheme(scheme).is_err() {
@@ -87,7 +104,8 @@ async fn connection(s: &Session, gate: &Gate, watch: &mut UnboundedReceiver<Opti
     let subscribe = |id: &str, name: &str, param: String| json!({"msg": "sub", "id": id, "name": name, "params": [param, false]});
     send!(json!({"msg": "connect", "version": "1", "support": ["1"]}));
 
-    let mut waiting_for = 4;
+    let mut waiting_for = 5;
+    let mut writing: HashMap<u32, (Write, Instant)> = HashMap::new();
     let ready_by = started + Duration::from_secs(30);
     let (mut last_heard, mut pinged) = (Instant::now(), false);
     // The chat whose deletions we follow, and when to switch to another one.
@@ -98,11 +116,16 @@ async fn connection(s: &Session, gate: &Gate, watch: &mut UnboundedReceiver<Opti
         let ready = waiting_for == 0;
         let quiet_at = if ready { last_heard + if pinged { QUIET * 2 } else { QUIET } } else { ready_by };
         tokio::select! {
-            w = watch.recv() => match w {
+            a = asks.recv() => match a {
                 None => return End::Closed,
-                Some(rid) => {
+                Some(Ask::Open(rid)) => {
                     *open = rid;
                     switch_at = Some(Instant::now() + SETTLE);
+                }
+                Some(Ask::Write { key, .. }) if !ready => if out.send(Live::Written { key, result: Err(DROPPED.into()) }).is_err() { return End::Closed; },
+                Some(Ask::Write { key, what, params }) => {
+                    writing.insert(key, (what, Instant::now()));
+                    send!(json!({"msg": "method", "id": format!("w{key}"), "method": what.method(), "params": params}));
                 }
             },
             _ = sleep_until(switch_at.unwrap_or(started)), if ready && switch_at.is_some() => {
@@ -147,7 +170,14 @@ async fn connection(s: &Session, gate: &Gate, watch: &mut UnboundedReceiver<Opti
                         send!(subscribe("chats", "stream-notify-user", format!("{}/subscriptions-changed", s.uid)));
                         send!(subscribe("rooms", "stream-notify-user", format!("{}/rooms-changed", s.uid)));
                         send!(subscribe("status", "stream-notify-logged", "user-status".into()));
+                        send!(subscribe("notifications", "stream-notify-user", format!("{}/notification", s.uid)));
                     }
+                    "result" => if let Some((key, (what, sent))) = v["id"].as_str().and_then(|id| id.strip_prefix('w')?.parse().ok()).and_then(|k| writing.remove_entry(&k)) {
+                        let result = written(&v);
+                        gate.note(what.method(), if result.is_ok() { "answered" } else { "refused" }, sent.elapsed(), text.len());
+                        gate.report(outcome(&v));
+                        if out.send(Live::Written { key, result }).is_err() { return End::Closed; }
+                    },
                     "ready" => {
                         let ours = v["subs"].as_array().into_iter().flatten().filter(|id| !id.as_str().unwrap_or("").starts_with("del")).count();
                         if waiting_for > 0 && ours > 0 {
@@ -172,6 +202,28 @@ async fn connection(s: &Session, gate: &Gate, watch: &mut UnboundedReceiver<Opti
     }
 }
 
+/// What the server says about a change, in words for the user.
+fn written(v: &Value) -> Result<Value, String> {
+    let e = &v["error"];
+    if e.is_null() {
+        return Ok(v["result"].clone());
+    }
+    Err(match e["error"].as_str().unwrap_or("") {
+        "too-many-requests" => "The server asked us to slow down.".into(),
+        "error-not-allowed" => "You are not allowed to do this here.".into(),
+        "error-message-size-exceeded" => "This message is too long for the server.".into(),
+        _ => match e["reason"].as_str() {
+            Some(r) if !r.is_empty() => format!("The server said no: {r}"),
+            _ => "The server had a problem.".into(),
+        },
+    })
+}
+
+fn outcome(v: &Value) -> Outcome {
+    let e = &v["error"]["error"];
+    if e == "too-many-requests" { Outcome::TooMany(None) } else if e.as_i64() == Some(500) { Outcome::ServerTrouble } else { Outcome::Fine }
+}
+
 fn event(v: &Value) -> Option<Live> {
     let args = &v["fields"]["args"];
     let name = v["fields"]["eventName"].as_str().unwrap_or("");
@@ -181,6 +233,7 @@ fn event(v: &Value) -> Option<Live> {
         "stream-notify-user" if name.ends_with("/subscriptions-changed") => {
             if args[0] == "removed" { Some(Live::ChatGone(args[1]["rid"].as_str()?.to_owned())) } else { Subscription::parse(&args[1]).map(Live::Chat) }
         }
+        "stream-notify-user" if name.ends_with("/notification") => Notification::parse(&args[0]).map(Live::Notification),
         "stream-notify-user" if name.ends_with("/rooms-changed") && args[0] != "removed" => RoomInfo::parse(&args[1]).map(Live::Room),
         "stream-notify-logged" if name == "user-status" => {
             let u = if args[0].is_array() { &args[0] } else { args };

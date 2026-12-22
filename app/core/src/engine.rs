@@ -2,14 +2,16 @@
 //! The window never waits for it. It reads the same database directly.
 
 use crate::api::{Api, Error, Lists, Session, history_call};
-use crate::gate::{Gate, Who};
-use crate::live::{self, Live};
-use crate::model::{Message, RoomInfo, Status};
-use crate::store::{Room, Store};
+use crate::gate::{Gate, Who, Write};
+use crate::live::{self, Ask, DROPPED, Live};
+use crate::model::{Message, Notification, RoomInfo, Status};
+use crate::store::{Marks, Outgoing, Room, Store};
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
-use std::collections::HashSet;
+use rand::Rng;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,6 +24,8 @@ pub struct Config {
     pub data: PathBuf,
     /// Keep the login in Windows Credential Manager.
     pub remember: bool,
+    /// Never send, and never mark anything on the server.
+    pub read_only: bool,
 }
 
 impl Config {
@@ -35,6 +39,14 @@ pub enum Command {
     Open(Option<String>),
     /// The user scrolled past the oldest stored message.
     Older(String),
+    Send { rid: String, body: String },
+    /// Send a failed message once more. It keeps its id, so the server can't store it twice.
+    Retry(String),
+    Discard(String),
+    Draft { rid: String, body: String },
+    Read(String),
+    /// Mark as unread: from this message on, or only the chat itself.
+    Unread { rid: String, from: Option<String> },
     /// The user pressed "try again" after the app stopped itself.
     Resume,
     Logout,
@@ -51,6 +63,9 @@ pub enum Event {
     Rooms,
     Messages(String),
     Statuses(Vec<(String, Status)>),
+    Notification(Notification),
+    /// Something the user asked for did not work.
+    Refused(String),
     /// A page is on its way. `wait` is how long the app holds back first, to go easy on the server.
     Loading { rid: String, wait: Duration },
     Loaded { rid: String, error: Option<String> },
@@ -80,9 +95,10 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
         let _lock = lock;
         let gate = Arc::new(Gate::new(Some(config.data.join("requests.log"))));
         let engine = Engine {
-            store, api: Api::new(gate.clone()), gate, events, remember: config.remember, session: None, live: None, connected: false, synced: false,
+            store, api: Api::new(gate.clone()), gate, events, remember: config.remember, read_only: config.read_only, session: None, live: None, connected: false, synced: false,
             syncing: false, cursor: None, open: None, opened_at: Instant::now(), current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
+            marks: VecDeque::new(), writing: HashMap::new(), written: 0,
         };
         let local = tokio::task::LocalSet::new();
         if let Err(e) = local.block_on(&runtime, engine.run(commands)) {
@@ -109,8 +125,24 @@ struct PageJob {
     abort: AbortHandle,
 }
 
+/// A change we asked for. `before` puts the chat's marks back if the server refuses.
+enum Change {
+    Send { id: String },
+    Mark { rid: String, before: Marks, what: Write },
+}
+
+struct Mark {
+    rid: String,
+    before: Marks,
+    what: Write,
+    params: Value,
+}
+
+/// How long the server may take to answer a change.
+const ANSWER: Duration = Duration::from_secs(15);
+
 struct LiveLink {
-    watch: UnboundedSender<Option<String>>,
+    asks: UnboundedSender<Ask>,
     events: UnboundedReceiver<Live>,
 }
 
@@ -120,6 +152,7 @@ struct Engine {
     gate: Arc<Gate>,
     events: UnboundedSender<Event>,
     remember: bool,
+    read_only: bool,
     session: Option<Session>,
     live: Option<LiveLink>,
     connected: bool,
@@ -141,6 +174,10 @@ struct Engine {
     /// Goes up whenever the live connection drops. A newest page from before that may have a gap after it.
     epoch: u32,
     progress: (usize, usize),
+    /// Read and unread marks that wait for their turn.
+    marks: VecDeque<Mark>,
+    writing: HashMap<u32, (Change, Instant)>,
+    written: u32,
 }
 
 const SERVICE: &str = "RocketOxide";
@@ -153,6 +190,7 @@ type Stored = rusqlite::Result<()>;
 
 impl Engine {
     async fn run(mut self, mut commands: UnboundedReceiver<Command>) -> Stored {
+        self.store.fail_outgoing("The app was closed before the server confirmed this.")?;
         self.restore()?;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -194,10 +232,10 @@ impl Engine {
     }
 
     fn begin(&mut self, s: Session) {
-        let (watch, watched) = unbounded_channel();
+        let (asks, asked) = unbounded_channel();
         let (out, events) = unbounded_channel();
-        tokio::task::spawn_local(live::run(s.clone(), self.gate.clone(), watched, out));
-        self.live = Some(LiveLink { watch, events });
+        tokio::task::spawn_local(live::run(s.clone(), self.gate.clone(), asked, out));
+        self.live = Some(LiveLink { asks, events });
         self.tell(Event::LoggedIn { username: s.username.clone(), server: s.server.clone() });
         self.tell(Event::Rooms);
         self.tell(Event::Connecting);
@@ -208,6 +246,7 @@ impl Engine {
     fn end(&mut self, reason: Option<String>, forget: bool) -> Stored {
         self.generation += 1;
         self.disconnect();
+        self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
         self.pages.clear();
         self.cursor = None;
@@ -265,10 +304,32 @@ impl Engine {
                     self.refused.remove(rid);
                 }
                 if let Some(l) = &self.live {
-                    let _ = l.watch.send(rid.clone());
+                    let _ = l.asks.send(Ask::Open(rid.clone()));
                 }
                 self.open = rid;
             }
+            Command::Draft { rid, body } => self.store.set_draft(&rid, &body)?,
+            Command::Discard(id) => if let Some(m) = self.store.outgoing(&id)? {
+                self.store.discard_outgoing(&id)?;
+                self.tell(Event::Messages(m.rid));
+            },
+            Command::Send { .. } | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { rid, body } => {
+                let body = body.trim_end();
+                if !body.trim().is_empty() {
+                    self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send() })?;
+                    self.tell(Event::Messages(rid));
+                }
+            }
+            Command::Retry(id) => if let Some(m) = self.store.outgoing(&id)?.filter(|m| m.error.is_some()) {
+                self.store.set_outgoing(&id, self.cannot_send().as_deref())?;
+                self.tell(Event::Messages(m.rid));
+            },
+            Command::Read(rid) => self.mark(rid, Write::Read, |_| (0, 0, false), |rid| json!([rid]))?,
+            Command::Unread { rid, from } => self.mark(rid, Write::Unread, |(unread, mentions, _)| (unread, mentions, true), |rid| match from {
+                Some(id) => json!([{"_id": id}]),
+                None => json!([null, rid]),
+            })?,
             Command::Older(rid) => {
                 if let Some(c) = self.store.room(&rid)?.and_then(|r| r.coverage) {
                     if self.synced && c.has_older {
@@ -295,6 +356,98 @@ impl Engine {
     }
 
     // ---- answers
+
+    /// Why a message can't leave right now, if it can't.
+    fn cannot_send(&self) -> Option<String> {
+        self.gate.stopped().or((!self.connected).then(|| "You were offline, so this was not sent.".to_owned()))
+    }
+
+    /// Marks a chat here at once, and then on the server.
+    fn mark(&mut self, rid: String, what: Write, change: impl FnOnce(Marks) -> Marks, params: impl FnOnce(&str) -> Value) -> Stored {
+        let Some(before) = self.store.room(&rid)?.map(|r| (r.unread, r.mentions, r.alert)) else { return Ok(()) };
+        if self.cannot_send().is_some() || self.marks.iter().any(|m| m.rid == rid && m.what == what) {
+            return Ok(());
+        }
+        self.store.mark(&rid, change(before))?;
+        self.tell(Event::Rooms);
+        let params = params(&rid);
+        self.marks.push_back(Mark { rid, before, what, params });
+        Ok(())
+    }
+
+    fn ask(&mut self, change: Change, what: Write, params: Value) {
+        self.written += 1;
+        if let Some(l) = &self.live {
+            let _ = l.asks.send(Ask::Write { key: self.written, what, params });
+        }
+        self.writing.insert(self.written, (change, Instant::now()));
+    }
+
+    /// The server's answer to a change, or why there is none.
+    fn answered(&mut self, change: Change, result: Result<Value, String>) -> Stored {
+        match change {
+            Change::Send { id } => {
+                // It may have come back as a live message already.
+                let Some(m) = self.store.outgoing(&id)? else { return Ok(()) };
+                // For some refusals the server reports no error and returns nothing.
+                match result.map(|v| Message::parse(&v).filter(|sent| sent.id == id)) {
+                    Ok(Some(sent)) => {
+                        self.store.save_live(&sent, self.current.contains(&sent.rid))?;
+                        self.tell(Event::Rooms);
+                    }
+                    Ok(None) => self.store.set_outgoing(&id, Some(if m.body.len() > 5000 { "The server did not accept this message. It may be too long." } else { "The server did not accept this message." }))?,
+                    Err(why) => self.store.set_outgoing(&id, Some(&why))?,
+                }
+                self.tell(Event::Messages(m.rid));
+            }
+            Change::Mark { rid, before, what } => if let Err(why) = result {
+                self.store.mark(&rid, before)?;
+                self.tell(Event::Rooms);
+                if what == Write::Unread {
+                    self.tell(Event::Refused(format!("Not marked as unread. {why}")));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Nothing that was on its way when the connection dropped is sent again by itself.
+    fn give_up(&mut self, why: &str) -> Stored {
+        for (_, (change, _)) in std::mem::take(&mut self.writing) {
+            self.answered(change, Err(why.to_owned()))?;
+        }
+        for m in std::mem::take(&mut self.marks) {
+            self.answered(Change::Mark { rid: m.rid, before: m.before, what: m.what }, Err(why.to_owned()))?;
+        }
+        while let Some(m) = self.store.next_outgoing()? {
+            self.store.set_outgoing(&m.id, Some(why))?;
+            self.tell(Event::Messages(m.rid));
+        }
+        Ok(())
+    }
+
+    fn write(&mut self) -> Stored {
+        let late: Vec<u32> = self.writing.iter().filter(|(_, (_, at))| at.elapsed() > ANSWER).map(|(k, _)| *k).collect();
+        for key in late {
+            if let Some((change, _)) = self.writing.remove(&key) {
+                self.answered(change, Err("The server did not answer, so this may not have been sent.".into()))?;
+            }
+        }
+        // One message at a time, so they arrive in the order they were written.
+        if !self.writing.values().any(|(c, _)| matches!(c, Change::Send { .. })) {
+            if let Some(m) = self.store.next_outgoing()? {
+                if self.gate.may_write(Write::Send) {
+                    self.ask(Change::Send { id: m.id.clone() }, Write::Send, json!([{"_id": m.id, "rid": m.rid, "msg": m.body}]));
+                }
+            }
+        }
+        if self.marks.front().is_some_and(|m| self.gate.may_write(m.what)) {
+            if let Some(m) = self.marks.pop_front() {
+                self.ask(Change::Mark { rid: m.rid, before: m.before, what: m.what }, m.what, m.params);
+            }
+        }
+        Ok(())
+    }
 
     fn finished(&mut self, done: Done) -> Stored {
         match done {
@@ -392,7 +545,7 @@ impl Engine {
             Live::Ready => {
                 self.connected = true;
                 if let (Some(l), Some(rid)) = (&self.live, &self.open) {
-                    let _ = l.watch.send(Some(rid.clone()));
+                    let _ = l.asks.send(Ask::Open(Some(rid.clone())));
                 }
                 if let Some(s) = self.session.clone() {
                     let api = self.api.clone();
@@ -401,6 +554,7 @@ impl Engine {
             }
             Live::Lost { retry_in } => {
                 self.disconnect();
+                self.give_up(DROPPED)?;
                 self.tell(Event::Offline { retry_in });
             }
             Live::LoggedOut => self.end(Some(Error::LoggedOut.to_string()), false)?,
@@ -438,6 +592,10 @@ impl Engine {
                 self.store.save_rooms(&[RoomInfo { last_message: None, ..r }], &me)?;
                 self.tell(Event::Rooms);
             }
+            Live::Notification(n) => self.tell(Event::Notification(n)),
+            Live::Written { key, result } => if let Some((change, _)) = self.writing.remove(&key) {
+                self.answered(change, result)?;
+            },
             Live::Status(uid, status) => self.tell(Event::Statuses(vec![(uid, status)])),
         }
         Ok(())
@@ -447,7 +605,10 @@ impl Engine {
 
     fn pump(&mut self) -> Stored {
         let Some(s) = self.session.clone() else { return Ok(()) };
-        if !self.connected || self.gate.stopped().is_some() {
+        if let Some(why) = self.gate.stopped() {
+            return self.give_up(&why);
+        }
+        if !self.connected {
             return Ok(());
         }
         if !self.synced {
@@ -458,6 +619,7 @@ impl Engine {
             }
             return Ok(());
         }
+        self.write()?;
         // The chat on screen comes first.
         if let Some(rid) = self.open.clone() {
             if !self.current.contains(&rid) && !self.refused.contains(&rid) {
@@ -513,6 +675,13 @@ impl Engine {
         });
         Ok(())
     }
+}
+
+/// 17 characters, like the ones Rocket.Chat's own clients make.
+fn new_id() -> String {
+    const LETTERS: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz";
+    let mut rng = rand::rng();
+    (0..17).map(|_| LETTERS[rng.random_range(0..LETTERS.len())] as char).collect()
 }
 
 fn credential(server: &str, uid: &str) -> keyring::Result<keyring::Entry> {

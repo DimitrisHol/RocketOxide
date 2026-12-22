@@ -45,6 +45,20 @@ pub struct Hit {
     pub kind: RoomKind,
 }
 
+/// A message of ours that the server has not confirmed. Without an error it is on its way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outgoing {
+    pub id: String,
+    pub rid: String,
+    pub body: String,
+    /// When it was written, in milliseconds since 1970.
+    pub made: i64,
+    pub error: Option<String>,
+}
+
+/// How a chat is marked: unread messages, mentions, and whether anything at all is new.
+pub type Marks = (i64, i64, bool);
+
 pub struct Store {
     db: Connection,
 }
@@ -62,6 +76,8 @@ CREATE TABLE IF NOT EXISTS message(
   n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
   body TEXT NOT NULL, system TEXT, edited INTEGER NOT NULL, in_thread INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
+CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS draft(rid TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS message_text USING fts5(
   body, content='', contentless_delete=1, detail=none, prefix='2 3 4 5 6 7', tokenize='unicode61');
 ";
@@ -108,7 +124,7 @@ impl Store {
 
     /// Forgets everything, for logging out or switching to another account.
     pub fn clear(&mut self) -> Result<()> {
-        self.db.execute_batch("BEGIN; DELETE FROM message; DELETE FROM room; DELETE FROM meta;
+        self.db.execute_batch("BEGIN; DELETE FROM message; DELETE FROM room; DELETE FROM meta; DELETE FROM outbox; DELETE FROM draft;
             INSERT INTO message_text(message_text) VALUES('delete-all'); COMMIT; VACUUM;")
     }
 
@@ -147,6 +163,8 @@ impl Store {
         for rid in rids {
             tx.execute("DELETE FROM message_text WHERE rowid IN (SELECT n FROM message WHERE rid = ?)", [rid])?;
             tx.execute("DELETE FROM message WHERE rid = ?", [rid])?;
+            tx.execute("DELETE FROM outbox WHERE rid = ?", [rid])?;
+            tx.execute("DELETE FROM draft WHERE rid = ?", [rid])?;
             tx.execute("DELETE FROM room WHERE rid = ?", [rid])?;
         }
         tx.commit()
@@ -168,6 +186,63 @@ impl Store {
     pub fn room(&self, rid: &str) -> Result<Option<Room>> {
         self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older
             FROM room WHERE rid = ?")?.query_row([rid], room).optional()
+    }
+
+    /// Marks a chat on this PC, and returns how it was marked before.
+    pub fn mark(&self, rid: &str, (unread, mentions, alert): Marks) -> Result<Option<Marks>> {
+        let before = self.room(rid)?.map(|r| (r.unread, r.mentions, r.alert));
+        self.db.execute("UPDATE room SET unread = ?2, mentions = ?3, alert = ?4 WHERE rid = ?1", params![rid, unread, mentions, alert])?;
+        Ok(before)
+    }
+
+    // ---- our own messages until the server confirms them, and unfinished text
+
+    pub fn queue(&self, m: &Outgoing) -> Result<()> {
+        self.db.execute("INSERT INTO outbox(id, rid, body, made, error) VALUES(?,?,?,?,?)", params![m.id, m.rid, m.body, m.made, m.error])?;
+        Ok(())
+    }
+
+    pub fn outbox(&self, rid: &str) -> Result<Vec<Outgoing>> {
+        self.db.prepare_cached("SELECT id, rid, body, made, error FROM outbox WHERE rid = ? ORDER BY n")?.query_map([rid], outgoing)?.collect()
+    }
+
+    pub fn outgoing(&self, id: &str) -> Result<Option<Outgoing>> {
+        self.db.prepare_cached("SELECT id, rid, body, made, error FROM outbox WHERE id = ?")?.query_row([id], outgoing).optional()
+    }
+
+    /// The oldest one that is not marked as failed.
+    pub fn next_outgoing(&self) -> Result<Option<Outgoing>> {
+        self.db.prepare_cached("SELECT id, rid, body, made, error FROM outbox WHERE error IS NULL ORDER BY n LIMIT 1")?.query_row([], outgoing).optional()
+    }
+
+    /// Marks it as failed, or with None as on its way again.
+    pub fn set_outgoing(&self, id: &str, error: Option<&str>) -> Result<()> {
+        self.db.execute("UPDATE outbox SET error = ?2 WHERE id = ?1", params![id, error])?;
+        Ok(())
+    }
+
+    /// Nothing is ever sent again by itself, so whatever was on its way counts as failed.
+    pub fn fail_outgoing(&self, error: &str) -> Result<()> {
+        self.db.execute("UPDATE outbox SET error = ? WHERE error IS NULL", [error])?;
+        Ok(())
+    }
+
+    pub fn discard_outgoing(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM outbox WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    pub fn drafts(&self) -> Result<Vec<(String, String)>> {
+        self.db.prepare("SELECT rid, body FROM draft")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    pub fn set_draft(&self, rid: &str, body: &str) -> Result<()> {
+        if body.is_empty() {
+            self.db.execute("DELETE FROM draft WHERE rid = ?", [rid])?;
+        } else {
+            self.db.execute("INSERT OR REPLACE INTO draft VALUES(?, ?)", [rid, body])?;
+        }
+        Ok(())
     }
 
     // ---- messages
@@ -274,7 +349,13 @@ fn room(r: &Row) -> Result<Room> {
     })
 }
 
+fn outgoing(r: &Row) -> Result<Outgoing> {
+    Ok(Outgoing { id: r.get(0)?, rid: r.get(1)?, body: r.get(2)?, made: r.get(3)?, error: r.get(4)? })
+}
+
 fn put(db: &Connection, m: &Message) -> Result<()> {
+    // Our own message came back, so it was sent. Its id is the one we gave it.
+    db.prepare_cached("DELETE FROM outbox WHERE id = ?")?.execute([&m.id])?;
     let old: Option<(i64, i64)> = db.prepare_cached("SELECT n, updated_at FROM message WHERE id = ?")?
         .query_row([&m.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     if let Some((n, updated_at)) = old {
@@ -443,6 +524,37 @@ mod tests {
         assert!(s.rooms().unwrap().is_empty());
         assert_eq!(s.message_count().unwrap(), 0);
         assert!(found(&s, "secret").is_empty());
+    }
+
+    #[test]
+    fn our_message_is_shown_once_and_only_until_it_is_confirmed() {
+        let mut s = store();
+        let mine = |id: &str| Outgoing { id: id.into(), rid: "r".into(), body: id.into(), made: 1, error: None };
+        s.queue(&mine("x")).unwrap();
+        s.queue(&mine("y")).unwrap();
+        assert_eq!(s.next_outgoing().unwrap().unwrap().id, "x");
+        s.save_live(&msg("x", 50, "x"), true).unwrap();
+        assert_eq!(s.outbox("r").unwrap(), [mine("y")]);
+        s.fail_outgoing("offline").unwrap();
+        assert_eq!((s.next_outgoing().unwrap(), s.outbox("r").unwrap()[0].error.as_deref()), (None, Some("offline")));
+        s.set_outgoing("y", None).unwrap();
+        assert_eq!(s.next_outgoing().unwrap(), Some(mine("y")));
+        // Sent after all: the history shows it, so it must not stay in the list as failed.
+        s.set_outgoing("y", Some("no answer")).unwrap();
+        s.save_page("r", &[msg("x", 50, "x"), msg("y", 60, "y")], None, 100).unwrap();
+        assert_eq!(s.outbox("r").unwrap(), []);
+    }
+
+    #[test]
+    fn marks_and_drafts_are_kept() {
+        let s = store();
+        assert_eq!(s.mark("r", (0, 0, true)).unwrap(), Some((0, 0, false)));
+        assert_eq!(s.mark("r", (0, 0, false)).unwrap(), Some((0, 0, true)));
+        s.set_draft("r", "half a").unwrap();
+        s.set_draft("r", "half a line").unwrap();
+        assert_eq!(s.drafts().unwrap(), [("r".to_owned(), "half a line".to_owned())]);
+        s.set_draft("r", "").unwrap();
+        assert!(s.drafts().unwrap().is_empty());
     }
 
     #[test]

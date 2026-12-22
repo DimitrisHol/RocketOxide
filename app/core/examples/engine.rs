@@ -6,7 +6,7 @@ use std::time::Instant;
 
 fn main() {
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
-    let config = Config { data: var("RO_DATA").into(), remember: false };
+    let config = Config { data: var("RO_DATA").into(), remember: false, read_only: std::env::var_os("RO_READ_ONLY").is_some() };
     let database = config.database();
     let started = Instant::now();
     let say = move |mut v: Value| {
@@ -25,6 +25,8 @@ fn main() {
                 Event::Stopped(why) => json!({"e": "stopped", "why": why}),
                 Event::Rooms => json!({"e": "rooms"}),
                 Event::Messages(rid) => json!({"e": "messages", "rid": rid}),
+                Event::Notification(n) => json!({"e": "notification", "rid": n.rid, "title": n.title, "text": n.text}),
+                Event::Refused(why) => json!({"e": "refused", "why": why}),
                 Event::Statuses(l) => json!({"e": "statuses", "n": l.len(), "first": format!("{:?}", l.first())}),
                 Event::Loading { rid, wait } => json!({"e": "loading", "rid": rid, "wait": wait.as_millis() as u64}),
                 Event::Loaded { rid, error } => json!({"e": "loaded", "rid": rid, "error": error}),
@@ -43,6 +45,26 @@ fn main() {
             "older" => if let Some(rid) = rid() { engine.send(Command::Older(rid)) },
             "resume" => engine.send(Command::Resume),
             "logout" => engine.send(Command::Logout),
+            "say" => {
+                let (name, body) = rest.split_once(' ').unwrap();
+                let rid = store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid;
+                engine.send(Command::Send { rid, body: body.replace("\\n", "\n") });
+            }
+            "retry" => engine.send(Command::Retry(rest.into())),
+            "discard" => engine.send(Command::Discard(rest.into())),
+            "read" => if let Some(rid) = rid() { engine.send(Command::Read(rid)) },
+            "unread" => if let Some(rid) = rid() { engine.send(Command::Unread { rid, from: None }) },
+            "unread-from" => {
+                let (name, id) = rest.split_once(' ').unwrap();
+                let rid = store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid;
+                engine.send(Command::Unread { rid, from: Some(id.into()) });
+            }
+            "outbox" => if let Some(rid) = rid() {
+                say(json!({"e": "outbox", "list": store.outbox(&rid).unwrap().iter().map(|m| json!({"id": m.id, "body": m.body, "error": m.error})).collect::<Vec<_>>()}));
+            },
+            "marks" => if let Some(r) = rid().and_then(|rid| store.room(&rid).unwrap()) {
+                say(json!({"e": "marks", "unread": r.unread, "mentions": r.mentions, "alert": r.alert}));
+            },
             "state" => {
                 let rooms = store.rooms().unwrap();
                 say(json!({"e": "state", "rooms": rooms.len(), "unread": rooms.iter().map(|r| r.unread).sum::<i64>(),
@@ -50,7 +72,7 @@ fn main() {
             }
             "last" => {
                 let l = rid().map(|r| store.latest(&r, 1000).unwrap()).unwrap_or_default();
-                say(json!({"e": "last", "n": l.len(), "sorted": l.is_sorted_by_key(|m| m.ts), "bodies": l.iter().rev().take(5).map(|m| &m.body).collect::<Vec<_>>()}));
+                say(json!({"e": "last", "n": l.len(), "sorted": l.is_sorted_by_key(|m| m.ts), "bodies": l.iter().rev().take(5).map(|m| &m.body).collect::<Vec<_>>(), "ids": l.iter().rev().take(5).map(|m| &m.id).collect::<Vec<_>>()}));
             }
             "search" => say(json!({"e": "found", "n": store.search(rest, 50).unwrap().len()})),
             _ => break,

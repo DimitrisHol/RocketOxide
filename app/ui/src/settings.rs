@@ -19,6 +19,10 @@ impl Settings {
         Self { file, values }
     }
 
+    pub fn read_only(&self) -> bool {
+        self.values.get("read_only").is_some_and(|v| v == "yes")
+    }
+
     pub fn get<'a>(key: &str, cx: &'a App) -> Option<&'a str> {
         cx.try_global::<Self>()?.values.get(key).map(String::as_str)
     }

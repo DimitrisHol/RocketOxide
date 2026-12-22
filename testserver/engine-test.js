@@ -1,14 +1,16 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example>
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 const exe = process.argv[2], sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
-const api = async (a, ep, body) => { const r = await fetch(`http://127.0.0.1:3000/api/v1/${ep}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(a && { 'X-Auth-Token': a.t, 'X-User-Id': a.u }) }, body: JSON.stringify(body) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(`${ep}: HTTP ${r.status} ${j.error || ''}`); return j; };
+// The checks look at the server often, so each look comes from a made-up address. Only the app itself must stay within the limit.
+const elsewhere = () => ({ 'x-real-ip': `10.${[0, 0, 0].map(() => Math.random() * 250 | 0).join('.')}` });
+const api = async (a, ep, body) => { const r = await fetch(`http://127.0.0.1:3000/api/v1/${ep}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...elsewhere(), ...(a && { 'X-Auth-Token': a.t, 'X-User-Id': a.u }) }, body: JSON.stringify(body) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(`${ep}: HTTP ${r.status} ${j.error || ''}`); return j; };
 const login = async (u, p) => { const { data } = await api(null, 'login', { user: u, password: p }); return { t: data.authToken, u: data.userId }; };
 const check = (who, what, ok, detail = '') => results.push({ who, what, ok: !!ok, detail });
-const start = async (who, port) => {
+const start = async (who, port, extra = {}) => {
   const p = await proxy({ port }), data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-test-')), events = [], waiting = new Set();
-  const c = spawn(exe, [], { env: { ...process.env, RO_DATA: data, RO_SERVER: `http://127.0.0.1:${port}`, RO_USER: env.TESTER_USERNAME, RO_PASS: env.TESTER_PASS }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const c = spawn(exe, [], { env: { ...process.env, RO_DATA: data, RO_SERVER: `http://127.0.0.1:${port}`, RO_USER: env.TESTER_USERNAME, RO_PASS: env.TESTER_PASS, ...extra }, stdio: ['pipe', 'pipe', 'inherit'] });
   let rest = ''; c.stdout.on('data', d => { rest += d; const l = rest.split('\n'); rest = l.pop(); for (const x of l) { const e = JSON.parse(x); e.t = Date.now(); events.push(e); waiting.forEach(w => w(e)); } });
   const s = { p, events, send: x => c.stdin.write(x + '\n'), check: (...a) => check(who, ...a),
     wait: (f, ms = 10_000, since = 0) => new Promise(r => { const test = typeof f === 'string' ? e => e.e === f : f, old = events.find(e => e.t >= since && test(e)); if (old) return r(old); const w = e => test(e) && done(e), done = e => { clearTimeout(k); waiting.delete(w); r(e); }, k = setTimeout(() => done(null), ms); waiting.add(w); }),
@@ -61,10 +63,37 @@ const outage = async bot => {
   s.p.set('ok'); s.check('reconnects alone', await s.wait('online', 40_000, Date.now())); s.check('fetches what was missed', await until(async () => (await s.ask(`search heron${stamp}`, 'found')).n === 1, 10_000)); s.check('removes what was deleted meanwhile', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 0, 10_000));
   s.p.set('down'); const l = Date.now(); s.send('logout'); s.check('logging out while offline says the server was not told', await s.wait(e => e.e === 'logged-out' && /could not be told/.test(e.reason), 20_000, l)); s.check('and still deletes the messages', (await s.ask(`search heron${stamp}`, 'found')).n === 0); await s.end();
 };
+// What the user changes: messages sent, and chats marked as read or unread.
+const get = async (a, ep) => { const r = await fetch(`http://127.0.0.1:3000/api/v1/${ep}`, { headers: { ...elsewhere(), 'X-Auth-Token': a.t, 'X-User-Id': a.u } }); if (!r.ok) throw new Error(`${ep.split('?')[0]}: HTTP ${r.status}`); return r.json(); };
+const writing = async (bot, me) => {
+  const s = await start('writing', 3219), stamp = Date.now(), name = 'writing-' + stamp, rid = (await api(bot, 'channels.create', { name, members: [env.TESTER_USERNAME] })).channel._id, dm = (await api(bot, 'im.create', { username: env.TESTER_USERNAME })).room;
+  const onServer = async () => (await get(bot, `channels.history?roomId=${rid}&count=100`)).messages.filter(m => !m.t).map(m => m.msg).reverse(), marks = async r => { const { subscription: x } = await get(me, 'subscriptions.getOne?roomId=' + r); return { unread: x.unread, alert: x.alert }; }, outbox = async () => (await s.ask('outbox ' + name, 'outbox')).list || [];
+  s.send('login'); await s.wait('online'); await until(async () => (await s.ask('marks ' + name, 'marks')).unread !== undefined); s.send('open ' + name); await sleep(700);
+  let t = Date.now(); s.send(`say ${name} first Καλημέρα\\nsecond line`); const shown = await until(async () => (await outbox()).length === 1, 1000), inMs = Date.now() - t; const sure = await until(async () => !(await outbox()).length && (await s.ask('last ' + name, 'last')).bodies?.[0]?.startsWith('first')); s.check('my message shows at once and is confirmed', shown && sure, `shown after ${inMs} ms, confirmed after ${Date.now() - t} ms`);
+  s.check('the server has it once, line break and all', JSON.stringify(await onServer()) === JSON.stringify(['first Καλημέρα\nsecond line']));
+  t = Date.now(); for (let i = 1; i <= 8; i++) s.send(`say ${name} quick ${i}`); s.check('eight quick messages all arrive, in order', await until(async () => (await onServer()).slice(1).join() === [1, 2, 3, 4, 5, 6, 7, 8].map(i => 'quick ' + i).join(), 25_000), `${((Date.now() - t) / 1000).toFixed(1)} s, because of our own limit of 5 in 10 s`);
+  await s.wait(e => e.e === 'messages', 1000); s.send(`say ${name} ${'x'.repeat(6000)}`); const refused = await until(async () => (await outbox()).find(m => m.error), 15_000); s.check('a refused message stays, with the reason', refused, refused?.error); s.send('discard ' + refused?.id); s.check('and can be discarded', await until(async () => !(await outbox()).length));
+  // Marks and pop-ups.
+  await api(bot, 'users.setStatus', { status: 'online', message: '' }); t = Date.now(); await api(bot, 'chat.postMessage', { roomId: dm._id, text: `@${env.TESTER_USERNAME} heads up ${stamp}` }); const pop = await s.wait(e => e.e === 'notification' && e.text.includes(String(stamp)), 5000, t); s.check('the server tells us what to pop up', pop?.rid === dm._id, pop && `${pop.title}: ${pop.text}`);
+  await until(async () => (await s.ask('marks alex.ashford', 'marks')).unread > 0); s.send('read alex.ashford'); s.check('marking as read works here at once', (await s.ask('marks alex.ashford', 'marks')).unread === 0 || await until(async () => (await s.ask('marks alex.ashford', 'marks')).unread === 0, 300)); s.check('and on the server', await until(async () => { const m = await marks(dm._id); return m.unread === 0 && !m.alert; }));
+  s.send('unread alex.ashford'); s.check('marking as unread reaches the server', await until(async () => (await marks(dm._id)).alert) && (await s.ask('marks alex.ashford', 'marks')).alert); s.send('read alex.ashford'); await until(async () => !(await marks(dm._id)).alert);
+  await api(bot, 'chat.postMessage', { roomId: dm._id, text: 'two' }); await sleep(800); s.send('read alex.ashford'); await until(async () => !(await marks(dm._id)).alert); s.send('open alex.ashford'); const last = await until(async () => { const l = await s.ask('last alex.ashford', 'last'); return l.bodies?.[0] === 'two' && l; }, 20_000); s.send('unread-from alex.ashford ' + last?.ids[1]); s.check('and so does "unread from here"', await until(async () => { const m = await marks(dm._id); return m.alert && m.unread >= 1; }), JSON.stringify(await marks(dm._id))); s.send('read alex.ashford');
+  // Trouble in the middle.
+  s.send('open ' + name); await sleep(10_000); s.send(`say ${name} cut off`); await sleep(100); s.p.set('down'); const cut = await until(async () => (await outbox()).find(m => m.error), 5000); s.check('a message cut off by the connection is marked, not sent again', /may not have been sent/.test(cut?.error), cut?.error);
+  s.send(`say ${name} while offline`); const off = await until(async () => (await outbox()).find(m => m.body === 'while offline')); s.check('a message written offline says so', /offline/.test(off?.error), off?.error); s.p.set('ok'); t = Date.now(); await s.wait('online', 30_000, t); await until(async () => !(await outbox()).some(m => m.body === 'cut off'), 20_000); const list = await outbox(), there = await onServer();
+  s.check('once back, the list matches the server', there.includes('cut off') !== list.some(m => m.body === 'cut off') && !there.includes('while offline') && list.some(m => m.body === 'while offline'), `"cut off" ${there.includes('cut off') ? 'had arrived' : 'had not arrived'}`);
+  for (const m of list) { s.send('retry ' + m.id); s.send('retry ' + m.id); } s.check('"Try again" sends each one exactly once', await until(async () => { const l = await onServer(); return ['cut off', 'while offline'].every(x => l.filter(y => y === x).length === 1); }, 15_000) && await until(async () => !(await outbox()).length));
+  await s.end(); await api(bot, 'channels.delete', { roomId: rid });
+};
+const readonly = async (bot, me) => {
+  const s = await start('readonly', 3220, { RO_READ_ONLY: '1' }), stamp = Date.now(), dm = (await api(bot, 'im.create', { username: env.TESTER_USERNAME })).room; s.send('login'); await s.wait('online'); await sleep(500); s.send('open general-chat-team'); s.send(`say general-chat-team never ${stamp}`); s.send('read bree.ashford'); await sleep(3000);
+  const l = (await get(bot, 'channels.history?roomName=general-chat-team&count=20')).messages; s.check('read-only sends nothing and marks nothing', !l.some(m => m.msg.includes('never ' + stamp)) && (await s.ask('marks bree.ashford', 'marks')).unread > 0 && !(await s.ask('outbox general-chat-team', 'outbox')).list.length); await s.end();
+};
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
-  const all = { normal: normal(bot, admin), error: trouble('error', 3212), limit: limited(), hang: trouble('hang', 3215), down: outage(bot) };
-  await Promise.all(Object.entries(all).map(([n, p]) => p.catch(e => check(n, 'ran to the end', false, e.message))));
+  const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me) };
+  await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);
 })();

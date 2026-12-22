@@ -109,6 +109,20 @@ impl RoomInfo {
     }
 }
 
+/// A pop-up the server says this user should get. It follows the user's own notification settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notification {
+    pub rid: String,
+    pub title: String,
+    pub text: String,
+}
+
+impl Notification {
+    pub fn parse(v: &Value) -> Option<Self> {
+        Some(Self { rid: text(&v["payload"], "rid").filter(|r| !r.is_empty())?, title: text(v, "title").unwrap_or_default(), text: text(v, "text").unwrap_or_default() })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: String,

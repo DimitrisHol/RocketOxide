@@ -1,10 +1,10 @@
-//! The one door every REST request goes through. It exists to protect the server:
+//! The one door everything we ask of the server goes through. It exists to protect the server:
 //! only listed calls, few per minute, two at a time, and a full stop when the server struggles.
 
 use rand::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -43,6 +43,28 @@ impl Call {
     }
 }
 
+/// Everything the app is able to change. It goes over the live connection, where the server counts
+/// per connection (10 of each in 10 seconds), so others behind the same address keep their share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Write {
+    Send,
+    Read,
+    Unread,
+}
+
+impl Write {
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Send => "sendMessage",
+            Self::Read => "readMessages",
+            Self::Unread => "unreadMessages",
+        }
+    }
+}
+
+pub const WRITE_WINDOW: Duration = Duration::from_secs(10);
+pub const PER_WRITE: usize = 5;
+
 /// The user is waiting for it, or it is only filling in history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
@@ -73,6 +95,7 @@ pub enum Outcome {
 struct State {
     sent: HashMap<Call, VecDeque<Instant>>,
     background: VecDeque<Instant>,
+    written: HashMap<Write, VecDeque<Instant>>,
     waiting_users: HashMap<Call, usize>,
     paused_until: Option<Instant>,
     errors: u32,
@@ -90,8 +113,8 @@ pub struct Gate {
 #[derive(Debug)]
 pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit);
 
-fn prune(q: &mut VecDeque<Instant>, now: Instant) {
-    while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
+fn prune(q: &mut VecDeque<Instant>, window: Duration, now: Instant) {
+    while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
         q.pop_front();
     }
 }
@@ -105,8 +128,8 @@ impl State {
     fn wait(&mut self, call: Call, who: Who, now: Instant) -> Duration {
         let mut wait = self.paused_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
         let q = self.sent.entry(call).or_default();
-        prune(q, now);
-        prune(&mut self.background, now);
+        prune(q, WINDOW, now);
+        prune(&mut self.background, WINDOW, now);
         wait = wait.max(room_in(q, if who == Who::User { PER_CALL } else { BACKGROUND_PER_CALL }, now));
         if who == Who::Background {
             wait = wait.max(room_in(&self.background, BACKGROUND_TOTAL, now));
@@ -168,6 +191,22 @@ impl Gate {
         }
     }
 
+    /// Whether this change may be sent now. If so, it is counted.
+    pub fn may_write(&self, what: Write) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let now = Instant::now();
+        if s.stopped.is_some() || s.paused_until.is_some_and(|t| t > now) {
+            return false;
+        }
+        let q = s.written.entry(what).or_default();
+        prune(q, WRITE_WINDOW, now);
+        let free = q.len() < PER_WRITE;
+        if free {
+            q.push_back(now);
+        }
+        free
+    }
+
     /// How long the user would have to wait for this call right now.
     pub fn delay(&self, call: Call) -> Duration {
         self.state.lock().unwrap().wait(call, Who::User, Instant::now())
@@ -225,6 +264,19 @@ pub fn backoff(attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn changes_have_a_limit_and_wait_when_the_server_struggles() {
+        let gate = Gate::new(None);
+        assert_eq!((0..20).filter(|_| gate.may_write(Write::Send)).count(), PER_WRITE);
+        assert!(gate.may_write(Write::Read), "each kind has its own allowance");
+        tokio::time::sleep(WRITE_WINDOW).await;
+        assert!(gate.may_write(Write::Send));
+        gate.report(Outcome::TooMany(None));
+        assert!(!gate.may_write(Write::Send));
+        tokio::time::sleep(WINDOW).await;
+        assert!(gate.may_write(Write::Send));
+    }
 
     async fn count_within(gate: &Gate, call: Call, who: Who, time: Duration) -> usize {
         let end = Instant::now() + time;

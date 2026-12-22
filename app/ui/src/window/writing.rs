@@ -1,0 +1,154 @@
+//! Help with writing: finishing @names, and finding people to write to.
+
+use super::*;
+use rocketoxide_core::model::Person;
+
+actions!(rocketoxide, [Up, Down, Take]);
+
+pub fn keys() -> [KeyBinding; 4] {
+    let here = Some("Compose > Input");
+    [KeyBinding::new("up", Up, here), KeyBinding::new("down", Down, here), KeyBinding::new("enter", Take, here), KeyBinding::new("tab", Take, here)]
+}
+
+/// A name being typed after an @, and who it could be.
+pub struct Names {
+    place: Place,
+    /// Where the @ and the letters after it are.
+    range: Range<usize>,
+    typed: String,
+    found: Vec<Person>,
+    chosen: usize,
+}
+
+const SHOWN: usize = 6;
+/// The server is asked for more people only after a pause in typing.
+const PAUSE: Duration = Duration::from_millis(400);
+
+/// The @ and the letters after it, if the cursor is at the end of such a name.
+fn name_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let before = text.get(..cursor)?;
+    let at = before.rfind('@')?;
+    let letters = before[at + 1..].chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let starts = before[..at].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '*' | '_' | '~'));
+    (letters && starts).then_some(at..cursor)
+}
+
+impl ChatWindow {
+    fn text_box(&self, place: Place) -> Option<Entity<TextareaState>> {
+        match place {
+            Place::Chat => Some(self.composer.clone()),
+            Place::Thread => self.thread.as_ref().map(|t| t.composer.clone()),
+        }
+    }
+
+    // ---- @names
+
+    /// After every change of the text.
+    pub(super) fn look_for_name(&mut self, place: Place, cx: &mut Context<Self>) {
+        let before = self.names.take();
+        let Some(input) = self.text_box(place) else { return };
+        let (text, cursor) = (input.read(cx).value(), input.read(cx).cursor());
+        if let Some(range) = name_at(&text, cursor) {
+            let typed = text[range.start + 1..range.end].to_owned();
+            self.names = Some(Names { place, range, found: self.known(&typed, SHOWN), typed: typed.clone(), chosen: 0 }).filter(|n| !n.found.is_empty() || typed.len() > 1);
+            self.ask_for_people(typed, cx);
+        }
+        if before.is_some() || self.names.is_some() {
+            cx.notify();
+        }
+    }
+
+    /// People other than the user, who fit what was typed.
+    pub(super) fn known(&self, typed: &str, limit: usize) -> Vec<Person> {
+        let me = self.session.as_deref().unwrap_or_default();
+        self.store.people(typed, limit + 1).unwrap_or_default().into_iter().filter(|p| p.username != me).take(limit).collect()
+    }
+
+    /// Asks the server too, once per word and only after a pause.
+    pub(super) fn ask_for_people(&mut self, typed: String, cx: &mut Context<Self>) {
+        self.finding = (typed.trim().chars().count() > 1).then(|| cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            this.update(cx, |this, _| this.engine.send(Command::FindPeople(typed.trim().to_owned()))).ok();
+        }));
+    }
+
+    /// The server knew more people.
+    pub(super) fn more_people(&mut self, cx: &mut Context<Self>) {
+        if let Some(found) = self.names.as_ref().map(|n| self.known(&n.typed, SHOWN)) && let Some(n) = &mut self.names {
+            let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.username == p.username));
+            (n.found, n.chosen) = (found, kept.unwrap_or(0));
+        }
+        if self.found.is_some() {
+            self.run_search(cx);
+        }
+    }
+
+    fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(n) = self.names.take() else { return };
+        if let (Some(p), Some(input)) = (n.found.get(i), self.text_box(n.place)) {
+            input.update(cx, |c, cx| {
+                c.set_selected_range(n.range, cx);
+                c.replace(format!("@{} ", p.username), window, cx);
+                c.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn step_name(&mut self, by: isize, cx: &mut Context<Self>) -> bool {
+        let Some(n) = self.names.as_mut().filter(|n| !n.found.is_empty()) else { return false };
+        n.chosen = (n.chosen as isize + by).rem_euclid(n.found.len() as isize) as usize;
+        cx.notify();
+        true
+    }
+
+    // ---- drawing
+
+    /// A message box, with what belongs above it. Keys it has no use for go on to the text.
+    pub(super) fn draw_compose(&self, place: Place, input: Textarea, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme();
+        let (muted, back) = (t.muted_foreground, t.muted.opacity(0.5));
+        let bar = |id: &'static str| h_flex().id(id).mb_1().px_3().py_1().gap_2().rounded_md().bg(back).text_xs();
+        div().relative().flex_none().px_5().pt_1().pb_3().key_context("Compose")
+            .on_action(cx.listener(|this, _: &Up, _, cx| if !this.step_name(-1, cx) { cx.propagate() }))
+            .on_action(cx.listener(|this, _: &Down, _, cx| if !this.step_name(1, cx) { cx.propagate() }))
+            .on_action(cx.listener(|this, _: &Take, window, cx| match this.names.as_ref().filter(|n| !n.found.is_empty()).map(|n| n.chosen) {
+                Some(i) => this.take_name(i, window, cx),
+                None => cx.propagate(),
+            }))
+            .children(self.names.as_ref().filter(|n| n.place == place && !n.found.is_empty()).map(|n| self.draw_names(n, cx)))
+            .children(self.quoting.as_ref().filter(|_| place == Place::Chat).map(|m| bar("quoting")
+                .child(icon("reply").xsmall().text_color(muted)).child(div().flex_none().font_semibold().child(m.sender.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_color(muted).child(content::one_line(m)))
+                .child(Button::new("no-quote").ghost().xsmall().icon(IconName::Close).tooltip("Don't quote it (Esc)").on_click(cx.listener(|this, _, _, cx| { this.quoting = None; cx.notify(); })))))
+            .child(input)
+    }
+
+    fn draw_names(&self, n: &Names, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let (active, hover, muted) = (t.list_active, t.list_hover, t.muted_foreground);
+        deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(px(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
+            .children(n.found.iter().enumerate().map(|(i, p)| h_flex().id(SharedString::from(format!("name-{}", p.username))).px_2().py_1().gap_2().rounded_md().text_sm().cursor_pointer()
+                .when(i == n.chosen, |d| d.bg(active)).when(i != n.chosen, |d| d.hover(move |d| d.bg(hover)))
+                .child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())).test_support()
+                .on_click(cx.listener(move |this, _, window, cx| this.take_name(i, window, cx))))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::name_at;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn names_are_recognised_where_they_are_typed() {
+        let at = |text: &str| name_at(text, text.len()).map(|r| text[r].to_owned());
+        assert_eq!(at("@").as_deref(), Some("@"));
+        assert_eq!(at("hello @mar").as_deref(), Some("@mar"));
+        assert_eq!(at("(@maria.k").as_deref(), Some("@maria.k"));
+        assert_eq!(at("γειά @Μαρ").as_deref(), Some("@Μαρ"));
+        assert_eq!((at("someone@example"), at("@maria hello"), at("no name"), at("@a @")), (None, None, None, Some("@".into())));
+        assert_eq!(name_at("hi @maria there", 6), Some(3..6), "only up to the cursor");
+        assert_eq!(name_at("é", 1), None, "a cursor inside a letter");
+    }
+}

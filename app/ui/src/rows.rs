@@ -130,7 +130,7 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                 let (act, id) = (tools.act.clone(), id.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| act(what(id.clone()), window, cx)
             };
-            h_flex().id(id.clone()).group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
+            h_flex().id(id.clone()).test_support().group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
                 .when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
                 .child(if *first {
                     side.child(div().size(px(32.)).rounded_md().flex().items_center().justify_center().text_xs().font_semibold()
@@ -146,7 +146,7 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                             .child(Button::new("retry").xsmall().label("Try again").on_click(on(Act::Retry)))
                             .child(Button::new("discard").ghost().xsmall().label("Delete").on_click(on(Act::Discard)))))
                     .when(content.edited, |d| d.child(div().text_xs().text_color(muted).child("edited")))
-                    .children(content::reactions(id, content, tools, cx)).children(content::replies(id, content, tools, cx)))
+                    .children(content::reactions(id, content, tools, cx)).children((tools.place == Place::Chat).then(|| content::replies(id, content, tools, cx)).flatten()))
                 .child(h_flex().absolute().top_0().right_4().invisible().group_hover("message", |d| d.visible())
                     .when(*sending == Sending::Done, |d| d.child(Button::new("react").ghost().xsmall().icon(icon("smile-plus")).tooltip("Add a reaction").on_click(on(Act::Pick))).when(tools.place == Place::Chat, |d| d.child(Button::new("answer").ghost().xsmall().icon(icon("message-square-text")).tooltip("Reply in a thread").on_click(on(Act::Thread))))
                         .child(Button::new("quote").ghost().xsmall().icon(icon("reply")).tooltip("Quote in a reply").on_click(on(Act::Quote))))

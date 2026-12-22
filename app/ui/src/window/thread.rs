@@ -8,7 +8,7 @@ pub struct Thread {
     rid: String,
     rows: Rc<Vec<Row>>,
     scroller: Entity<MessageScrollerState>,
-    composer: Entity<TextareaState>,
+    pub(super) composer: Entity<TextareaState>,
     _typed: Subscription,
 }
 
@@ -22,6 +22,7 @@ impl ChatWindow {
         if self.thread.as_ref().is_some_and(|t| t.id == id) {
             return self.focus_thread(window, cx);
         }
+        self.names = None;
         self.save_drafts();
         let text = self.drafts.get(&id).cloned().unwrap_or_default();
         let composer = cx.new(|cx| {
@@ -30,10 +31,13 @@ impl ChatWindow {
             c
         });
         let typed = cx.subscribe_in(&composer, window, |this, c, e: &InputEvent, window, cx| match e {
-            InputEvent::Change => if let Some(id) = this.thread.as_ref().map(|t| t.id.clone()) {
-                let text = c.read(cx).value().to_string();
-                this.keep_text(id, text);
-            },
+            InputEvent::Change => {
+                if let Some(id) = this.thread.as_ref().map(|t| t.id.clone()) {
+                    let text = c.read(cx).value().to_string();
+                    this.keep_text(id, text);
+                }
+                this.look_for_name(Place::Thread, cx);
+            }
             InputEvent::PressEnter { shift: false, .. } => this.send_reply(window, cx),
             _ => {}
         });
@@ -56,6 +60,7 @@ impl ChatWindow {
     pub(super) fn close_thread(&mut self) -> bool {
         let open = self.thread.take().is_some();
         if open {
+            self.names = None;
             self.save_drafts();
             self.engine.send(Command::Thread(None));
         }
@@ -110,6 +115,6 @@ impl ChatWindow {
                     Some(row) => rows::draw(row, matches!((row, &marked), (Row::Message { id, .. }, Some(m)) if id == m), &tools, cx),
                     None => div().into_any_element(),
                 }).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
-            .when(!self.read_only, |d| d.child(div().flex_none().px_5().pt_1().pb_3().child(Textarea::new(&t.composer).accessibility_id("compose-reply").aria_label("Reply"))))
+            .when(!self.read_only, |d| d.child(self.draw_compose(Place::Thread, Textarea::new(&t.composer).accessibility_id("compose-reply").aria_label("Reply"), cx)))
     }
 }

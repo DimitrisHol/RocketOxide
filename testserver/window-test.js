@@ -1,5 +1,5 @@
 // Clicks and types through the real window against the LOCAL test server.
-// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing]
+// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking themes]
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, shots] = process.argv, results = [];
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
@@ -72,6 +72,34 @@ const writing = async () => {
   } catch (e) { check('writing: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-writing').catch(() => {}); }
   await w.close(); p.close(); await ask(casey, 'channels.delete', { roomId: rid }).catch(() => {});
 };
+// Threads, quotes, reactions, @names and new direct chats. In a channel nobody else has open.
+const talking = async () => {
+  const p = await proxy({ port: 3234 }), data = copy(), stamp = Date.now(), front = path.join(data, 'in-front'), elsewhere = () => ({ 'x-real-ip': '10.' + [0, 0, 0].map(() => Math.random() * 250 | 0).join('.') });
+  const ask = async (a, ep, body) => (await fetch('http://127.0.0.1:3000/api/v1/' + ep, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...elsewhere(), ...(a && { 'X-Auth-Token': a.t, 'X-User-Id': a.u }) }, body: body && JSON.stringify(body) })).json();
+  const enter = async (user, password) => { const { data } = await ask(null, 'login', { user, password }); return { t: data.authToken, u: data.userId }; }, until = async (f, ms = 6000) => { const t = Date.now(); while (Date.now() - t < ms) { const v = await f(); if (v) return v; await sleep(100); } return null; };
+  const casey = await enter('casey.ashford', env.BOT_PASS), admin = await enter(env.ADMIN_USERNAME, env.ADMIN_PASS), name = 'talking-' + stamp, rid = (await ask(casey, 'channels.create', { name, members: [env.TESTER_USERNAME] })).channel._id;
+  const first = (await ask(casey, 'chat.postMessage', { roomId: rid, text: 'A question about the plan' })).message._id, stranger = 'stranger' + stamp, { user } = await ask(admin, 'users.create', { username: stranger, name: 'Xanthippe Example', email: stranger + '@example.com', password: 'x' + Math.random(), verified: true });
+  const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3234' WHERE key = 'server'"); db.close(); fs.writeFileSync(front, '');
+  const w = open(exe, { data, extra: { RO_ACTIVE: front } }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), written = async (box = 'Message') => (await w.do('find label:' + box)).elements?.[0]?.value;
+  const get = async id => (await ask(casey, 'chat.getMessage?msgId=' + id)).message, find = async (msg, more = '') => (await ask(casey, `channels.messages?roomId=${rid}&count=50${more}`)).messages.find(m => m.msg.includes(msg));
+  // The buttons of a message show while the mouse is over it.
+  const press = async (id, button) => { const { x, y, width, height } = (await w.do('find id:' + id)).elements[0].bounds; await w.do(`move ${x + width / 2} ${y + height / 2}`, 'wait 100', `click id:${button} within=${id}`, 'wait 200'); };
+  try {
+    await sleep(1000); await w.login('http://127.0.0.1:3234'); await w.until('id:chat-' + name, 15_000); await w.do('click id:chat-' + name); await w.until('id:' + first);
+    await press(first, 'answer'); check('threads: the panel opens', await w.has('label:Reply')); await w.do('type An answer', 'key enter', 'wait 300'); await shot('thread');
+    const answer = await until(async () => (await ask(casey, 'chat.getThreadMessages?tmid=' + first)).messages?.find(m => m.msg === 'An answer')); check('threads: an answer arrives in the thread', answer); check('threads: the chat shows it as one line', await until(() => w.has('id:' + answer._id)));
+    await w.do('key escape', 'wait 200'); check('threads: Esc closes the panel', !(await w.has('label:Reply')));
+    await press(first, 'quote'); await shot('quoting'); check('quotes: a bar says what is quoted', await w.has('id:no-quote')); await w.do('type I agree with this', 'key enter'); const quoted = await until(() => find('I agree with this')); check('quotes: the message arrives with its quote', quoted?.attachments?.[0]?.text === 'A question about the plan' && !(await w.has('id:no-quote')));
+    await press(first, 'react'); await w.do('type tada', 'wait 200', 'key enter'); check('reactions: one can be picked by name', await until(async () => (await get(first)).reactions?.[':tada:']?.usernames.includes(env.TESTER_USERNAME)));
+    // Names.
+    await w.do('click label:Message', 'type hello @casey.ash', 'wait 300'); await shot('names'); check('names: people are suggested', await w.has('id:name-casey.ashford')); await w.do('key enter', 'wait 100'); check('names: Enter takes the name and sends nothing', await written() === 'hello @casey.ashford ' && !(await find('hello')));
+    await w.do('type and @ca', 'wait 200', 'key escape', 'wait 100'); check('names: Esc closes the list and keeps the text', !(await w.has('id:name-casey.ashford')) && await written() === 'hello @casey.ashford and @ca'); await w.do('key ctrl-a', 'type @xanth'); check('names: someone unknown here is found on the server', await until(() => w.has('id:name-' + stranger))); await w.do('key ctrl-a', 'key backspace');
+    await w.do('key ctrl-k', 'type xanthippe', 'wait 500'); await shot('new-chat'); await w.do('key enter'); check('new chat: search starts one with someone new', await until(() => w.has('id:chat-' + stranger))); await sleep(500); await shot('new-chat-open'); await w.do('type first words', 'key enter');
+    const me = await enter(env.TESTER_USERNAME, env.TESTER_PASS); check('new chat: and it is open for writing', await until(async () => (await ask(me, 'im.messages?username=' + stranger)).messages?.some(m => m.msg === 'first words')));
+    check('talking: server never said "too many"', !p.log.some(e => e.status === 429));
+  } catch (e) { check('talking: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-talking').catch(() => {}); }
+  await w.close(); p.close(); await ask(casey, 'channels.delete', { roomId: rid }).catch(() => {}); await ask(admin, 'users.delete', { userId: user._id }).catch(() => {});
+};
 // The list of themes: sections, favourites, and the keys. Sends nothing.
 const themes = async () => {
   const w = open(exe, { size: '1100x860' }), p = await proxy({ port: 3227 }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`);
@@ -90,4 +118,4 @@ const themes = async () => {
 };
 // The stored history has to be this user's, or the app rightly throws it away.
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = { using, remembering, writing, themes }; fs.mkdirSync(shots, { recursive: true }); await Promise.all(Object.keys(all).filter(n => !only.length || only.includes(n)).map(n => all[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = { using, remembering, writing, talking, themes }; fs.mkdirSync(shots, { recursive: true }); await Promise.all(Object.keys(all).filter(n => !only.length || only.includes(n)).map(n => all[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

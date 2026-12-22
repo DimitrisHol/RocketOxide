@@ -20,7 +20,7 @@ use raw_window_handle::RawWindowHandle;
 use rocketoxide_core::engine::{Command, Event, Handle};
 use rocketoxide_core::files::{Progress, Wanted};
 use rocketoxide_core::markup::Target;
-use rocketoxide_core::model::{File, Message, Notification, RoomKind, Status};
+use rocketoxide_core::model::{File, Message, Notification, Person, RoomKind, Status};
 use rocketoxide_core::store::{Hit, Room, Store, fold};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +34,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 mod picker;
 mod thread;
+mod writing;
 
 actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread]);
 
@@ -48,6 +49,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
         KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
     ]);
+    cx.bind_keys(writing::keys());
 }
 
 /// Messages put on screen when a chat opens. More are added while scrolling back.
@@ -84,6 +86,8 @@ enum Item {
 enum Found {
     Title(SharedString),
     Chat(Room),
+    /// Someone the user has no direct chat with yet.
+    Person(Person),
     Message { hit: Box<Hit>, line: SharedString, marks: Vec<Range<usize>>, about: SharedString, time: SharedString },
 }
 
@@ -145,6 +149,11 @@ pub struct ChatWindow {
     picker: Option<picker::Picker>,
     /// The message the next one will quote.
     quoting: Option<Message>,
+    names: Option<writing::Names>,
+    /// The short wait before the server is asked for people.
+    finding: Option<Task<()>>,
+    /// A direct chat that was just started, and opens as soon as it is stored.
+    expected: Option<String>,
     files: Rc<RefCell<Files>>,
     pictures: Entity<files::Kept>,
     /// The pictures last asked for, and the short wait before that, so that scrolling past doesn't ask.
@@ -211,7 +220,10 @@ impl ChatWindow {
         });
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, e: &InputEvent, window, cx| match e {
-                InputEvent::Change => this.keep_draft(cx),
+                InputEvent::Change => {
+                    this.keep_draft(cx);
+                    this.look_for_name(Place::Chat, cx);
+                }
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 _ => {}
             }),
@@ -244,7 +256,7 @@ impl ChatWindow {
             engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
-            thread: None, picker: None, quoting: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            thread: None, picker: None, quoting: None, names: None, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
             active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -324,6 +336,7 @@ impl ChatWindow {
                 self.files.borrow_mut().forget();
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.thread, self.picker, self.quoting) = (None, None, None, None);
+                (self.names, self.finding, self.expected) = (None, None, None);
                 clear_pop_ups(cx);
                 self.take_keyboard(cx);
                 self.statuses.clear();
@@ -342,7 +355,15 @@ impl ChatWindow {
                 self.connection = Connection::Stopped(why.into());
                 self.loading = None;
             }
-            Event::Rooms => self.load_rooms(cx),
+            Event::Rooms => {
+                self.load_rooms(cx);
+                self.open_expected(cx);
+            }
+            Event::People => self.more_people(cx),
+            Event::Direct(rid) => {
+                self.expected = Some(rid);
+                self.open_expected(cx);
+            }
             Event::Messages(rid) => if self.open.as_ref() == Some(&rid) {
                 self.asked_older = false;
                 self.reload(cx);
@@ -419,6 +440,18 @@ impl ChatWindow {
         }
         self.group();
         self.show_count(cx);
+    }
+
+    /// Opens the direct chat the user asked for, once it is in the list.
+    fn open_expected(&mut self, cx: &mut Context<Self>) {
+        let Some(rid) = self.expected.take_if(|rid| self.rooms.iter().any(|r| &r.rid == rid)) else { return };
+        let (window, this) = (self.window, cx.weak_entity());
+        cx.defer(move |cx| {
+            window.update(cx, |_, window, cx| this.update(cx, |this, cx| {
+                this.open_chat(rid, None, window, cx);
+                this.show_in_list();
+            }).ok()).ok();
+        });
     }
 
     fn is_unread(&self, r: &Room) -> bool {
@@ -504,7 +537,7 @@ impl ChatWindow {
         self.held = None;
         if self.open.as_ref() != Some(&rid) {
             self.close_thread();
-            self.quoting = None;
+            (self.quoting, self.names, self.expected) = (None, None, None);
             self.save_drafts();
             self.engine.send(Command::Open(Some(rid.clone())));
             if let Some(room) = self.rooms.iter().find(|r| r.rid == rid) {
@@ -788,6 +821,8 @@ impl ChatWindow {
             let name = fold(&format!("{} {}", r.display, r.name));
             wanted.split_whitespace().all(|w| name.contains(w))
         }).take(8).cloned().collect();
+        let people: Vec<Person> = self.known(&typed, 20).into_iter().filter(|p| !self.rooms.iter().any(|r| r.kind == RoomKind::Direct && r.name == p.username)).take(5).collect();
+        self.ask_for_people(typed.clone(), cx);
         let (store, current) = (self.search_store.clone(), self.search_serial.clone());
         cx.spawn(async move |this, cx| {
             let query = typed.clone();
@@ -809,6 +844,10 @@ impl ChatWindow {
                 if !chats.is_empty() {
                     found.push(Found::Title("Chats".into()));
                     found.extend(chats.into_iter().map(Found::Chat));
+                }
+                if !people.is_empty() {
+                    found.push(Found::Title("Start a new chat".into()));
+                    found.extend(people.into_iter().map(Found::Person));
                 }
                 found.push(Found::Title(match hits.len() {
                     0 => "No stored messages match".into(),
@@ -844,6 +883,9 @@ impl ChatWindow {
             return cx.notify();
         }
         // One thing at a time, the innermost first.
+        if self.names.take().is_some() {
+            return cx.notify();
+        }
         if self.picker.take().is_some() || self.found.is_none() && (self.quoting.take().is_some() || self.close_thread()) {
             self.focus_chat(window, cx);
             return cx.notify();
@@ -873,6 +915,10 @@ impl ChatWindow {
         let Some(found) = self.found.as_ref().and_then(|f| f.get(self.chosen)) else { return };
         match found {
             Found::Title(_) => {}
+            Found::Person(p) => {
+                self.engine.send(Command::Direct(p.username.clone()));
+                self.close_search(window, cx);
+            }
             Found::Chat(r) => {
                 let rid = r.rid.clone();
                 self.close_search(window, cx);
@@ -945,6 +991,8 @@ impl ChatWindow {
                 this.open_chosen(window, cx);
             }));
         let row = match f {
+            Found::Person(p) => row.child(div().w(px(14.)).flex_none().text_center().text_color(t.muted_foreground).child("+")).child(v_flex().flex_1().min_w_0()
+                .child(div().truncate().child(p.name.clone())).child(div().text_xs().text_color(t.muted_foreground).truncate().child(p.username.clone()))),
             Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
             Found::Message { line, marks, about, time, .. } => {
                 let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
@@ -1033,12 +1081,7 @@ impl ChatWindow {
             .child(if self.read_only {
                 div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only. Nothing is sent, and no chat is marked as read.")
             } else {
-                div().flex_none().px_5().pt_1().pb_3()
-                    .children(self.quoting.as_ref().map(|m| h_flex().id("quoting").mb_1().px_3().py_1().gap_2().rounded_md().bg(t.muted.opacity(0.5)).text_xs()
-                        .child(icon("reply").xsmall().text_color(muted)).child(div().flex_none().font_semibold().child(m.sender.clone()))
-                        .child(div().flex_1().min_w_0().truncate().text_color(muted).child(content::one_line(m)))
-                        .child(Button::new("no-quote").ghost().xsmall().icon(IconName::Close).tooltip("Don't quote it (Esc)").on_click(cx.listener(|this, _, _, cx| { this.quoting = None; cx.notify(); })))))
-                    .child(Textarea::new(&self.composer).accessibility_id("compose").aria_label("Message"))
+                self.draw_compose(Place::Chat, Textarea::new(&self.composer).accessibility_id("compose").aria_label("Message"), cx)
             })
             .into_any_element()
     }

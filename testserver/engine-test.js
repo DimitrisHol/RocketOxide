@@ -51,7 +51,8 @@ const normal = async (bot, admin) => {
   const h = Date.now(); for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help']) { s.send('open ' + n); await sleep(40); }
   await sleep(Math.max(0, 62_000 - (Date.now() - t))); const per = {}; for (const e of s.p.log.filter(e => e.path !== 'websocket')) { const n = s.p.log.filter(x => x.path === e.path && x.t >= e.t && x.t < e.t + 59_500).length; per[e.path] = Math.max(per[e.path] || 0, n); }
   s.check('never more than 5 a minute per call', Object.values(per).every(n => n <= 5), JSON.stringify(per)); s.check('one live connection', s.p.count(0, e => e.path === 'websocket') === 1);
-  const end = await s.ask('state', 'state'); s.check('history fills in by itself', end.covered >= 6, `${end.covered} chats after a minute`); await s.end(); await room.end();
+  // The allowance for this is used up in the first seconds, and again a minute later.
+  let end; await until(async () => (end = await s.ask('state', 'state')).covered >= 8, 10_000); s.check('history fills in by itself', end.covered >= 8, `${end.covered} chats after a good minute`); await s.end(); await room.end();
 };
 const trouble = async (mode, port) => {
   const s = await start(mode, port); s.send('login'); await s.wait('logged-in'); s.p.set(mode); const t = Date.now(); const stop = await s.wait('stopped', 60_000);

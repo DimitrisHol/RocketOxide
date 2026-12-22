@@ -72,7 +72,7 @@ const writing = async () => {
   } catch (e) { check('writing: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-writing').catch(() => {}); }
   await w.close(); p.close(); await ask(casey, 'channels.delete', { roomId: rid }).catch(() => {});
 };
-// Threads, quotes, reactions, @names and new direct chats. In a channel nobody else has open.
+// Threads, quotes, reactions, changing and deleting messages, @names and new direct chats. In a channel nobody else has open.
 const talking = async () => {
   const p = await proxy({ port: 3234 }), data = copy(), stamp = Date.now(), front = path.join(data, 'in-front'), elsewhere = () => ({ 'x-real-ip': '10.' + [0, 0, 0].map(() => Math.random() * 250 | 0).join('.') });
   const ask = async (a, ep, body) => (await fetch('http://127.0.0.1:3000/api/v1/' + ep, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...elsewhere(), ...(a && { 'X-Auth-Token': a.t, 'X-User-Id': a.u }) }, body: body && JSON.stringify(body) })).json();
@@ -91,6 +91,13 @@ const talking = async () => {
     await w.do('key escape', 'wait 200'); check('threads: Esc closes the panel', !(await w.has('label:Reply')));
     await press(first, 'quote'); await shot('quoting'); check('quotes: a bar says what is quoted', await w.has('id:no-quote')); await w.do('type I agree with this', 'key enter'); const quoted = await until(() => find('I agree with this')); check('quotes: the message arrives with its quote', quoted?.attachments?.[0]?.text === 'A question about the plan' && !(await w.has('id:no-quote')));
     await press(first, 'react'); await w.do('type tada', 'wait 200', 'key enter'); check('reactions: one can be picked by name', await until(async () => (await get(first)).reactions?.[':tada:']?.usernames.includes(env.TESTER_USERNAME)));
+    // Changing and deleting.
+    await w.do('click label:Message', 'type A messige with a mistake', 'key enter'); const mine = await until(() => find('messige')); await until(() => w.has('id:' + mine._id)); await w.do('type unfinished', 'wait 100');
+    await press(mine._id, 'edit'); check('edit: the message is in the box', await written() === 'A messige with a mistake'); await shot('editing'); await w.do('key escape', 'wait 100'); check('edit: Esc leaves it, and brings back what was being written', await written() === 'unfinished' && (await get(mine._id)).msg.includes('messige'));
+    await w.do('key ctrl-a', 'key backspace', 'key up', 'wait 100'); check('edit: Up in an empty box takes the last message', await written() === 'A messige with a mistake'); await w.do('key ctrl-a', 'type A message without a mistake', 'key enter');
+    check('edit: Enter saves it', await until(async () => (await get(mine._id)).msg === 'A message without a mistake') && await written() === ''); await w.do('key up', 'wait 100', 'key ctrl-a', 'key backspace', 'key enter', 'wait 200'); check('edit: an empty one is not saved', (await get(mine._id)).msg === 'A message without a mistake'); await w.do('key escape', 'wait 100');
+    await press(mine._id, 'delete'); await shot('deleting'); await w.do('key escape', 'wait 200'); check('delete: Esc keeps the message', !(await w.has('id:delete-message')) && await get(mine._id)); await press(mine._id, 'delete'); await w.do('click id:delete-message', 'wait 100');
+    check('delete: it is gone here at once, and on the server', !(await w.has('id:' + mine._id)) && await until(async () => !(await get(mine._id)))); await press(first, 'copy'); check('edit and delete: only for one\'s own messages', !(await w.has('id:edit within=' + first)) && !(await w.has('id:delete within=' + first)));
     // Names.
     await w.do('click label:Message', 'type hello @casey.ash', 'wait 300'); await shot('names'); check('names: people are suggested', await w.has('id:name-casey.ashford')); await w.do('key enter', 'wait 100'); check('names: Enter takes the name and sends nothing', await written() === 'hello @casey.ashford ' && !(await find('hello')));
     await w.do('type and @ca', 'wait 200', 'key escape', 'wait 100'); check('names: Esc closes the list and keeps the text', !(await w.has('id:name-casey.ashford')) && await written() === 'hello @casey.ashford and @ca'); await w.do('key ctrl-a', 'type @xanth'); check('names: someone unknown here is found on the server', await until(() => w.has('id:name-' + stranger))); await w.do('key ctrl-a', 'key backspace');

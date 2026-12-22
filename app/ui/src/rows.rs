@@ -41,6 +41,8 @@ pub enum Act {
     Jump(SharedString),
     Thread(SharedString),
     Quote(SharedString),
+    Edit(SharedString, Place),
+    Delete(SharedString),
     /// Choose an emoji to react with.
     Pick(SharedString),
     React { id: SharedString, emoji: String, on: bool },
@@ -149,7 +151,10 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                     .children(content::reactions(id, content, tools, cx)).children((tools.place == Place::Chat).then(|| content::replies(id, content, tools, cx)).flatten()))
                 .child(h_flex().absolute().top_0().right_4().invisible().group_hover("message", |d| d.visible())
                     .when(*sending == Sending::Done, |d| d.child(Button::new("react").ghost().xsmall().icon(icon("smile-plus")).tooltip("Add a reaction").on_click(on(Act::Pick))).when(tools.place == Place::Chat, |d| d.child(Button::new("answer").ghost().xsmall().icon(icon("message-square-text")).tooltip("Reply in a thread").on_click(on(Act::Thread))))
-                        .child(Button::new("quote").ghost().xsmall().icon(icon("reply")).tooltip("Quote in a reply").on_click(on(Act::Quote))))
+                        .child(Button::new("quote").ghost().xsmall().icon(icon("reply")).tooltip("Quote in a reply").on_click(on(Act::Quote)))
+                        .when(*mine, |d| { let (act, id, place) = (tools.act.clone(), id.clone(), tools.place); d
+                            .child(Button::new("edit").ghost().xsmall().icon(icon("pencil")).tooltip("Edit").on_click(move |_, window, cx| act(Act::Edit(id.clone(), place), window, cx)))
+                            .child(Button::new("delete").ghost().xsmall().icon(icon("trash")).tooltip("Delete").on_click(on(Act::Delete))) }))
                     .when(!*mine, |d| d.child(Button::new("unread-from").ghost().xsmall().icon(IconName::EyeOff).tooltip("Mark as unread from here").on_click(on(Act::UnreadFrom))))
                     .child(Button::new("copy").ghost().xsmall().icon(IconName::Copy).tooltip("Copy text")
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string())))))

@@ -6,7 +6,7 @@ pub struct Thread {
     /// The message it started from.
     pub id: String,
     rid: String,
-    rows: Rc<Vec<Row>>,
+    pub(super) rows: Rc<Vec<Row>>,
     scroller: Entity<MessageScrollerState>,
     pub(super) composer: Entity<TextareaState>,
     _typed: Subscription,
@@ -22,7 +22,7 @@ impl ChatWindow {
         if self.thread.as_ref().is_some_and(|t| t.id == id) {
             return self.focus_thread(window, cx);
         }
-        self.names = None;
+        self.leave_box();
         self.save_drafts();
         let text = self.drafts.get(&id).cloned().unwrap_or_default();
         let composer = cx.new(|cx| {
@@ -32,7 +32,7 @@ impl ChatWindow {
         });
         let typed = cx.subscribe_in(&composer, window, |this, c, e: &InputEvent, window, cx| match e {
             InputEvent::Change => {
-                if let Some(id) = this.thread.as_ref().map(|t| t.id.clone()) {
+                if let Some(id) = this.thread.as_ref().filter(|_| !this.is_editing(Place::Thread)).map(|t| t.id.clone()) {
                     let text = c.read(cx).value().to_string();
                     this.keep_text(id, text);
                 }
@@ -60,11 +60,17 @@ impl ChatWindow {
     pub(super) fn close_thread(&mut self) -> bool {
         let open = self.thread.take().is_some();
         if open {
-            self.names = None;
+            self.leave_box();
             self.save_drafts();
             self.engine.send(Command::Thread(None));
         }
         open
+    }
+
+    /// The thread's message box goes away, with whatever was going on in it.
+    fn leave_box(&mut self) {
+        self.editing.take_if(|(_, place)| *place == Place::Thread);
+        self.names = None;
     }
 
     fn thread_lines(&self, id: &str, rid: &str) -> Vec<Row> {
@@ -85,6 +91,9 @@ impl ChatWindow {
     }
 
     fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_editing(Place::Thread) {
+            return self.save_edit(window, cx);
+        }
         let Some(t) = self.thread.as_ref().filter(|_| !self.read_only) else { return };
         let (rid, id, composer, scroller) = (t.rid.clone(), t.id.clone(), t.composer.clone(), t.scroller.clone());
         let body = composer.read(cx).value().to_string();

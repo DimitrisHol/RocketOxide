@@ -149,6 +149,10 @@ pub struct ChatWindow {
     picker: Option<picker::Picker>,
     /// The message the next one will quote.
     quoting: Option<Message>,
+    /// The message being changed, and in which message box.
+    editing: Option<(Message, Place)>,
+    /// The user is asked whether to really delete it.
+    deleting: Option<Message>,
     names: Option<writing::Names>,
     /// The short wait before the server is asked for people.
     finding: Option<Task<()>>,
@@ -256,7 +260,7 @@ impl ChatWindow {
             engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
-            thread: None, picker: None, quoting: None, names: None, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            thread: None, picker: None, quoting: None, editing: None, deleting: None, names: None, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
             active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -336,7 +340,7 @@ impl ChatWindow {
                 self.files.borrow_mut().forget();
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.thread, self.picker, self.quoting) = (None, None, None, None);
-                (self.names, self.finding, self.expected) = (None, None, None);
+                (self.editing, self.deleting, self.names, self.finding, self.expected) = (None, None, None, None, None);
                 clear_pop_ups(cx);
                 self.take_keyboard(cx);
                 self.statuses.clear();
@@ -537,7 +541,7 @@ impl ChatWindow {
         self.held = None;
         if self.open.as_ref() != Some(&rid) {
             self.close_thread();
-            (self.quoting, self.names, self.expected) = (None, None, None);
+            (self.quoting, self.editing, self.names, self.expected) = (None, None, None, None);
             self.save_drafts();
             self.engine.send(Command::Open(Some(rid.clone())));
             if let Some(room) = self.rooms.iter().find(|r| r.rid == rid) {
@@ -625,6 +629,9 @@ impl ChatWindow {
     // ---- writing, reading and pop-ups
 
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        if self.is_editing(Place::Chat) {
+            return;
+        }
         let Some(rid) = self.open.clone() else { return };
         let text = self.composer.read(cx).value().to_string();
         self.keep_text(rid, text);
@@ -646,6 +653,9 @@ impl ChatWindow {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_editing(Place::Chat) {
+            return self.save_edit(window, cx);
+        }
         let Some(rid) = self.open.clone().filter(|_| !self.read_only) else { return };
         let body = self.composer.read(cx).value().to_string();
         if body.trim().is_empty() || self.refuse_command(&body, cx) {
@@ -722,8 +732,17 @@ impl ChatWindow {
             },
             Act::Thread(id) => self.open_thread(id.into(), window, cx),
             Act::Quote(id) => {
+                if self.is_editing(Place::Chat) {
+                    self.stop_editing(window, cx);
+                }
                 self.quoting = self.store.message(&id).ok().flatten();
                 self.focus_chat(window, cx);
+                cx.notify();
+            }
+            Act::Edit(id, place) => self.edit(&id, place, window, cx),
+            Act::Delete(id) => {
+                self.deleting = self.store.message(&id).ok().flatten();
+                self.focus.focus(window, cx);
                 cx.notify();
             }
             Act::Pick(id) => self.pick(id.into(), window, cx),
@@ -886,7 +905,10 @@ impl ChatWindow {
         if self.names.take().is_some() {
             return cx.notify();
         }
-        if self.picker.take().is_some() || self.found.is_none() && (self.quoting.take().is_some() || self.close_thread()) {
+        if self.deleting.is_none() && self.picker.is_none() && self.found.is_none() && self.stop_editing(window, cx) {
+            return;
+        }
+        if self.deleting.take().is_some() || self.picker.take().is_some() || self.found.is_none() && (self.quoting.take().is_some() || self.close_thread()) {
             self.focus_chat(window, cx);
             return cx.notify();
         }
@@ -1148,6 +1170,7 @@ impl Render for ChatWindow {
             .children(self.thread.as_ref().map(|t| self.draw_thread(t, window, cx)))
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
+            .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .child(self.themes.clone())
             // By now every picture on screen has been looked for.
             .child({

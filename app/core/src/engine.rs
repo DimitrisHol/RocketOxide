@@ -1,0 +1,508 @@
+//! Runs in the background: keeps the database up to date and tells the window what changed.
+//! The window never waits for it. It reads the same database directly.
+
+use crate::api::{Api, Error, Lists, Session, history_call};
+use crate::gate::{Gate, Who};
+use crate::live::{self, Live};
+use crate::model::{Message, RoomInfo, Status};
+use crate::store::{Room, Store};
+use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::Instant;
+
+pub struct Config {
+    /// Folder for the database and the request log.
+    pub data: PathBuf,
+    /// Keep the login in Windows Credential Manager.
+    pub remember: bool,
+}
+
+impl Config {
+    pub fn database(&self) -> PathBuf {
+        self.data.join("chat.sqlite")
+    }
+}
+
+pub enum Command {
+    Login { server: String, user: String, password: String, code: Option<String> },
+    Open(Option<String>),
+    /// The user scrolled past the oldest stored message.
+    Older(String),
+    /// The user pressed "try again" after the app stopped itself.
+    Resume,
+    Logout,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    LoggedOut { reason: Option<String>, code_needed: bool },
+    LoggedIn { username: String, server: String },
+    Connecting,
+    Online,
+    Offline { retry_in: Duration },
+    Stopped(String),
+    Rooms,
+    Messages(String),
+    Statuses(Vec<(String, Status)>),
+    /// A page is on its way. `wait` is how long the app holds back first, to go easy on the server.
+    Loading { rid: String, wait: Duration },
+    Loaded { rid: String, error: Option<String> },
+    /// Chats whose recent history is stored, out of all chats with messages.
+    Progress { done: usize, total: usize },
+}
+
+#[derive(Clone)]
+pub struct Handle(UnboundedSender<Command>);
+
+impl Handle {
+    pub fn send(&self, c: Command) {
+        let _ = self.0.send(c);
+    }
+}
+
+pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(&config.data)?;
+    let store = Store::open(&config.database())?;
+    let (tx, commands) = unbounded_channel();
+    let (events, rx) = unbounded_channel();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    std::thread::Builder::new().name("engine".into()).spawn(move || {
+        let gate = Arc::new(Gate::new(Some(config.data.join("requests.log"))));
+        let engine = Engine {
+            store, api: Api::new(gate.clone()), gate, events, remember: config.remember, session: None, live: None, connected: false, synced: false,
+            syncing: false, cursor: None, open: None, opened_at: Instant::now(), current: HashSet::new(), checked: HashSet::new(),
+            refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
+        };
+        let local = tokio::task::LocalSet::new();
+        if let Err(e) = local.block_on(&runtime, engine.run(commands)) {
+            eprintln!("the database failed: {e}");
+        }
+    })?;
+    Ok((Handle(tx), rx))
+}
+
+enum Done {
+    Login(Result<Session, Error>),
+    Lists(Result<Lists, Error>, bool),
+    Presence(Result<Vec<(String, Status)>, Error>),
+    Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
+    Nothing,
+}
+
+struct PageJob {
+    rid: String,
+    before: Option<i64>,
+    who: Who,
+    sent: Rc<Cell<bool>>,
+    abort: AbortHandle,
+}
+
+struct LiveLink {
+    watch: UnboundedSender<Option<String>>,
+    events: UnboundedReceiver<Live>,
+}
+
+struct Engine {
+    store: Store,
+    api: Api,
+    gate: Arc<Gate>,
+    events: UnboundedSender<Event>,
+    remember: bool,
+    session: Option<Session>,
+    live: Option<LiveLink>,
+    connected: bool,
+    /// The chat list is up to date on this connection.
+    synced: bool,
+    syncing: bool,
+    cursor: Option<i64>,
+    open: Option<String>,
+    opened_at: Instant,
+    /// Chats with nothing missing up to now. The live connection keeps them that way until it drops.
+    current: HashSet<String>,
+    /// Chats whose newest page was compared with the server on this connection, for edits and deletions.
+    checked: HashSet<String>,
+    refused: HashSet<String>,
+    jobs: FuturesUnordered<LocalBoxFuture<'static, (u32, Done)>>,
+    pages: Vec<PageJob>,
+    /// Goes up at every login and logout, so late answers for another session are thrown away.
+    generation: u32,
+    /// Goes up whenever the live connection drops. A newest page from before that may have a gap after it.
+    epoch: u32,
+    progress: (usize, usize),
+}
+
+const SERVICE: &str = "RocketOxide";
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+type Stored = rusqlite::Result<()>;
+
+impl Engine {
+    async fn run(mut self, mut commands: UnboundedReceiver<Command>) -> Stored {
+        self.restore()?;
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                c = commands.recv() => match c { Some(c) => self.command(c)?, None => return Ok(()) },
+                e = async { match self.live.as_mut() { Some(l) => l.events.recv().await, None => std::future::pending().await } } => match e {
+                    Some(e) => self.live_event(e)?,
+                    None => self.live = None,
+                },
+                Some((generation, done)) = self.jobs.next(), if !self.jobs.is_empty() => if generation == self.generation { self.finished(done)? },
+                _ = tick.tick() => {}
+            }
+            self.pump()?;
+        }
+    }
+
+    fn tell(&self, e: Event) {
+        let _ = self.events.send(e);
+    }
+
+    fn job(&self, f: impl Future<Output = Done> + 'static) {
+        let generation = self.generation;
+        self.jobs.push(Box::pin(async move { (generation, f.await) }));
+    }
+
+    // ---- login
+
+    fn restore(&mut self) -> Stored {
+        let (server, uid, username) = (self.store.meta("server")?, self.store.meta("uid")?, self.store.meta("username")?);
+        if let (true, Some(server), Some(uid), Some(username)) = (self.remember, server, uid, username) {
+            if let Ok(token) = credential(&server, &uid).and_then(|c| c.get_password()) {
+                self.begin(Session { server, uid, username, token });
+                return Ok(());
+            }
+        }
+        self.tell(Event::LoggedOut { reason: None, code_needed: false });
+        Ok(())
+    }
+
+    fn begin(&mut self, s: Session) {
+        let (watch, watched) = unbounded_channel();
+        let (out, events) = unbounded_channel();
+        tokio::task::spawn_local(live::run(s.clone(), self.gate.clone(), watched, out));
+        self.live = Some(LiveLink { watch, events });
+        self.tell(Event::LoggedIn { username: s.username.clone(), server: s.server.clone() });
+        self.tell(Event::Rooms);
+        self.tell(Event::Connecting);
+        self.session = Some(s);
+    }
+
+    /// Ends the session on this PC. The stored messages go only when the user asked to log out.
+    fn end(&mut self, reason: Option<String>, forget: bool) -> Stored {
+        self.generation += 1;
+        self.disconnect();
+        self.live = None;
+        self.pages.clear();
+        self.cursor = None;
+        self.open = None;
+        self.refused.clear();
+        if let Some(s) = self.session.take() {
+            if let Ok(c) = credential(&s.server, &s.uid) {
+                let _ = c.delete_credential();
+            }
+        }
+        if forget {
+            self.store.clear()?;
+            self.tell(Event::Rooms);
+        }
+        self.tell(Event::LoggedOut { reason, code_needed: false });
+        Ok(())
+    }
+
+    fn disconnect(&mut self) {
+        (self.connected, self.synced, self.syncing) = (false, false, false);
+        self.current.clear();
+        self.checked.clear();
+        self.epoch += 1;
+        self.cancel(|_| true);
+    }
+
+    /// Takes back requests that have not been sent yet, and forgets them so they can be asked again.
+    fn cancel(&mut self, unwanted: impl Fn(&PageJob) -> bool) {
+        self.pages.retain(|p| {
+            let drop = !p.sent.get() && unwanted(p);
+            if drop {
+                p.abort.abort();
+            }
+            !drop
+        });
+    }
+
+    fn command(&mut self, c: Command) -> Stored {
+        match c {
+            Command::Login { server, user, password, code } => {
+                if self.session.is_some() {
+                    return Ok(());
+                }
+                self.gate.resume();
+                self.generation += 1;
+                self.tell(Event::Connecting);
+                let api = self.api.clone();
+                self.job(async move { Done::Login(api.login(&server, &user, &password, code.as_deref()).await) });
+            }
+            Command::Open(rid) => {
+                // A request nobody waits for any more is not sent.
+                self.cancel(|p| p.who == Who::User && Some(&p.rid) != rid.as_ref());
+                self.opened_at = Instant::now();
+                if let Some(rid) = &rid {
+                    self.refused.remove(rid);
+                }
+                if let Some(l) = &self.live {
+                    let _ = l.watch.send(rid.clone());
+                }
+                self.open = rid;
+            }
+            Command::Older(rid) => {
+                if let Some(c) = self.store.room(&rid)?.and_then(|r| r.coverage) {
+                    if self.synced && c.has_older {
+                        self.fetch(&rid, Some(c.from), Who::User)?;
+                    }
+                }
+            }
+            Command::Resume => {
+                self.gate.resume();
+                self.tell(if self.connected { Event::Online } else { Event::Connecting });
+            }
+            Command::Logout => {
+                if let Some(s) = self.session.clone() {
+                    self.end(None, true)?;
+                    let api = self.api.clone();
+                    self.job(async move {
+                        let _ = api.logout(&s).await;
+                        Done::Nothing
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- answers
+
+    fn finished(&mut self, done: Done) -> Stored {
+        match done {
+            Done::Nothing => {}
+            Done::Login(Ok(s)) => {
+                let same = self.store.meta("server")?.as_ref() == Some(&s.server) && self.store.meta("uid")?.as_ref() == Some(&s.uid);
+                if !same {
+                    self.store.clear()?; // another account never sees these messages
+                }
+                for (k, v) in [("server", &s.server), ("uid", &s.uid), ("username", &s.username)] {
+                    self.store.set_meta(k, v)?;
+                }
+                if self.remember {
+                    let _ = credential(&s.server, &s.uid).and_then(|c| c.set_password(&s.token));
+                }
+                self.begin(s);
+            }
+            Done::Login(Err(e)) => self.tell(Event::LoggedOut { code_needed: e == Error::CodeNeeded, reason: Some(e.to_string()) }),
+            Done::Lists(Ok(l), complete) => {
+                self.syncing = false;
+                if !self.connected {
+                    return Ok(());
+                }
+                let me = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
+                self.store.save_subscriptions(&l.subscriptions)?;
+                self.store.save_rooms(&l.rooms, &me)?;
+                if complete {
+                    self.store.keep_only(&l.subscriptions.iter().map(|s| s.rid.clone()).collect::<Vec<_>>())?;
+                } else {
+                    self.store.remove_rooms(&l.removed)?;
+                }
+                self.cursor = Some(l.cursor);
+                self.synced = true;
+                self.current = self.store.rooms()?.into_iter().filter(|r| r.coverage.is_some_and(|c| c.to >= r.last_ts)).map(|r| r.rid).collect();
+                self.tell(Event::Rooms);
+                self.tell(Event::Online);
+            }
+            Done::Lists(Err(e), _) => {
+                self.syncing = false;
+                self.trouble(e)?;
+            }
+            Done::Presence(Ok(list)) => self.tell(Event::Statuses(list)),
+            Done::Presence(Err(e)) => self.trouble(e)?,
+            Done::Page { rid, before, epoch, result } => {
+                self.pages.retain(|p| !(p.rid == rid && p.before == before));
+                if before.is_none() && epoch != self.epoch {
+                    return Ok(()); // the connection dropped meanwhile, so messages may be missing after this page
+                }
+                match result {
+                    Ok(page) => {
+                        if self.store.room(&rid)?.is_none() {
+                            return Ok(()); // left the chat meanwhile
+                        }
+                        self.store.save_page(&rid, &page, before, crate::api::PAGE)?;
+                        if before.is_none() {
+                            self.current.insert(rid.clone());
+                            self.checked.insert(rid.clone());
+                        }
+                        self.tell(Event::Messages(rid.clone()));
+                        self.tell(Event::Loaded { rid, error: None });
+                    }
+                    Err(e) => {
+                        let shown = e.to_string();
+                        if matches!(e, Error::Rejected(_)) {
+                            self.refused.insert(rid.clone());
+                        }
+                        self.tell(Event::Loaded { rid, error: Some(shown) });
+                        self.trouble(e)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn trouble(&mut self, e: Error) -> Stored {
+        match e {
+            Error::LoggedOut => self.end(Some(e.to_string()), false)?,
+            Error::Stopped(why) => self.tell(Event::Stopped(why)),
+            _ => if let Some(why) = self.gate.stopped() {
+                self.tell(Event::Stopped(why));
+            },
+        }
+        Ok(())
+    }
+
+    // ---- live events
+
+    fn live_event(&mut self, e: Live) -> Stored {
+        match e {
+            Live::Ready => {
+                self.connected = true;
+                if let (Some(l), Some(rid)) = (&self.live, &self.open) {
+                    let _ = l.watch.send(Some(rid.clone()));
+                }
+                if let Some(s) = self.session.clone() {
+                    let api = self.api.clone();
+                    self.job(async move { Done::Presence(api.presence(&s).await) });
+                }
+            }
+            Live::Lost { retry_in } => {
+                self.disconnect();
+                self.tell(Event::Offline { retry_in });
+            }
+            Live::LoggedOut => self.end(Some(Error::LoggedOut.to_string()), false)?,
+            Live::Message(m) => {
+                // The server also sends messages from public channels the user never joined.
+                if self.store.room(&m.rid)?.is_none() {
+                    return Ok(());
+                }
+                self.store.save_live(&m, self.current.contains(&m.rid))?;
+                self.tell(Event::Messages(m.rid));
+                self.tell(Event::Rooms);
+            }
+            Live::Deleted { id } => {
+                self.store.delete_message(&id)?;
+                if let Some(rid) = &self.open {
+                    self.tell(Event::Messages(rid.clone()));
+                }
+            }
+            Live::Chat(s) => {
+                let new = self.store.room(&s.rid)?.is_none();
+                self.store.save_subscriptions(std::slice::from_ref(&s))?;
+                if new {
+                    // Its first message may have arrived before we knew the chat, so have its history fetched.
+                    self.store.save_rooms(&[RoomInfo { rid: s.rid, last_ts: Some(now_ms()), uids: vec![], last_message: None }], "")?;
+                }
+                self.tell(Event::Rooms);
+            }
+            Live::ChatGone(rid) => {
+                self.store.remove_rooms(std::slice::from_ref(&rid))?;
+                self.current.remove(&rid);
+                self.tell(Event::Rooms);
+            }
+            Live::Room(r) => {
+                let me = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
+                self.store.save_rooms(&[RoomInfo { last_message: None, ..r }], &me)?;
+                self.tell(Event::Rooms);
+            }
+            Live::Status(uid, status) => self.tell(Event::Statuses(vec![(uid, status)])),
+        }
+        Ok(())
+    }
+
+    // ---- deciding what to ask next
+
+    fn pump(&mut self) -> Stored {
+        let Some(s) = self.session.clone() else { return Ok(()) };
+        if !self.connected || self.gate.stopped().is_some() {
+            return Ok(());
+        }
+        if !self.synced {
+            if !self.syncing {
+                self.syncing = true;
+                let (api, cursor) = (self.api.clone(), self.cursor);
+                self.job(async move { Done::Lists(api.lists(&s, cursor).await, cursor.is_none()) });
+            }
+            return Ok(());
+        }
+        // The chat on screen comes first.
+        if let Some(rid) = self.open.clone() {
+            if !self.current.contains(&rid) && !self.refused.contains(&rid) {
+                self.fetch(&rid, None, Who::User)?;
+            }
+        }
+        let rooms: Vec<Room> = self.store.rooms()?.into_iter().filter(|r| r.last_ts > 0).collect();
+        let progress = (rooms.iter().filter(|r| self.current.contains(&r.rid) || self.refused.contains(&r.rid)).count(), rooms.len());
+        if progress != self.progress {
+            self.progress = progress;
+            self.tell(Event::Progress { done: progress.0, total: progress.1 });
+        }
+        if self.pages.iter().any(|p| p.who == Who::Background) {
+            return Ok(());
+        }
+        // Then the open chat's edits and deletions, once it has been open for a moment. Then everything else, newest first.
+        let recheck = self.open.as_ref().filter(|rid| self.current.contains(*rid) && !self.checked.contains(*rid) && !self.refused.contains(*rid)
+            && self.opened_at.elapsed() > Duration::from_secs(2)).cloned();
+        let next = recheck.or_else(|| rooms.into_iter().map(|r| r.rid)
+            .find(|rid| !self.current.contains(rid) && !self.refused.contains(rid) && !self.pages.iter().any(|p| &p.rid == rid)));
+        match next {
+            Some(rid) => self.fetch(&rid, None, Who::Background),
+            None => Ok(()),
+        }
+    }
+
+    fn fetch(&mut self, rid: &str, before: Option<i64>, who: Who) -> Stored {
+        let (Some(s), Some(room)) = (self.session.clone(), self.store.room(rid)?) else { return Ok(()) };
+        if let Some(p) = self.pages.iter().find(|p| p.rid == rid && p.before == before) {
+            if p.who == Who::User || who == Who::Background || p.sent.get() {
+                return Ok(());
+            }
+            // The user opened a chat that was only queued in the background: ask again, ahead of the queue.
+            self.cancel(|p| p.rid == rid && p.before == before);
+        }
+        if who == Who::User {
+            self.tell(Event::Loading { rid: rid.to_owned(), wait: self.gate.delay(history_call(room.kind)) });
+        }
+        let sent = Rc::new(Cell::new(false));
+        let (api, rid, kind, mark, epoch) = (self.api.clone(), rid.to_owned(), room.kind, sent.clone(), self.epoch);
+        let id = rid.clone();
+        let (page, abort) = abortable(async move { api.history(&s, &id, kind, before, who, || mark.set(true)).await });
+        self.pages.push(PageJob { rid: rid.clone(), before, who, sent: sent.clone(), abort });
+        self.job(async move {
+            match page.await {
+                Ok(result) => Done::Page { rid, before, epoch, result },
+                // Taken back before it was sent.
+                Err(_) => Done::Nothing,
+            }
+        });
+        Ok(())
+    }
+}
+
+fn credential(server: &str, uid: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(SERVICE, &format!("{uid} at {server}"))
+}

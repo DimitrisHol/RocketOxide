@@ -1,0 +1,309 @@
+//! The one door every REST request goes through. It exists to protect the server:
+//! only listed calls, few per minute, two at a time, and a full stop when the server struggles.
+
+use rand::Rng;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+
+/// Everything the app is able to ask. There is no way to send anything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Call {
+    Login,
+    Logout,
+    Subscriptions,
+    Rooms,
+    Presence,
+    ChannelHistory,
+    GroupHistory,
+    DirectHistory,
+}
+
+impl Call {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Logout => "logout",
+            Self::Subscriptions => "subscriptions.get",
+            Self::Rooms => "rooms.get",
+            Self::Presence => "users.presence",
+            Self::ChannelHistory => "channels.history",
+            Self::GroupHistory => "groups.history",
+            Self::DirectHistory => "im.history",
+        }
+    }
+
+    pub fn is_post(self) -> bool {
+        matches!(self, Self::Login | Self::Logout)
+    }
+}
+
+/// The user is waiting for it, or it is only filling in history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    User,
+    Background,
+}
+
+pub const WINDOW: Duration = Duration::from_secs(60);
+pub const PER_CALL: usize = 5;
+/// Background work leaves the rest of each call's allowance to the user.
+pub const BACKGROUND_PER_CALL: usize = 3;
+pub const BACKGROUND_TOTAL: usize = 5;
+pub const AT_ONCE: usize = 2;
+pub const ERRORS_BEFORE_STOP: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Fine,
+    /// "Too many requests", with how long the server asked us to wait.
+    TooMany(Option<Duration>),
+    /// A server error, or no answer in time.
+    ServerTrouble,
+    /// The request never reached the server.
+    Unreachable,
+}
+
+#[derive(Default)]
+struct State {
+    sent: HashMap<Call, VecDeque<Instant>>,
+    background: VecDeque<Instant>,
+    waiting_users: HashMap<Call, usize>,
+    paused_until: Option<Instant>,
+    errors: u32,
+    stopped: Option<String>,
+}
+
+pub struct Gate {
+    state: Mutex<State>,
+    slots: Arc<Semaphore>,
+    changed: Notify,
+    log: Mutex<Option<File>>,
+}
+
+/// Permission for one request. Dropping it frees the place for the next one.
+#[derive(Debug)]
+pub struct Pass(#[allow(dead_code)] OwnedSemaphorePermit);
+
+fn prune(q: &mut VecDeque<Instant>, now: Instant) {
+    while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
+        q.pop_front();
+    }
+}
+
+/// How long until fewer than `limit` of these are inside the window.
+fn room_in(q: &VecDeque<Instant>, limit: usize, now: Instant) -> Duration {
+    if q.len() < limit { Duration::ZERO } else { (q[q.len() - limit] + WINDOW).saturating_duration_since(now) }
+}
+
+impl State {
+    fn wait(&mut self, call: Call, who: Who, now: Instant) -> Duration {
+        let mut wait = self.paused_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        let q = self.sent.entry(call).or_default();
+        prune(q, now);
+        prune(&mut self.background, now);
+        wait = wait.max(room_in(q, if who == Who::User { PER_CALL } else { BACKGROUND_PER_CALL }, now));
+        if who == Who::Background {
+            wait = wait.max(room_in(&self.background, BACKGROUND_TOTAL, now));
+            if self.waiting_users.get(&call).is_some_and(|n| *n > 0) {
+                wait = wait.max(Duration::from_secs(1));
+            }
+        }
+        wait
+    }
+}
+
+struct Waiting<'a>(&'a Gate, Call);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        *self.0.state.lock().unwrap().waiting_users.entry(self.1).or_insert(1) -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+
+impl Gate {
+    pub fn new(log: Option<PathBuf>) -> Self {
+        let log = log.and_then(|p| {
+            if std::fs::metadata(&p).is_ok_and(|m| m.len() > 2_000_000) {
+                let _ = std::fs::rename(&p, p.with_extension("old.log"));
+            }
+            OpenOptions::new().create(true).append(true).open(p).ok()
+        });
+        Self { state: Mutex::default(), slots: Arc::new(Semaphore::new(AT_ONCE)), changed: Notify::new(), log: Mutex::new(log) }
+    }
+
+    /// Waits for permission. Fails only when the app has stopped itself.
+    pub async fn enter(&self, call: Call, who: Who) -> Result<Pass, String> {
+        let _waiting = (who == Who::User).then(|| {
+            *self.state.lock().unwrap().waiting_users.entry(call).or_default() += 1;
+            Waiting(self, call)
+        });
+        loop {
+            let changed = self.changed.notified();
+            let slot = self.slots.clone().acquire_owned().await.expect("never closed");
+            let wait = {
+                let mut s = self.state.lock().unwrap();
+                if let Some(why) = &s.stopped {
+                    return Err(why.clone());
+                }
+                let now = Instant::now();
+                let wait = s.wait(call, who, now);
+                if wait.is_zero() {
+                    s.sent.entry(call).or_default().push_back(now);
+                    if who == Who::Background {
+                        s.background.push_back(now);
+                    }
+                    return Ok(Pass(slot));
+                }
+                wait
+            };
+            drop(slot);
+            tokio::select! { _ = tokio::time::sleep(wait) => {}, _ = changed => {} }
+        }
+    }
+
+    /// How long the user would have to wait for this call right now.
+    pub fn delay(&self, call: Call) -> Duration {
+        self.state.lock().unwrap().wait(call, Who::User, Instant::now())
+    }
+
+    pub fn report(&self, outcome: Outcome) {
+        let mut s = self.state.lock().unwrap();
+        let pause = match outcome {
+            Outcome::Fine => {
+                s.errors = 0;
+                return;
+            }
+            Outcome::Unreachable => return,
+            Outcome::TooMany(asked) => asked.unwrap_or_default().clamp(WINDOW, Duration::from_secs(3600)),
+            Outcome::ServerTrouble => {
+                s.errors += 1;
+                if s.errors >= ERRORS_BEFORE_STOP {
+                    s.stopped = Some(format!("The server failed {ERRORS_BEFORE_STOP} times in a row, so the app stopped asking."));
+                }
+                backoff(s.errors + 1)
+            }
+        };
+        let until = Instant::now() + pause;
+        s.paused_until = Some(s.paused_until.map_or(until, |t| t.max(until)));
+        drop(s);
+        self.changed.notify_waiters();
+    }
+
+    pub fn stopped(&self) -> Option<String> {
+        self.state.lock().unwrap().stopped.clone()
+    }
+
+    /// Only for the user's own "try again". The per-minute counts are kept.
+    pub fn resume(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.stopped = None;
+        s.errors = 0;
+    }
+
+    /// One line per request: when, what, result, time taken and size. Never message text or tokens.
+    pub fn note(&self, what: &str, result: &str, took: Duration, bytes: usize) {
+        if let Some(f) = self.log.lock().unwrap().as_mut() {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+            let _ = writeln!(f, "{} {what} {result} {}ms {bytes}B", crate::model::to_iso(now), took.as_millis());
+        }
+    }
+}
+
+/// 2, 4, 8 ... up to 60 seconds, shortened by a random part so that clients don't all return together.
+pub fn backoff(attempt: u32) -> Duration {
+    let full = 2f64.powi(attempt.min(6) as i32).min(60.0);
+    Duration::from_secs_f64(full * rand::rng().random_range(0.5..1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn count_within(gate: &Gate, call: Call, who: Who, time: Duration) -> usize {
+        let end = Instant::now() + time;
+        let mut n = 0;
+        while let Ok(pass) = tokio::time::timeout_at(end, gate.enter(call, who)).await {
+            drop(pass.unwrap());
+            n += 1;
+        }
+        n
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn never_more_than_five_a_minute_per_call() {
+        let gate = Gate::new(None);
+        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::User, Duration::from_secs(59)).await, 5);
+        assert!(gate.delay(Call::ChannelHistory) > Duration::ZERO);
+        assert_eq!(gate.delay(Call::DirectHistory), Duration::ZERO, "other calls have their own allowance");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_leaves_room_for_the_user() {
+        let gate = Gate::new(None);
+        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::Background, Duration::from_secs(59)).await, 3);
+        assert_eq!(gate.delay(Call::ChannelHistory), Duration::ZERO);
+        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::User, Duration::from_millis(500)).await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_total_is_capped_across_calls() {
+        let gate = Gate::new(None);
+        let mut n = 0;
+        for call in [Call::ChannelHistory, Call::GroupHistory, Call::DirectHistory] {
+            n += count_within(&gate, call, Who::Background, Duration::from_secs(1)).await;
+        }
+        assert_eq!(n, BACKGROUND_TOTAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_at_a_time() {
+        let gate = Gate::new(None);
+        let a = gate.enter(Call::Rooms, Who::User).await.unwrap();
+        let _b = gate.enter(Call::Subscriptions, Who::User).await.unwrap();
+        let third = tokio::time::timeout(Duration::from_secs(5), gate.enter(Call::Presence, Who::User));
+        assert!(third.await.is_err());
+        drop(a);
+        assert!(gate.enter(Call::Presence, Who::User).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn too_many_requests_pauses_every_call() {
+        let gate = Gate::new(None);
+        gate.report(Outcome::TooMany(Some(Duration::from_secs(90))));
+        assert_eq!(count_within(&gate, Call::Rooms, Who::User, Duration::from_secs(89)).await, 0);
+        assert_eq!(count_within(&gate, Call::Rooms, Who::User, Duration::from_secs(2)).await, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_errors_in_a_row_stop_everything_until_resumed() {
+        let gate = Gate::new(None);
+        gate.report(Outcome::ServerTrouble);
+        gate.report(Outcome::ServerTrouble);
+        gate.report(Outcome::Fine);
+        gate.report(Outcome::ServerTrouble);
+        gate.report(Outcome::ServerTrouble);
+        assert!(gate.stopped().is_none(), "a success in between starts the count again");
+        gate.report(Outcome::ServerTrouble);
+        assert!(gate.enter(Call::Rooms, Who::User).await.is_err());
+        tokio::time::advance(Duration::from_secs(86_400)).await;
+        assert!(gate.enter(Call::Rooms, Who::User).await.is_err(), "never restarts by itself");
+        gate.resume();
+        assert!(gate.enter(Call::Rooms, Who::User).await.is_ok());
+    }
+
+    #[test]
+    fn backoff_grows_and_stays_under_a_minute() {
+        for attempt in 1..50 {
+            let s = backoff(attempt).as_secs_f64();
+            assert!((1.0..=60.0).contains(&s));
+        }
+        assert!(backoff(20) >= Duration::from_secs(30));
+    }
+}

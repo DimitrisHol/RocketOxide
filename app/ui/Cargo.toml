@@ -1,0 +1,13 @@
+[package]
+name = "rocketoxide"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Lets a test script click, type and take screenshots in the real window. Never in normal builds.
+driver = ["gpui-kit/driver-in-release"]
+
+[dependencies]
+rocketoxide-core = { path = "../core" }
+gpui-kit = "1"

@@ -1,0 +1,10 @@
+# Logins for the local test server
+.env
+
+# Notes that stay on this PC
+/private/
+
+# Local data and leftovers
+*.sqlite*
+*.log
+testserver/bulk.tmp.js

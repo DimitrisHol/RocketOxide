@@ -1,0 +1,440 @@
+//! Everything the app remembers. SQLite in one file, with a full-text index over message text.
+//!
+//! A message's row number is made from its time, so "newest first" is simply the order of the
+//! row numbers. That lets search stop after the first page instead of sorting every match.
+
+use crate::model::{Message, RoomInfo, RoomKind, Subscription};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::path::Path;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+pub type Result<T> = rusqlite::Result<T>;
+
+const SLOTS: i64 = 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Room {
+    pub rid: String,
+    pub kind: RoomKind,
+    pub name: String,
+    pub display: String,
+    pub other_uid: Option<String>,
+    pub unread: i64,
+    pub mentions: i64,
+    pub alert: bool,
+    pub last_ts: i64,
+    pub coverage: Option<Coverage>,
+}
+
+/// The stretch of a chat's history that is stored without gaps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Coverage {
+    pub from: i64,
+    pub to: i64,
+    /// Whether the server has messages older than `from`.
+    pub has_older: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub message: Message,
+    pub room: String,
+    pub kind: RoomKind,
+}
+
+pub struct Store {
+    db: Connection,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS room(
+  rid TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, display TEXT NOT NULL, other_uid TEXT,
+  unread INTEGER NOT NULL, mentions INTEGER NOT NULL, alert INTEGER NOT NULL, open INTEGER NOT NULL,
+  last_ts INTEGER NOT NULL DEFAULT 0, covered_from INTEGER, covered_to INTEGER, has_older INTEGER NOT NULL DEFAULT 1
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS message(
+  n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
+  body TEXT NOT NULL, system TEXT, edited INTEGER NOT NULL, in_thread INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
+CREATE VIRTUAL TABLE IF NOT EXISTS message_text USING fts5(
+  body, content='', contentless_delete=1, prefix='2 3', tokenize='unicode61');
+";
+
+const MESSAGE: &str = "m.n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.in_thread, m.updated_at";
+
+fn message(r: &Row) -> Result<Message> {
+    Ok(Message {
+        ts: r.get::<_, i64>(0)?.div_euclid(SLOTS), id: r.get(1)?, rid: r.get(2)?, username: r.get(3)?, sender: r.get(4)?,
+        body: r.get(5)?, system: r.get(6)?, edited: r.get(7)?, in_thread: r.get(8)?, updated_at: r.get(9)?,
+    })
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::prepare(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(db: Connection) -> Result<Self> {
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
+        db.execute_batch(SCHEMA)?;
+        db.set_prepared_statement_cache_capacity(64);
+        Ok(Self { db })
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        self.db.prepare_cached("SELECT value FROM meta WHERE key = ?")?.query_row([key], |r| r.get(0)).optional()
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.db.prepare_cached("INSERT OR REPLACE INTO meta VALUES(?, ?)")?.execute([key, value])?;
+        Ok(())
+    }
+
+    /// Forgets everything, for logging out or switching to another account.
+    pub fn clear(&mut self) -> Result<()> {
+        self.db.execute_batch("BEGIN; DELETE FROM message; DELETE FROM room; DELETE FROM meta;
+            INSERT INTO message_text(message_text) VALUES('delete-all'); COMMIT; VACUUM;")
+    }
+
+    // ---- chats
+
+    pub fn save_subscriptions(&mut self, subs: &[Subscription]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        {
+            let mut q = tx.prepare_cached("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open) VALUES(?,?,?,?,?,?,?,?)
+                ON CONFLICT(rid) DO UPDATE SET kind = excluded.kind, name = excluded.name, display = excluded.display,
+                unread = excluded.unread, mentions = excluded.mentions, alert = excluded.alert, open = excluded.open")?;
+            for s in subs {
+                q.execute(params![s.rid, s.kind.code(), s.name, s.display, s.unread, s.mentions, s.alert, s.open])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Adds what the room list knows. Chats without a subscription are ignored.
+    pub fn save_rooms(&mut self, rooms: &[RoomInfo], me: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for r in rooms {
+            let other = r.uids.iter().find(|u| *u != me).or(r.uids.first());
+            let known = tx.prepare_cached("UPDATE room SET last_ts = max(last_ts, ifnull(?2, 0)), other_uid = ifnull(?3, other_uid) WHERE rid = ?1")?
+                .execute(params![r.rid, r.last_ts, other])?;
+            if let (1, Some(m)) = (known, &r.last_message) {
+                put(&tx, m)?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Removes chats the user is no longer in, with their messages.
+    pub fn remove_rooms(&mut self, rids: &[String]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for rid in rids {
+            tx.execute("DELETE FROM message_text WHERE rowid IN (SELECT n FROM message WHERE rid = ?)", [rid])?;
+            tx.execute("DELETE FROM message WHERE rid = ?", [rid])?;
+            tx.execute("DELETE FROM room WHERE rid = ?", [rid])?;
+        }
+        tx.commit()
+    }
+
+    /// After a complete list from the server, drops every chat that is not on it.
+    pub fn keep_only(&mut self, rids: &[String]) -> Result<()> {
+        let keep: std::collections::HashSet<_> = rids.iter().collect();
+        let gone: Vec<String> = self.db.prepare("SELECT rid FROM room")?.query_map([], |r| r.get::<_, String>(0))?
+            .filter(|r| r.as_ref().map_or(true, |r| !keep.contains(r))).collect::<Result<_>>()?;
+        self.remove_rooms(&gone)
+    }
+
+    pub fn rooms(&self) -> Result<Vec<Room>> {
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older
+            FROM room WHERE open = 1 ORDER BY last_ts DESC, rid")?.query_map([], room)?.collect()
+    }
+
+    pub fn room(&self, rid: &str) -> Result<Option<Room>> {
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older
+            FROM room WHERE rid = ?")?.query_row([rid], room).optional()
+    }
+
+    // ---- messages
+
+    /// Stores one live message. `contiguous` says nothing was missed since the last stored one.
+    pub fn save_live(&mut self, m: &Message, contiguous: bool) -> Result<()> {
+        let tx = self.db.transaction()?;
+        put(&tx, m)?;
+        tx.execute("UPDATE room SET last_ts = max(last_ts, ?2) WHERE rid = ?1", params![m.rid, m.ts])?;
+        if contiguous {
+            tx.execute("UPDATE room SET covered_to = max(covered_to, ?2) WHERE rid = ?1 AND covered_to IS NOT NULL", params![m.rid, m.ts])?;
+        }
+        tx.commit()
+    }
+
+    /// Stores a page of history that ends at `before`, or at the present when `before` is None.
+    /// Messages stored for that stretch but missing from the page were deleted on the server.
+    pub fn save_page(&mut self, rid: &str, page: &[Message], before: Option<i64>, asked_for: usize) -> Result<()> {
+        let old = self.room(rid)?.and_then(|r| r.coverage);
+        let has_older = page.len() >= asked_for;
+        let oldest = page.iter().map(|m| m.ts).min();
+        let newest = page.iter().map(|m| m.ts).max();
+        let tx = self.db.transaction()?;
+        // With nothing older on the server, the page describes everything up to its end.
+        let from = if has_older { oldest.unwrap_or(0) } else { 0 };
+        // A live message can land while the page is on its way, so nothing newer than the page is judged.
+        let to = before.or(newest).unwrap_or(0);
+        let ids: std::collections::HashSet<&str> = page.iter().map(|m| m.id.as_str()).collect();
+        // The very first and last millisecond may hold messages the page cut off.
+        let judged = (if has_older { from + 1 } else { from }, if before.is_some() { to } else { to + 1 });
+        let gone: Vec<i64> = tx.prepare_cached("SELECT n, id FROM message WHERE rid = ? AND n >= ? AND n < ?")?
+            .query_map(params![rid, judged.0 * SLOTS, judged.1 * SLOTS], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok()).filter(|(_, id)| !ids.contains(id.as_str())).map(|(n, _)| n).collect();
+        for n in gone {
+            delete_row(&tx, n)?;
+        }
+        for m in page {
+            put(&tx, m)?;
+        }
+        let last_ts: i64 = tx.query_row("SELECT last_ts FROM room WHERE rid = ?", [rid], |r| r.get(0)).optional()?.unwrap_or(0);
+        let c = match (before, old) {
+            // Older page joined onto what we had.
+            (Some(_), Some(c)) => Coverage { from: from.min(c.from), to: c.to, has_older },
+            // Newest page that reaches back into what we had.
+            (None, Some(c)) if from <= c.to => Coverage { from: from.min(c.from), to: to.max(last_ts).max(c.to), has_older: has_older && c.has_older },
+            // Nothing before it, or a gap in between: start again from this page.
+            _ => Coverage { from, to: to.max(last_ts), has_older },
+        };
+        tx.execute("UPDATE room SET covered_from = ?2, covered_to = ?3, has_older = ?4 WHERE rid = ?1", params![rid, c.from, c.to, c.has_older])?;
+        tx.commit()
+    }
+
+    pub fn delete_message(&mut self, id: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        if let Some(n) = tx.query_row("SELECT n FROM message WHERE id = ?", [id], |r| r.get(0)).optional()? {
+            delete_row(&tx, n)?;
+        }
+        tx.commit()
+    }
+
+    /// The last `limit` messages, oldest first. Stays inside the gapless stretch when there is one.
+    pub fn latest(&self, rid: &str, limit: usize) -> Result<Vec<Message>> {
+        self.before(rid, i64::MAX / SLOTS - 1, limit)
+    }
+
+    /// `limit` messages older than `ts`, oldest first.
+    pub fn before(&self, rid: &str, ts: i64, limit: usize) -> Result<Vec<Message>> {
+        let from = self.room(rid)?.and_then(|r| r.coverage).map_or(0, |c| c.from);
+        let mut v: Vec<Message> = self.db.prepare_cached(&format!("SELECT {MESSAGE} FROM message m WHERE rid = ? AND n >= ? AND n < ? ORDER BY n DESC LIMIT ?"))?
+            .query_map(params![rid, from * SLOTS, ts * SLOTS, limit as i64], message)?.collect::<Result<_>>()?;
+        v.reverse();
+        Ok(v)
+    }
+
+    /// Everything from `ts` on, oldest first, to show a search result in its place.
+    pub fn since(&self, rid: &str, ts: i64, limit: usize) -> Result<Vec<Message>> {
+        self.db.prepare_cached(&format!("SELECT {MESSAGE} FROM message m WHERE rid = ? AND n >= ? ORDER BY n LIMIT ?"))?
+            .query_map(params![rid, ts * SLOTS, limit as i64], message)?.collect()
+    }
+
+    pub fn message_count(&self) -> Result<i64> {
+        self.db.query_row("SELECT count(*) FROM message", [], |r| r.get(0))
+    }
+
+    /// Newest matches first. Every word must appear; the last one may be unfinished.
+    pub fn search(&self, typed: &str, limit: usize) -> Result<Vec<Hit>> {
+        let Some(query) = fts_query(typed) else { return Ok(Vec::new()) };
+        self.db.prepare_cached(&format!("SELECT {MESSAGE}, r.display, r.kind FROM message_text t JOIN message m ON m.n = t.rowid JOIN room r ON r.rid = m.rid
+            WHERE t.message_text MATCH ? ORDER BY t.rowid DESC LIMIT ?"))?
+            .query_map(params![query, limit as i64], |r| {
+                Ok(Hit { message: message(r)?, room: r.get(10)?, kind: RoomKind::from_code(&r.get::<_, String>(11)?).unwrap_or(RoomKind::Channel) })
+            })?.collect()
+    }
+}
+
+fn room(r: &Row) -> Result<Room> {
+    let coverage = match (r.get::<_, Option<i64>>(9)?, r.get::<_, Option<i64>>(10)?) {
+        (Some(from), Some(to)) => Some(Coverage { from, to, has_older: r.get(11)? }),
+        _ => None,
+    };
+    Ok(Room {
+        rid: r.get(0)?, kind: RoomKind::from_code(&r.get::<_, String>(1)?).unwrap_or(RoomKind::Channel), name: r.get(2)?, display: r.get(3)?,
+        other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage,
+    })
+}
+
+fn put(db: &Connection, m: &Message) -> Result<()> {
+    let old: Option<(i64, i64)> = db.prepare_cached("SELECT n, updated_at FROM message WHERE id = ?")?
+        .query_row([&m.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    if let Some((n, updated_at)) = old {
+        if updated_at >= m.updated_at {
+            return Ok(()); // already have this version or a newer one
+        }
+        delete_row(db, n)?;
+    }
+    // Two messages can share a millisecond, so take the next free slot.
+    let mut n = m.ts * SLOTS;
+    while db.prepare_cached("SELECT 1 FROM message WHERE n = ?")?.exists([n])? {
+        n += 1;
+    }
+    db.prepare_cached("INSERT INTO message VALUES(?,?,?,?,?,?,?,?,?,?)")?
+        .execute(params![n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.in_thread, m.updated_at])?;
+    if m.system.is_none() {
+        db.prepare_cached("INSERT INTO message_text(rowid, body) VALUES(?, ?)")?.execute(params![n, fold(&m.body)])?;
+    }
+    Ok(())
+}
+
+fn delete_row(db: &Connection, n: i64) -> Result<()> {
+    db.prepare_cached("DELETE FROM message_text WHERE rowid = ?")?.execute([n])?;
+    db.prepare_cached("DELETE FROM message WHERE n = ?")?.execute([n])?;
+    Ok(())
+}
+
+/// Lower case without accents, in any alphabet, so that "cafe" finds "Café".
+pub fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    s.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+}
+
+fn fts_query(typed: &str) -> Option<String> {
+    let folded = fold(typed);
+    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let (last, rest) = words.split_last()?;
+    let mut q: String = rest.iter().map(|w| format!("\"{w}\" ")).collect();
+    q.push_str(&format!("\"{last}\""));
+    if typed.ends_with(|c: char| c.is_alphanumeric()) {
+        q.push('*');
+    }
+    Some(q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, ts: i64, body: &str) -> Message {
+        Message { id: id.into(), rid: "r".into(), ts, username: "bo".into(), sender: "Bo".into(), body: body.into(), system: None, edited: false, in_thread: false, updated_at: ts }
+    }
+
+    fn sub(rid: &str) -> Subscription {
+        Subscription { rid: rid.into(), kind: RoomKind::Channel, name: rid.into(), display: rid.into(), unread: 0, mentions: 0, alert: false, open: true }
+    }
+
+    fn store() -> Store {
+        let mut s = Store::in_memory().unwrap();
+        s.save_subscriptions(&[sub("r")]).unwrap();
+        s
+    }
+
+    fn ids(v: Vec<Message>) -> Vec<String> {
+        v.into_iter().map(|m| m.id).collect()
+    }
+
+    fn found(s: &Store, q: &str) -> Vec<String> {
+        s.search(q, 50).unwrap().into_iter().map(|h| h.message.id).collect()
+    }
+
+    #[test]
+    fn search_finds_unfinished_words_accents_and_greek_newest_first() {
+        let mut s = store();
+        s.save_page("r", &[msg("a", 1, "the Printer in the café"), msg("b", 2, "printer screen"), msg("c", 3, "Καλημέρα σε όλους")], None, 100).unwrap();
+        assert_eq!(found(&s, "prin"), ["b", "a"]);
+        assert_eq!(found(&s, "screen print"), ["b"]);
+        assert_eq!(found(&s, "CAFE"), ["a"]);
+        assert_eq!(found(&s, "καλημερα"), ["c"]);
+        assert_eq!(found(&s, "ΟΛΟΥΣ"), ["c"]);
+        assert!(found(&s, "\" OR * (").is_empty());
+        assert!(found(&s, "  ").is_empty());
+    }
+
+    #[test]
+    fn edits_replace_and_old_versions_lose() {
+        let mut s = store();
+        s.save_page("r", &[msg("a", 1, "first")], None, 100).unwrap();
+        let mut newer = msg("a", 1, "second");
+        newer.updated_at = 9;
+        s.save_live(&newer, true).unwrap();
+        s.save_live(&msg("a", 1, "first"), true).unwrap();
+        assert_eq!(s.latest("r", 10).unwrap()[0].body, "second");
+        assert!(found(&s, "first").is_empty());
+        assert_eq!(found(&s, "second"), ["a"]);
+    }
+
+    #[test]
+    fn same_millisecond_messages_are_all_kept() {
+        let mut s = store();
+        s.save_page("r", &[msg("a", 5, "one"), msg("b", 5, "two"), msg("c", 5, "three")], None, 100).unwrap();
+        assert_eq!(s.latest("r", 10).unwrap().len(), 3);
+        assert!(s.latest("r", 10).unwrap().iter().all(|m| m.ts == 5));
+    }
+
+    #[test]
+    fn a_new_page_removes_what_was_deleted_on_the_server() {
+        let mut s = store();
+        s.save_page("r", &[msg("a", 1, "a"), msg("b", 2, "b"), msg("c", 3, "c")], None, 100).unwrap();
+        s.save_page("r", &[msg("a", 1, "a"), msg("c", 3, "c")], None, 100).unwrap();
+        assert_eq!(ids(s.latest("r", 10).unwrap()), ["a", "c"]);
+        assert!(found(&s, "b").is_empty());
+    }
+
+    #[test]
+    fn a_live_message_during_a_fetch_is_not_mistaken_for_a_deleted_one() {
+        let mut s = store();
+        s.save_live(&msg("live", 9, "live"), false).unwrap();
+        s.save_page("r", &[msg("a", 1, "a")], None, 100).unwrap();
+        assert_eq!(ids(s.latest("r", 10).unwrap()), ["a", "live"]);
+    }
+
+    #[test]
+    fn pages_join_and_gaps_hide_what_lies_behind_them() {
+        let mut s = store();
+        s.save_page("r", &[msg("c", 30, "c"), msg("d", 40, "d")], None, 2).unwrap();
+        s.save_page("r", &[msg("a", 10, "a"), msg("b", 20, "b")], Some(30), 3).unwrap();
+        let c = s.room("r").unwrap().unwrap().coverage.unwrap();
+        assert_eq!((c.from, c.to, c.has_older), (0, 40, false));
+        assert_eq!(ids(s.latest("r", 10).unwrap()), ["a", "b", "c", "d"]);
+        // Offline for a long time: the newest page does not reach what we had.
+        s.save_page("r", &[msg("x", 90, "x"), msg("y", 95, "y")], None, 2).unwrap();
+        assert_eq!(ids(s.latest("r", 10).unwrap()), ["x", "y"]);
+        assert_eq!(found(&s, "a"), ["a"], "older messages stay searchable");
+        // Scrolling back closes the gap again.
+        s.save_page("r", &[msg("a", 10, "a"), msg("b", 20, "b"), msg("c", 30, "c"), msg("d", 40, "d")], Some(90), 100).unwrap();
+        assert_eq!(s.latest("r", 10).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn live_messages_only_extend_a_gapless_stretch() {
+        let mut s = store();
+        s.save_page("r", &[msg("a", 1, "a")], None, 100).unwrap();
+        s.save_live(&msg("b", 5, "b"), false).unwrap();
+        assert_eq!(s.room("r").unwrap().unwrap().coverage.unwrap().to, 1);
+        s.save_live(&msg("c", 6, "c"), true).unwrap();
+        assert_eq!(s.room("r").unwrap().unwrap().coverage.unwrap().to, 6);
+    }
+
+    #[test]
+    fn leaving_a_chat_removes_its_messages() {
+        let mut s = store();
+        s.save_page("r", &[msg("a", 1, "secret")], None, 100).unwrap();
+        s.keep_only(&[]).unwrap();
+        assert!(s.rooms().unwrap().is_empty());
+        assert_eq!(s.message_count().unwrap(), 0);
+        assert!(found(&s, "secret").is_empty());
+    }
+
+    #[test]
+    fn logging_out_forgets_everything() {
+        let mut s = store();
+        s.set_meta("uid", "me").unwrap();
+        s.save_page("r", &[msg("a", 1, "secret")], None, 100).unwrap();
+        s.clear().unwrap();
+        s.save_subscriptions(&[sub("r")]).unwrap();
+        assert!(found(&s, "secret").is_empty());
+        assert_eq!(s.meta("uid").unwrap(), None);
+    }
+}

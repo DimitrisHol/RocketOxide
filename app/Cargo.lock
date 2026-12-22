@@ -6342,6 +6342,7 @@ name = "rocketoxide-core"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "imagesize",
  "keyring",
  "rand 0.9.5",
  "reqwest 0.13.5",

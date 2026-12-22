@@ -1,8 +1,9 @@
 //! Runs in the background: keeps the database up to date and tells the window what changed.
 //! The window never waits for it. It reads the same database directly.
 
-use crate::api::{Api, Error, Lists, Session, history_call};
-use crate::gate::{Gate, Who, Write};
+use crate::api::{Api, Error, Lists, Miss, Session, file_url, history_call};
+use crate::files::{self, Progress, Wanted, picture_file};
+use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
 use crate::model::{Message, Notification, RoomInfo, Status};
 use crate::store::{Marks, Outgoing, Room, Store};
@@ -47,6 +48,13 @@ pub enum Command {
     Read(String),
     /// Mark as unread: from this message on, or only the chat itself.
     Unread { rid: String, from: Option<String> },
+    /// The pictures on screen right now, most important first. It replaces the previous list, and what was not
+    /// asked for yet and is not on the new one is forgotten. Each one fetched or failed is answered with
+    /// `Event::Picture`. One that is stored already, or was refused before, is not answered: the window finds a
+    /// stored file itself.
+    Pictures(Vec<Wanted>),
+    /// The user clicked a file. A click on one that is already waiting or running for that folder does nothing.
+    Download { path: String, name: String, folder: PathBuf },
     /// The user pressed "try again" after the app stopped itself.
     Resume,
     Logout,
@@ -71,6 +79,9 @@ pub enum Event {
     Loaded { rid: String, error: Option<String> },
     /// Chats whose recent history is stored, out of all chats with messages.
     Progress { done: usize, total: usize },
+    /// Without an error the picture is stored and can be read now.
+    Picture { id: String, error: Option<String> },
+    Download { path: String, state: Progress },
 }
 
 #[derive(Clone)]
@@ -88,6 +99,9 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
     let lock = std::fs::File::create(config.data.join("running.lock"))?;
     lock.try_lock().map_err(|_| "RocketOxide is already running.")?;
     let store = Store::open(&config.database())?;
+    // On a thread of its own, so a full folder doesn't slow the start down.
+    let (pictures, started) = (files::pictures_folder(&config.data), SystemTime::now());
+    std::thread::spawn(move || files::tidy(&pictures, files::FOLDER_LIMIT, started));
     let (tx, commands) = unbounded_channel();
     let (events, rx) = unbounded_channel();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -99,6 +113,8 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
             syncing: false, cursor: None, open: None, opened_at: Instant::now(), current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
+            data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashSet::new(), not_now: HashSet::new(),
+            downloads: VecDeque::new(), downloading: None,
         };
         let local = tokio::task::LocalSet::new();
         if let Err(e) = local.block_on(&runtime, engine.run(commands)) {
@@ -114,6 +130,8 @@ enum Done {
     Lists(Result<Lists, Error>, bool),
     Presence(Result<Vec<(String, Status)>, Error>),
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
+    Picture { id: String, epoch: u32, result: Result<Vec<u8>, Miss> },
+    Download { path: String, result: Result<PathBuf, String> },
     Nothing,
 }
 
@@ -123,6 +141,18 @@ struct PageJob {
     who: Who,
     sent: Rc<Cell<bool>>,
     abort: AbortHandle,
+}
+
+struct PictureJob {
+    id: String,
+    sent: Rc<Cell<bool>>,
+    abort: AbortHandle,
+}
+
+struct Download {
+    path: String,
+    name: String,
+    folder: PathBuf,
 }
 
 /// A change we asked for. `before` puts the chat's marks back if the server refuses.
@@ -178,6 +208,16 @@ struct Engine {
     marks: VecDeque<Mark>,
     writing: HashMap<u32, (Change, Instant)>,
     written: u32,
+    data: PathBuf,
+    /// The pictures on screen.
+    wanted: Vec<Wanted>,
+    pictures: Vec<PictureJob>,
+    /// Pictures the server refused, or that can't be shown. Not asked for again in this login.
+    no_picture: HashSet<String>,
+    /// Pictures that failed for another reason. Not asked for again on this connection.
+    not_now: HashSet<String>,
+    downloads: VecDeque<Download>,
+    downloading: Option<(Download, AbortHandle)>,
 }
 
 const SERVICE: &str = "RocketOxide";
@@ -246,6 +286,9 @@ impl Engine {
     fn end(&mut self, reason: Option<String>, forget: bool) -> Stored {
         self.generation += 1;
         self.disconnect();
+        self.stop_files("You were logged out, so this was not downloaded.");
+        self.wanted.clear();
+        self.no_picture.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
         self.pages.clear();
@@ -259,6 +302,7 @@ impl Engine {
         }
         if forget {
             self.store.clear()?;
+            files::clear_pictures(&self.data);
             self.tell(Event::Rooms);
         }
         self.tell(Event::LoggedOut { reason, code_needed: false });
@@ -271,6 +315,40 @@ impl Engine {
         self.checked.clear();
         self.epoch += 1;
         self.cancel(|_| true);
+        self.not_now.clear();
+        self.cancel_pictures();
+    }
+
+    /// Takes back pictures that have not been asked for yet.
+    fn cancel_pictures(&mut self) {
+        self.pictures.retain(|p| {
+            if !p.sent.get() {
+                p.abort.abort();
+            }
+            p.sent.get()
+        });
+    }
+
+    /// Ends everything about files, what is on its way included.
+    fn stop_files(&mut self, why: &str) {
+        for p in self.pictures.drain(..) {
+            p.abort.abort();
+        }
+        if let Some((d, abort)) = self.downloading.take() {
+            abort.abort();
+            self.failed(d.path, why);
+        }
+        self.fail_waiting(why);
+    }
+
+    fn fail_waiting(&mut self, why: &str) {
+        for d in std::mem::take(&mut self.downloads) {
+            self.failed(d.path, why);
+        }
+    }
+
+    fn failed(&self, path: String, why: &str) {
+        self.tell(Event::Download { path, state: Progress::Failed(why.to_owned()) });
     }
 
     /// Takes back requests that have not been sent yet, and forgets them so they can be asked again.
@@ -337,8 +415,31 @@ impl Engine {
                     }
                 }
             }
+            Command::Pictures(list) => {
+                // Asked for again below in the new order.
+                self.cancel_pictures();
+                self.wanted = list.into_iter().filter(|w| files::file_id(&w.path).as_ref() == Some(&w.id)).collect();
+            }
+            Command::Download { path, name, folder } => {
+                let same = |d: &Download| d.path == path && d.folder == folder;
+                if self.downloads.iter().any(same) || self.downloading.as_ref().is_some_and(|(d, _)| same(d)) {
+                    return Ok(());
+                }
+                let refusal = match &self.session {
+                    Some(s) if self.connected => self.gate.stopped().or_else(|| file_url(&s.server, &path).is_none().then(|| "That is not a file on this server.".into())),
+                    _ => Some("You are offline, so this was not downloaded.".into()),
+                };
+                match refusal {
+                    Some(why) => self.failed(path, &why),
+                    None => {
+                        self.tell(Event::Download { path: path.clone(), state: Progress::Running { received: 0, total: None } });
+                        self.downloads.push_back(Download { path, name, folder });
+                    }
+                }
+            }
             Command::Resume => {
                 self.gate.resume();
+                self.not_now.clear();
                 self.tell(if self.synced { Event::Online } else { Event::Connecting });
             }
             Command::Logout => {
@@ -460,6 +561,7 @@ impl Engine {
                 let same = self.store.meta("server")?.as_ref() == Some(&s.server) && self.store.meta("uid")?.as_ref() == Some(&s.uid);
                 if !same {
                     self.store.clear()?; // another account never sees these messages
+                    files::clear_pictures(&self.data);
                 }
                 for (k, v) in [("server", &s.server), ("uid", &s.uid), ("username", &s.username)] {
                     self.store.set_meta(k, v)?;
@@ -495,6 +597,34 @@ impl Engine {
             }
             Done::Presence(Ok(list)) => self.tell(Event::Statuses(list)),
             Done::Presence(Err(e)) => self.trouble(e)?,
+            Done::Picture { id, epoch, result } => {
+                self.pictures.retain(|p| p.id != id);
+                let result = result.and_then(|bytes| files::store_picture(&self.data, &id, &bytes).map_err(|e| Miss::Later(format!("The picture could not be saved: {e}"))));
+                let error = result.err().map(|miss| {
+                    match &miss {
+                        Miss::Refused(_) => { self.no_picture.insert(id.clone()); }
+                        // After a new connection it may be tried once more.
+                        Miss::Later(_) => if epoch == self.epoch { self.not_now.insert(id.clone()); },
+                    }
+                    miss.why().to_owned()
+                });
+                if error.is_some() {
+                    if let Some(why) = self.gate.stopped() {
+                        self.tell(Event::Stopped(why));
+                    }
+                }
+                self.tell(Event::Picture { id, error });
+            }
+            Done::Download { path, result } => {
+                self.downloading = None;
+                let state = result.map_or_else(Progress::Failed, Progress::Done);
+                if matches!(state, Progress::Failed(_)) {
+                    if let Some(why) = self.gate.stopped() {
+                        self.tell(Event::Stopped(why));
+                    }
+                }
+                self.tell(Event::Download { path, state });
+            }
             Done::Page { rid, before, epoch, result } => {
                 self.pages.retain(|p| !(p.rid == rid && p.before == before));
                 if before.is_none() && epoch != self.epoch {
@@ -554,6 +684,7 @@ impl Engine {
             }
             Live::Lost { retry_in } => {
                 self.disconnect();
+                self.fail_waiting("The connection was lost, so this was not downloaded.");
                 self.give_up(DROPPED)?;
                 self.tell(Event::Offline { retry_in });
             }
@@ -606,11 +737,13 @@ impl Engine {
     fn pump(&mut self) -> Stored {
         let Some(s) = self.session.clone() else { return Ok(()) };
         if let Some(why) = self.gate.stopped() {
+            self.stop_files(&why);
             return self.give_up(&why);
         }
         if !self.connected {
             return Ok(());
         }
+        self.next_download(&s);
         if !self.synced {
             if !self.syncing {
                 self.syncing = true;
@@ -620,6 +753,7 @@ impl Engine {
             return Ok(());
         }
         self.write()?;
+        self.next_pictures(&s);
         // The chat on screen comes first.
         if let Some(rid) = self.open.clone() {
             if !self.current.contains(&rid) && !self.refused.contains(&rid) {
@@ -647,6 +781,35 @@ impl Engine {
             Some(rid) => self.fetch(&rid, None, Who::Background),
             None => Ok(()),
         }
+    }
+
+    fn next_pictures(&mut self, s: &Session) {
+        while self.pictures.len() < FILES_AT_ONCE {
+            let Some(w) = self.wanted.iter().find(|w| !self.no_picture.contains(&w.id) && !self.not_now.contains(&w.id)
+                && !self.pictures.iter().any(|p| p.id == w.id) && !picture_file(&self.data, &w.id).exists()) else { return };
+            let (w, api, s, epoch) = (w.clone(), self.api.clone(), s.clone(), self.epoch);
+            let sent = Rc::new(Cell::new(false));
+            let (mark, id) = (sent.clone(), w.id.clone());
+            let (picture, abort) = abortable(async move { files::fetch_picture(&api, &s, &w.path, || mark.set(true)).await });
+            self.pictures.push(PictureJob { id: id.clone(), sent, abort });
+            self.job(async move { picture.await.map_or(Done::Nothing, |result| Done::Picture { id, epoch, result }) });
+        }
+    }
+
+    fn next_download(&mut self, s: &Session) {
+        if self.downloading.is_some() {
+            return;
+        }
+        let Some(d) = self.downloads.pop_front() else { return };
+        let (api, s, events) = (self.api.clone(), s.clone(), self.events.clone());
+        let (path, name, folder) = (d.path.clone(), d.name.clone(), d.folder.clone());
+        let (file, abort) = abortable(async move {
+            let report = |state| { let _ = events.send(Event::Download { path: path.clone(), state }); };
+            let result = files::download(&api, &s, &path, &name, &folder, report).await;
+            Done::Download { path, result }
+        });
+        self.downloading = Some((d, abort));
+        self.job(async move { file.await.unwrap_or(Done::Nothing) });
     }
 
     fn fetch(&mut self, rid: &str, before: Option<i64>, who: Who) -> Stored {

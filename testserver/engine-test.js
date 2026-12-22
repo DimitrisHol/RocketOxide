@@ -1,5 +1,5 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files]
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files threads]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
@@ -23,7 +23,11 @@ const start = async (who, port, extra = {}) => {
 let tester; const chats = async () => (await get(tester ??= await login(env.TESTER_USERNAME, env.TESTER_PASS), 'subscriptions.get')).update.length;
 const until = async (f, ms = 6000) => { const t = Date.now(); while (Date.now() - t < ms) { const v = await f(); if (v) return v; await sleep(150); } return null; };
 
+// A channel with only the test user in it, so that nobody else gets pop-ups.
+const quiet = async (bot, name) => { const { channel } = await api(bot, 'channels.create', { name: `${name}-${Date.now()}`, members: [env.TESTER_USERNAME] }); await api(bot, 'chat.postMessage', { roomId: channel._id, text: 'first' }); return { name: channel.name, id: channel._id, end: () => api(bot, 'channels.delete', { roomId: channel._id }) }; };
+
 const normal = async (bot, admin) => {
+  const room = await quiet(bot, 'normal');
   const s = await start('normal', 3211), stamp = Date.now(), t0 = Date.now();
   s.send('login not-the-password'); const bad = await s.wait('logged-out', 8000, t0 + 1) && await s.wait(e => e.e === 'logged-out' && e.reason);
   await sleep(2500); s.check('wrong password is refused and not retried', /Wrong username or password/.test(bad?.reason) && s.p.count(0, e => e.path === 'login') === 1, bad?.reason);
@@ -34,10 +38,10 @@ const normal = async (bot, admin) => {
   const ms = await open('general-chat-team'), big = await s.ask('last general-chat-team', 'last'); s.check('open a chat that is not stored yet', big.n === 100 && big.sorted, `${big.n} messages in ${ms} ms`);
   s.send('older general-chat-team'); const big2 = await until(async () => { const l = await s.ask('last general-chat-team', 'last'); return l.n > 100 && l; }, 65_000) || big; s.check('scrolling back joins on without a gap or repeat', big2.n === 199 || big2.n === 200, `${big2.n} messages`);
   // Live, while another chat is open.
-  await open('billing-help'); const m = await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `live zebra${stamp}` });
-  const seen = await until(async () => (await s.ask('last billing-help', 'last')).bodies?.[0] === `live zebra${stamp}`); s.check('live message is stored', seen); s.check('and can be searched at once', (await s.ask(`search zebra${stamp}`, 'found')).n === 1);
+  await open(room.name); const m = await api(bot, 'chat.postMessage', { roomId: room.id, text: `live zebra${stamp}` });
+  const seen = await until(async () => (await s.ask('last ' + room.name, 'last')).bodies?.[0] === `live zebra${stamp}`); s.check('live message is stored', seen); s.check('and can be searched at once', (await s.ask(`search zebra${stamp}`, 'found')).n === 1);
   await api(bot, 'chat.update', { roomId: m.message.rid, msgId: m.message._id, text: `edited yak${stamp}` });
-  s.check('edit replaces the text', await until(async () => (await s.ask('last billing-help', 'last')).bodies?.[0] === `edited yak${stamp}`) && (await s.ask(`search zebra${stamp}`, 'found')).n === 0);
+  s.check('edit replaces the text', await until(async () => (await s.ask('last ' + room.name, 'last')).bodies?.[0] === `edited yak${stamp}`) && (await s.ask(`search zebra${stamp}`, 'found')).n === 0);
   await sleep(2500); await api(admin, 'chat.delete', { roomId: m.message.rid, msgId: m.message._id }); s.check('deleted message disappears', await until(async () => (await s.ask(`search yak${stamp}`, 'found')).n === 0));
   const lone = await api(admin, 'channels.create', { name: 'not-joined-' + stamp }); await api(admin, 'chat.postMessage', { roomId: lone.channel._id, text: `walrus${stamp}` }); await sleep(800);
   s.check('channels I never joined are ignored', (await s.ask(`search walrus${stamp}`, 'found')).n === 0); await api(admin, 'channels.delete', { roomId: lone.channel._id });
@@ -47,7 +51,7 @@ const normal = async (bot, admin) => {
   const h = Date.now(); for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help']) { s.send('open ' + n); await sleep(40); }
   await sleep(Math.max(0, 62_000 - (Date.now() - t))); const per = {}; for (const e of s.p.log.filter(e => e.path !== 'websocket')) { const n = s.p.log.filter(x => x.path === e.path && x.t >= e.t && x.t < e.t + 59_500).length; per[e.path] = Math.max(per[e.path] || 0, n); }
   s.check('never more than 5 a minute per call', Object.values(per).every(n => n <= 5), JSON.stringify(per)); s.check('one live connection', s.p.count(0, e => e.path === 'websocket') === 1);
-  const end = await s.ask('state', 'state'); s.check('history fills in by itself', end.covered >= 6, `${end.covered} chats after a minute`); await s.end();
+  const end = await s.ask('state', 'state'); s.check('history fills in by itself', end.covered >= 6, `${end.covered} chats after a minute`); await s.end(); await room.end();
 };
 const trouble = async (mode, port) => {
   const s = await start(mode, port); s.send('login'); await s.wait('logged-in'); s.p.set(mode); const t = Date.now(); const stop = await s.wait('stopped', 60_000);
@@ -60,11 +64,11 @@ const limited = async () => {
   s.check('"too many requests" silences everything', s.p.count(q) === 0, `${had} request${had === 1 ? '' : 's'} refused, then none for 50 s, though the server asked for only 10 s`); s.check('then continues alone', await until(async () => (await s.ask('last incidents-team', 'last')).n >= 100, 20_000)); await s.end();
 };
 const outage = async bot => {
-  const s = await start('down', 3214), stamp = Date.now(); s.send('login'); await s.wait('online'); s.send('open billing-help'); await until(async () => (await s.ask('last billing-help', 'last')).n >= 100); const doomed = await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `doomed otter${stamp}` });
-  s.check('message before the outage is there', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 1)); const t = Date.now(); s.p.set('down'); s.check('notices at once', await s.wait('offline', 3000, t)); await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `missed heron${stamp}` }); await api(bot, 'chat.delete', { roomId: doomed.message.rid, msgId: doomed.message._id });
+  const room = await quiet(bot, 'outage'), s = await start('down', 3214), stamp = Date.now(); s.send('login'); await s.wait('online'); s.send('open billing-help'); await until(async () => (await s.ask('last billing-help', 'last')).n >= 100); s.send('open ' + room.name); await until(async () => (await s.ask('last ' + room.name, 'last')).n > 1); const doomed = await api(bot, 'chat.postMessage', { roomId: room.id, text: `doomed otter${stamp}` });
+  s.check('message before the outage is there', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 1)); const t = Date.now(); s.p.set('down'); s.check('notices at once', await s.wait('offline', 3000, t)); await api(bot, 'chat.postMessage', { roomId: room.id, text: `missed heron${stamp}` }); await api(bot, 'chat.delete', { roomId: doomed.message.rid, msgId: doomed.message._id });
   s.check('stored chats still open while offline', (await s.ask('last billing-help', 'last')).n >= 100); await sleep(25_000); const tries = s.p.log.filter(e => e.t > t && e.path === 'refused').map(e => ((e.t - t) / 1000).toFixed(1)); s.check('tries less and less often', tries.length >= 2 && tries.length <= 5, `at ${tries.join(', ')} s`);
   s.p.set('ok'); s.check('reconnects alone', await s.wait('online', 40_000, Date.now())); s.check('fetches what was missed', await until(async () => (await s.ask(`search heron${stamp}`, 'found')).n === 1, 10_000)); s.check('removes what was deleted meanwhile', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 0, 10_000));
-  s.p.set('down'); const l = Date.now(); s.send('logout'); s.check('logging out while offline says the server was not told', await s.wait(e => e.e === 'logged-out' && /could not be told/.test(e.reason), 20_000, l)); s.check('and still deletes the messages', (await s.ask(`search heron${stamp}`, 'found')).n === 0); await s.end();
+  s.p.set('down'); const l = Date.now(); s.send('logout'); s.check('logging out while offline says the server was not told', await s.wait(e => e.e === 'logged-out' && /could not be told/.test(e.reason), 20_000, l)); s.check('and still deletes the messages', (await s.ask(`search heron${stamp}`, 'found')).n === 0); await s.end(); await room.end();
 };
 // What the user changes: messages sent, and chats marked as read or unread.
 const get = async (a, ep) => { const r = await fetch(`http://127.0.0.1:3000/api/v1/${ep}`, { headers: { ...elsewhere(), 'X-Auth-Token': a.t, 'X-User-Id': a.u } }); if (!r.ok) throw new Error(`${ep.split('?')[0]}: HTTP ${r.status}`); return r.json(); };
@@ -92,6 +96,44 @@ const writing = async (bot, me) => {
 const readonly = async (bot, me) => {
   const s = await start('readonly', 3220, { RO_READ_ONLY: '1' }), stamp = Date.now(), dm = (await api(bot, 'im.create', { username: env.TESTER_USERNAME })).room; s.send('login'); await s.wait('online'); await sleep(500); s.send('open general-chat-team'); s.send(`say general-chat-team never ${stamp}`); s.send('read bree.ashford'); await sleep(3000);
   const l = (await get(bot, 'channels.history?roomName=general-chat-team&count=20')).messages; s.check('read-only sends nothing and marks nothing', !l.some(m => m.msg.includes('never ' + stamp)) && (await s.ask('marks bree.ashford', 'marks')).unread > 0 && !(await s.ask('outbox general-chat-team', 'outbox')).list.length); await s.end();
+};
+const threads = async (bot, me) => {
+  const room = await quiet(bot, 'threads'), post = async (text, extra = {}) => (await api(bot, 'chat.postMessage', { roomId: room.id, text, ...extra })).message._id;
+  const s = await start('threads', 3232);
+  try {
+    const old = await post('an old question'), early = await post('early answer', { tmid: old }), doomed = await post('an answer that goes away', { tmid: old });
+    for (let i = 0; i < 110; i += 10) await Promise.all([...Array(10).keys()].map(j => post(`filler ${i + j}`)));
+    const late = await post('late answer', { tmid: old }), first = await post('a new question'), answer = await post('an answer', { tmid: first });
+    const local = async id => { let m; do m = await s.ask('message ' + id, 'message'); while (m.id !== id); return m; }, remote = async id => (await get(bot, 'chat.getMessage?msgId=' + id).catch(() => ({}))).message, mine = async body => (await s.ask('last ' + room.name, 'last')).ids[(await s.ask('last ' + room.name, 'last')).bodies.indexOf(body)];
+    // Before the server can have answered, which takes 135 ms.
+    const soon = async f => { const t = Date.now(); while (Date.now() - t < 100) { if (await f()) return `${Date.now() - t} ms`; await sleep(5); } }, refused = since => s.wait('refused', 8000, since), asks = p => s.p.count(0, e => e.path === p);
+    s.send('login'); await s.wait('online'); s.send('open ' + room.name); await until(async () => (await local(answer)).body); await sleep(4500);
+    s.check('answers in threads stay after the chat was compared with the server', (await local(answer)).thread === first && (await local(first)).extra?.replies?.[0] === 1);
+
+    s.check('an old thread is not stored yet', !(await local(old)).body && (await local(old)).answers.join() === late); const n = (await s.ask('last ' + room.name, 'last')).n;
+    await api(bot, 'chat.delete', { roomId: room.id, msgId: doomed }); s.send('thread ' + old); await until(async () => (await local(old)).body);
+    s.check('opening it fetches its first message and all answers', (await local(old)).answers.join() === [early, late].join()); s.check('without making a hole in the chat', (await s.ask('last ' + room.name, 'last')).n === n);
+    s.send('thread'); s.send('thread ' + old); await sleep(1000); s.check('opening it again asks for nothing', asks('chat.getThreadMessages') === 1 && asks('chat.getMessage') === 1); s.check('the settings are asked for once', asks('settings.public') === 1);
+
+    s.send(`reply ${room.name} ${first} my answer`); const replied = await until(() => mine('my answer')); s.check('an answer lands in its thread', (await remote(replied))?.tmid === first && await until(async () => (await local(first)).extra.replies?.[0] === 2));
+    s.send(`quote ${room.name} ${first} about this`); const quoting = await until(() => mine('about this')), q = await remote(quoting);
+    s.check('a quote reaches the server as one', q?.attachments?.[0]?.message_link?.endsWith('?msg=' + first) && q.attachments[0].text === 'a new question'); s.check('and shows without its link here', (await local(quoting)).extra?.cards?.[0]?.quoted === first);
+
+    let t = Date.now(); s.send(`react ${first} :tada: on`); const own = async (id, on) => JSON.stringify((await local(id)).extra?.reactions ?? []).includes(env.TESTER_USERNAME) === on; const quick = await soon(() => own(first, true));
+    s.check('a reaction shows at once', quick, quick); s.check('and reaches the server', await until(async () => (await remote(first))?.reactions?.[':tada:']?.usernames?.includes(env.TESTER_USERNAME)));
+    s.send(`react ${first} :tada: off`); s.check('and can be taken back', await until(async () => !(await remote(first)).reactions && await own(first, false)));
+    t = Date.now(); s.send(`react ${first} :no-such-emoji: on`); const no = await refused(t); s.check('a refused reaction disappears again', no && await own(first, false), no?.why);
+
+    s.send(`edit ${quoting} about that`); s.check('an edit shows at once', await soon(async () => (await local(quoting)).body === 'about that')); const edited = await until(async () => { const m = await remote(quoting); return m?.editedAt && m; });
+    s.check('and reaches the server with its quote', edited?.msg.endsWith('about that') && edited.attachments?.[0]?.text === 'a new question' && await until(async () => { const m = await local(quoting); return m.body === 'about that' && m.extra.cards[0]?.quoted === first; }));
+    t = Date.now(); s.send(`edit ${first} not mine`); const e = await refused(t); s.check('an edit of someone else\'s message is undone', e && (await local(first)).body === 'a new question' && (await remote(first)).msg === 'a new question', e?.why);
+    s.send('delete ' + quoting); s.check('deleting works here at once and on the server', await soon(async () => !(await local(quoting)).body) && await until(async () => !(await remote(quoting))) && !(await local(quoting)).body);
+    t = Date.now(); s.send('delete ' + first); const d = await refused(t); s.check('and is undone when it is not allowed', d && (await local(first)).body === 'a new question', d?.why);
+
+    await post('one more answer', { tmid: first }); const sub = async () => (await get(me, 'subscriptions.getOne?roomId=' + room.id)).subscription; await until(async () => (await sub()).tunread?.length);
+    s.send('read ' + room.name); s.check('reading a chat also reads its threads', await until(async () => { const x = await sub(); return !x.alert && !x.tunread?.length; }));
+    s.p.set('down'); await s.wait('offline', 5000, Date.now() - 1000); t = Date.now(); s.send(`react ${first} :tada: on`); s.check('nothing changes while offline', await refused(t) && await own(first, false));
+  } finally { await s.end(); await room.end(); }
 };
 // Pictures and downloads. Two runs one after the other, because one minute allows only 20 files.
 const files = async (bot, admin) => {
@@ -166,7 +208,7 @@ const files = async (bot, admin) => {
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

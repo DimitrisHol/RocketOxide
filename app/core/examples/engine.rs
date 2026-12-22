@@ -63,7 +63,31 @@ fn main() {
             "say" => {
                 let (name, body) = rest.split_once(' ').unwrap();
                 let rid = store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid;
-                engine.send(Command::Send { rid, body: body.replace("\\n", "\n") });
+                engine.send(Command::Send { rid, body: body.replace("\\n", "\n"), thread: None, quote: None });
+            }
+            // <chat> <id> <text>, where the id is what is answered or quoted.
+            "reply" | "quote" => {
+                let mut part = rest.splitn(3, ' ');
+                let mut next = || part.next().unwrap_or_default().to_owned();
+                let (name, id, body) = (next(), Some(next()), next());
+                let rid = store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid;
+                engine.send(if word == "reply" { Command::Send { rid, body, thread: id, quote: None } } else { Command::Send { rid, body, thread: None, quote: id } });
+            }
+            "edit" => {
+                let (id, body) = rest.split_once(' ').unwrap();
+                engine.send(Command::Edit { id: id.into(), body: body.into() });
+            }
+            "delete" => engine.send(Command::Delete(rest.into())),
+            // react <id> <emoji> on|off
+            "react" => {
+                let part: Vec<&str> = rest.split(' ').collect();
+                engine.send(Command::React { id: part[0].into(), emoji: part[1].into(), on: part[2] == "on" });
+            }
+            "thread" => engine.send(Command::Thread(Some(rest.into()).filter(|r: &String| !r.is_empty()))),
+            "message" => {
+                let m = store.message(rest).unwrap();
+                say(json!({"e": "message", "id": rest, "body": m.as_ref().map(|m| &m.body), "edited": m.as_ref().map(|m| m.edited), "thread": m.as_ref().map(|m| &m.thread), "extra": m.as_ref().map(|m| &m.extra),
+                    "answers": store.thread(rest).unwrap().iter().map(|m| &m.id).collect::<Vec<_>>()}));
             }
             "retry" => engine.send(Command::Retry(rest.into())),
             "discard" => engine.send(Command::Discard(rest.into())),

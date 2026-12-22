@@ -4,6 +4,7 @@
 //! come from other people, so two things keep it linear: what lies ahead of every position is worked out once, and the
 //! end of every stretch of formatted text is remembered.
 
+use crate::emoji::named;
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,49 +136,7 @@ fn big_emoji(text: &str) -> Option<String> {
 fn shortcode_at(text: &str, p: usize) -> Option<(usize, Option<&'static str>)> {
     let rest = text[p..].strip_prefix(':')?;
     let len = rest.bytes().position(|c| !(c.is_ascii_alphanumeric() || b"-_+.".contains(&c)))?;
-    (len > 0 && rest.as_bytes()[len] == b':').then(|| (p + len + 2, shortcode(&rest[..len])))
-}
-
-/// Rocket.Chat uses JoyPixels' names. These are the ones people use that the `emojis` crate lacks or reads differently.
-const NAMES: &[(&str, &str)] = &[
-    ("slight_smile", "🙂"), ("slight_frown", "🙁"), ("frowning2", "☹️"), ("upside_down", "🙃"), ("rolling_eyes", "🙄"), ("thinking_face", "🤔"),
-    ("hugging", "🤗"), ("hugging_face", "🤗"), ("nerd", "🤓"), ("money_mouth", "🤑"), ("zipper_mouth", "🤐"), ("thermometer_face", "🤒"),
-    ("head_bandage", "🤕"), ("sick", "🤢"), ("sneeze", "🤧"), ("drool", "🤤"), ("liar", "🤥"), ("cowboy", "🤠"), ("clown", "🤡"), ("face_vomiting", "🤮"),
-    ("face_with_raised_eyebrow", "🤨"), ("face_with_monocle", "🧐"), ("face_with_hand_over_mouth", "🤭"), ("face_with_symbols_over_mouth", "🤬"),
-    ("face_with_rolling_eyes", "🙄"), ("rolling_on_the_floor_laughing", "🤣"), ("grinning_face", "😀"), ("smiling_face", "☺️"), ("winking_face", "😉"),
-    ("crying_face", "😢"), ("worried_face", "😟"), ("weary_face", "😩"), ("sleeping_face", "😴"), ("confused_face", "😕"), ("relieved_face", "😌"),
-    ("robot_face", "🤖"), ("poo", "💩"), ("thumbup", "👍"), ("thumbdown", "👎"), ("thumbs_up", "👍"), ("thumbs_down", "👎"), ("waving_hand", "👋"),
-    ("folded_hands", "🙏"), ("flexed_biceps", "💪"), ("raising_hands", "🙌"), ("victory_hand", "✌️"), ("fingers_crossed", "🤞"), ("call_me", "🤙"),
-    ("left_facing_fist", "🤛"), ("right_facing_fist", "🤜"), ("shaking_hands", "🤝"), ("vulcan", "🖖"), ("hand_splayed", "🖐️"), ("face_palm", "🤦"),
-    ("red_heart", "❤️"), ("beating_heart", "💓"), ("growing_heart", "💗"), ("heart_exclamation", "❣️"), ("panda", "🐼"), ("lion_face", "🦁"),
-    ("unicorn_face", "🦄"), ("fox", "🦊"), ("rhino", "🦏"), ("dog_face", "🐶"), ("cat_face", "🐱"), ("beetle", "🐞"), ("champagne_glass", "🥂"),
-    ("beer_mug", "🍺"), ("hot_beverage", "☕"), ("milk", "🥛"), ("kiwi", "🥝"), ("salad", "🥗"), ("french_bread", "🥖"), ("cheese_wedge", "🧀"),
-    ("hot_dog", "🌭"), ("whisky", "🥃"), ("birthday_cake", "🎂"), ("first_place", "🥇"), ("second_place", "🥈"), ("third_place", "🥉"),
-    ("party_popper", "🎉"), ("wrapped_gift", "🎁"), ("sports_medal", "🏅"), ("direct_hit", "🎯"), ("check_mark", "✔️"), ("cross_mark", "❌"),
-    ("question_mark", "❓"), ("prohibited", "🚫"), ("right_arrow", "➡️"), ("left_arrow", "⬅️"), ("up_arrow", "⬆️"), ("down_arrow", "⬇️"),
-    ("high_voltage", "⚡"), ("flame", "🔥"), ("sun", "☀️"), ("glowing_star", "🌟"), ("light_bulb", "💡"), ("gem_stone", "💎"), ("money_bag", "💰"),
-    ("locked", "🔒"), ("unlocked", "🔓"), ("mobile_phone", "📱"), ("e_mail", "📧"), ("tools", "🛠️"), ("desktop", "🖥️"), ("map", "🗺️"),
-    ("calendar_spiral", "🗓️"), ("notepad_spiral", "🗒️"), ("beach", "🏖️"), ("island", "🏝️"), ("motorbike", "🛵"), ("race_car", "🏎️"),
-    ("pouting_face", "😡"), ("city_sunset", "🌇"), ("beach_umbrella", "⛱️"),
-];
-
-fn shortcode(name: &str) -> Option<&'static str> {
-    if let Some(&(_, shown)) = NAMES.iter().find(|(n, _)| *n == name) {
-        return Some(shown);
-    }
-    // Skin tones are written `:thumbsup_tone3:`.
-    if let Some((base, tone @ ("1" | "2" | "3" | "4" | "5"))) = name.rsplit_once("_tone") {
-        use emojis::SkinTone::*;
-        let tone = [Light, MediumLight, Medium, MediumDark, Dark][tone.parse::<usize>().ok()? - 1];
-        let base = shortcode(base)?;
-        return emojis::get(base)?.with_skin_tone(tone).map(|e| e.as_str());
-    }
-    // And flags `:flag_gr:`.
-    if let Some(&[a @ b'a'..=b'z', b @ b'a'..=b'z']) = name.strip_prefix("flag_").map(str::as_bytes) {
-        let half = |c: u8| char::from_u32(0x1F1E6 + u32::from(c - b'a'));
-        return emojis::get(&String::from_iter([half(a)?, half(b)?])).map(|e| e.as_str());
-    }
-    emojis::get_by_shortcode(name).map(|e| e.as_str())
+    (len > 0 && rest.as_bytes()[len] == b':').then(|| (p + len + 2, named(&rest[..len])))
 }
 
 const EMOTICONS: &[(&str, &str)] = &[

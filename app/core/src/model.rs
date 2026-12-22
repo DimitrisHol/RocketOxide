@@ -217,6 +217,11 @@ impl Message {
                 None => extra.cards.extend(Card::parse(a)),
             }
         }
+        // A quote starts with a link to the message, which is shown as a card instead.
+        while extra.cards.iter().any(|c| c.quoted.is_some()) && body.starts_with("[ ](") {
+            let Some(end) = body.find(')') else { break };
+            body = body[end + 1..].trim_start().to_owned();
+        }
         for (emoji, who) in v["reactions"].as_object().into_iter().flatten() {
             extra.reactions.push((emoji.clone(), list(&who["usernames"]).filter_map(|u| u.as_str().map(str::to_owned)).collect()));
         }
@@ -233,6 +238,22 @@ impl Message {
             updated_at: time(&v["_updatedAt"]).unwrap_or(ts),
             extra,
         })
+    }
+
+    /// Adds or takes back a reaction.
+    pub fn react(&mut self, emoji: &str, who: &str, on: bool) {
+        let all = &mut self.extra.reactions;
+        match all.iter_mut().find(|(e, _)| e == emoji) {
+            Some((_, names)) => {
+                names.retain(|n| n != who);
+                if on {
+                    names.push(who.to_owned());
+                }
+            }
+            None if on => all.push((emoji.to_owned(), vec![who.to_owned()])),
+            None => {}
+        }
+        all.retain(|(_, names)| !names.is_empty());
     }
 
     /// Everything in it that can be read, for searching and for one-line previews.
@@ -310,6 +331,38 @@ impl Message {
             "user-deleted-room-from-team" => format!("{who} deleted {} from the team", or("a room")),
             other => format!("{who}: {}", other.replace(['_', '-'], " ")),
         })
+    }
+}
+
+/// What the administrators allow, as far as the app needs to know.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rules {
+    /// The server's own address. A link to a message has to begin with it to become a quote.
+    pub site: String,
+    /// For how many minutes own messages can be changed. Zero is for ever, None is not at all.
+    pub edit: Option<i64>,
+    pub delete: Option<i64>,
+    /// The longest message and the largest file.
+    pub letters: Option<i64>,
+    pub bytes: Option<i64>,
+}
+
+impl Rules {
+    pub const NAMES: [&str; 8] = ["Site_Url", "Message_AllowEditing", "Message_AllowEditing_BlockEditInMinutes", "Message_AllowDeleting",
+        "Message_AllowDeleting_BlockDeleteInMinutes", "Message_MaxAllowedSize", "FileUpload_Enabled", "FileUpload_MaxFileSize"];
+
+    pub fn parse(settings: &Value) -> Self {
+        let get = |name: &str| list(settings).find(|s| s["_id"] == name).map_or(&Value::Null, |s| &s["value"]);
+        let within = |allowed: &str, minutes: &str| (get(allowed) != &Value::Bool(false)).then(|| get(minutes).as_i64().unwrap_or(0).max(0));
+        Self {
+            site: get(Self::NAMES[0]).as_str().unwrap_or("").trim_end_matches('/').to_owned(),
+            edit: within(Self::NAMES[1], Self::NAMES[2]),
+            delete: within(Self::NAMES[3], Self::NAMES[4]),
+            letters: get(Self::NAMES[5]).as_i64().filter(|n| *n > 0),
+            // Without a limit the server says -1.
+            bytes: if get(Self::NAMES[6]) == &Value::Bool(false) { Some(0) } else { get(Self::NAMES[7]).as_i64().filter(|n| *n > 0) },
+        }
     }
 }
 

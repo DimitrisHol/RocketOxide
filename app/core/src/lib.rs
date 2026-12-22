@@ -1,4 +1,5 @@
 pub mod api;
+pub mod emoji;
 pub mod engine;
 pub mod files;
 pub mod gate;

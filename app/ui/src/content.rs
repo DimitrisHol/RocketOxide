@@ -1,8 +1,9 @@
 //! Draws what is inside a message: formatted text, quotes, pictures and files.
 
 use crate::files::{Files, Kept, Look};
-use crate::format::size;
-use crate::rows::{Act, OnAct};
+use crate::format::{clock, same_day, short, size};
+use crate::icons::icon;
+use crate::rows::{Act, OnAct, Place};
 use crate::words::Words;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, tooltip::Tooltip, v_flex};
@@ -18,7 +19,6 @@ use std::rc::Rc;
 pub struct Content {
     pub body: SharedString,
     pub edited: bool,
-    pub in_thread: bool,
     pub extra: Extra,
     /// Read when it is first drawn, since most of a chat never comes into view.
     text: OnceCell<Vec<Block>>,
@@ -27,13 +27,13 @@ pub struct Content {
 
 impl PartialEq for Content {
     fn eq(&self, o: &Self) -> bool {
-        (&self.body, self.edited, self.in_thread, &self.extra) == (&o.body, o.edited, o.in_thread, &o.extra)
+        (&self.body, self.edited, &self.extra) == (&o.body, o.edited, &o.extra)
     }
 }
 
 impl Content {
     pub fn new(m: &Message) -> Self {
-        Self { body: m.body.clone().into(), edited: m.edited, in_thread: m.thread.is_some(), extra: m.extra.clone(), text: OnceCell::new(), cards: OnceCell::new() }
+        Self { body: m.body.clone().into(), edited: m.edited, extra: m.extra.clone(), text: OnceCell::new(), cards: OnceCell::new() }
     }
 }
 
@@ -45,6 +45,7 @@ pub struct Tools {
     pub me: SharedString,
     pub files: Rc<RefCell<Files>>,
     pub pictures: Entity<Kept>,
+    pub place: Place,
 }
 
 /// No picture in a chat is larger than this. The server's own previews are at most this large too.
@@ -79,10 +80,11 @@ fn blocks(all: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> Vec<AnyEleme
             .font_family(t.mono_font_family.clone()).text_xs().child(Words::plain(next(n), text.clone())).into_any_element(),
         Block::Quote(inner) => v_flex().pl_3().border_l_2().border_color(t.border).text_color(t.muted_foreground).gap_1().children(blocks(inner, n, tools, cx)).into_any_element(),
         Block::List(items) => v_flex().children(items.iter().map(|i| h_flex().items_start().gap_2()
-            .child(div().flex_none().min_w(px(16.)).text_right().text_color(t.muted_foreground).child(match i.marker {
-                Marker::Bullet => SharedString::from("•"),
-                Marker::Number(n) => format!("{n}.").into(),
-                Marker::Task(done) => if done { "☑" } else { "☐" }.into(),
+            .child(div().flex_none().min_w(px(16.)).text_right().text_color(t.muted_foreground).map(|d| match i.marker {
+                Marker::Bullet => d.child("•"),
+                Marker::Number(n) => d.child(format!("{n}.")),
+                Marker::Task(done) => d.pt(px(3.)).child(div().size(px(15.)).flex().items_center().justify_center().rounded_sm().border_1().border_color(t.muted_foreground)
+                    .when(done, |d| d.bg(t.primary).border_color(t.primary).child(Icon::new(IconName::Check).size(px(11.)).text_color(t.primary_foreground)))),
             }))
             .child(div().flex_1().min_w_0().child(rich(&i.text, n, tools, cx)))).collect::<Vec<_>>()).into_any_element(),
         Block::BigEmoji(e) => div().text_3xl().child(Words::plain(next(n), e.clone())).into_any_element(),
@@ -140,7 +142,10 @@ fn rich(r: &Rich, n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
 fn card(c: &Card, text: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
     let t = cx.theme();
     let link = |text: &str| Rich { text: text.to_owned(), spans: vec![rocketoxide_core::markup::Span { range: 0..text.len(), style: rocketoxide_core::markup::Style { target: Some(Target::Link(c.link.clone())), ..Default::default() } }] };
-    v_flex().pl_3().py_0p5().gap_0p5().border_l_2().border_color(if c.quoted.is_some() { t.link.opacity(0.6) } else { t.border })
+    let (act, quoted) = (tools.act.clone(), c.quoted.clone().unwrap_or_default());
+    *n += 1;
+    v_flex().id(("card", *n)).test_support().pl_3().py_0p5().gap_0p5().border_l_2().border_color(if c.quoted.is_some() { t.link.opacity(0.6) } else { t.border })
+        .when(c.quoted.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(t.muted.opacity(0.5))).on_click(move |_, window, cx| if !TextSelection::has_selection(window, cx) { act(Act::Jump(quoted.clone().into()), window, cx) }))
         .when(!c.author.is_empty(), |d| d.child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(SharedString::from(c.author.clone()))))
         .when(!c.title.is_empty() || !c.link.is_empty(), |d| {
             let title = if c.title.is_empty() { &c.link } else { &c.title };
@@ -148,6 +153,64 @@ fn card(c: &Card, text: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> Any
         })
         .when(!text.is_empty(), |d| d.child(v_flex().gap_1().when(c.quoted.is_some(), |d| d.max_h(px(180.)).overflow_hidden().text_color(t.muted_foreground)).children(blocks(text, n, tools, cx))))
         .into_any_element()
+}
+
+/// A message in a single line, for places with little room.
+pub fn one_line(m: &Message) -> String {
+    fn text(all: &[Block], out: &mut String) {
+        for b in all {
+            match b {
+                Block::Text(r) | Block::Heading(_, r) => out.push_str(&r.text),
+                Block::Code { text, .. } | Block::BigEmoji(text) => out.push_str(text),
+                Block::Quote(inner) => text(inner, out),
+                Block::List(items) => items.iter().for_each(|i| { out.push_str(&i.text.text); out.push(' '); }),
+            }
+            out.push(' ');
+        }
+    }
+    let mut out = String::new();
+    text(&parse(&m.all_text()), &mut out);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// ":tada:" as a character, if there is one. The server's own additions are pictures, and keep their name.
+pub fn emoji(code: &str) -> SharedString {
+    match parse(code).as_slice() {
+        [Block::BigEmoji(e)] => e.clone().into(),
+        _ => code.to_owned().into(),
+    }
+}
+
+/// The reactions below a message. A click adds the user's own, or takes it back.
+pub fn reactions(id: &SharedString, c: &Content, tools: &Tools, cx: &App) -> Option<Div> {
+    let t = cx.theme();
+    (!c.extra.reactions.is_empty()).then(|| h_flex().flex_wrap().gap_1().pt_1().children(c.extra.reactions.iter().enumerate().map(|(i, (code, who))| {
+        let mine = who.iter().any(|w| *w == *tools.me);
+        let (act, id, code, names) = (tools.act.clone(), id.clone(), code.clone(), SharedString::from(format!("{} {}", who.join(", "), code)));
+        h_flex().id(("reaction", i)).px_2().py_0p5().gap_1().rounded_full().border_1().text_xs().cursor_pointer()
+            .map(|d| if mine { d.border_color(t.link).bg(t.link.opacity(0.15)) } else { d.border_color(t.border).bg(t.muted.opacity(0.5)) })
+            .child(emoji(&code)).child(div().text_color(if mine { t.link } else { t.muted_foreground }).child(who.len().to_string()))
+            .test_support().tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
+            .on_click(move |_, window, cx| act(Act::React { id: id.clone(), emoji: code.clone(), on: !mine }, window, cx))
+    })))
+}
+
+/// "2 replies", which opens the thread.
+pub fn replies(id: &SharedString, c: &Content, tools: &Tools, cx: &App) -> Option<impl IntoElement> {
+    let t = cx.theme();
+    c.extra.replies.map(|(count, last)| {
+        let (act, id) = (tools.act.clone(), id.clone());
+        let when = if same_day(last, now()) { clock(last) } else { short(last) };
+        h_flex().id("replies").test_support().self_start().mt_1().px_2().py_0p5().gap_2().rounded_md().text_xs().cursor_pointer().bg(t.muted.opacity(0.5)).hover(|d| d.bg(t.muted))
+            .child(icon("message-square-text").xsmall().text_color(t.link))
+            .child(div().text_color(t.link).font_semibold().child(if count == 1 { "1 reply".to_owned() } else { format!("{count} replies") }))
+            .child(div().text_color(t.muted_foreground).child(format!("last {when}")))
+            .on_click(move |_, window, cx| act(Act::Thread(id.clone()), window, cx))
+    })
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
 
 /// The size it gets in the chat. It is known before the picture is there, so that nothing moves when it arrives.

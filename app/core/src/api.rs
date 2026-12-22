@@ -1,7 +1,7 @@
 //! The REST calls version 1 needs, and fetching files. Nothing here writes to the server except logging in and out.
 
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
-use crate::model::{Message, RoomInfo, RoomKind, Status, Subscription, time, to_iso};
+use crate::model::{Message, RoomInfo, RoomKind, Rules, Status, Subscription, time, to_iso};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -341,6 +341,35 @@ impl Api {
         }
         let r = self.send(&s.server, Some(s), history_call(kind), who, &query, None, on_sent).await?;
         Ok(r["messages"].as_array().into_iter().flatten().filter_map(Message::parse).collect())
+    }
+}
+
+impl Api {
+    /// A thread's newest answers, whether these are all of them, and with `first` also the message it started from.
+    pub async fn thread(&self, s: &Session, id: &str, first: bool) -> Result<(Vec<Message>, bool), Error> {
+        let query = [("tmid", id.to_owned()), ("count", PAGE.to_string()), ("sort", r#"{"ts":-1}"#.into())];
+        let r = self.send(&s.server, Some(s), Call::Thread, Who::User, &query, None, || ()).await?;
+        let mut all: Vec<Message> = r["messages"].as_array().into_iter().flatten().filter_map(Message::parse).collect();
+        let complete = all.len() < PAGE;
+        if first {
+            let r = self.send(&s.server, Some(s), Call::Message, Who::User, &[("msgId", id.to_owned())], None, || ()).await?;
+            all.extend(Message::parse(&r["message"]));
+        }
+        Ok((all, complete))
+    }
+
+    pub async fn rules(&self, s: &Session) -> Result<Rules, Error> {
+        let query = [("_id", Rules::NAMES.join(",")), ("count", "20".into())];
+        self.send(&s.server, Some(s), Call::Settings, Who::Background, &query, None, || ()).await.map(|r| Rules::parse(&r["settings"]))
+    }
+
+    pub async fn react(&self, s: &Session, id: &str, emoji: &str, on: bool) -> Result<(), Error> {
+        let body = json!({ "messageId": id, "emoji": emoji, "shouldReact": on });
+        self.send(&s.server, Some(s), Call::React, Who::User, &[], Some(body), || ()).await.map(|_| ())
+    }
+
+    pub async fn delete(&self, s: &Session, rid: &str, id: &str) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Delete, Who::User, &[], Some(json!({ "roomId": rid, "msgId": id })), || ()).await.map(|_| ())
     }
 }
 

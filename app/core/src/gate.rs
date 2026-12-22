@@ -22,6 +22,11 @@ pub enum Call {
     ChannelHistory,
     GroupHistory,
     DirectHistory,
+    Thread,
+    Message,
+    Settings,
+    React,
+    Delete,
     /// A picture or a file. It is not part of the API and has a lane of its own, see `files.rs`.
     File,
 }
@@ -37,20 +42,27 @@ impl Call {
             Self::ChannelHistory => "channels.history",
             Self::GroupHistory => "groups.history",
             Self::DirectHistory => "im.history",
+            Self::Thread => "chat.getThreadMessages",
+            Self::Message => "chat.getMessage",
+            Self::Settings => "settings.public",
+            Self::React => "chat.react",
+            Self::Delete => "chat.delete",
             Self::File => "file", // only the name in the log: the address is the file's own
         }
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout)
+        matches!(self, Self::Login | Self::Logout | Self::React | Self::Delete)
     }
 }
 
-/// Everything the app is able to change. It goes over the live connection, where the server counts
-/// per connection (10 of each in 10 seconds), so others behind the same address keep their share.
+/// What the app changes over the live connection. The server counts there per connection (10 of each in
+/// 10 seconds), so others behind the same address keep their share. Reactions and deleting can only be
+/// asked for with a [`Call`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Write {
     Send,
+    Edit,
     Read,
     Unread,
 }
@@ -59,6 +71,7 @@ impl Write {
     pub fn method(self) -> &'static str {
         match self {
             Self::Send => "sendMessage",
+            Self::Edit => "updateMessage",
             Self::Read => "readMessages",
             Self::Unread => "unreadMessages",
         }

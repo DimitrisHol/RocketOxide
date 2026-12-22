@@ -5,7 +5,7 @@ use crate::api::{Api, Error, Lists, Miss, Session, file_url, history_call};
 use crate::files::{self, Progress, Wanted, picture_file};
 use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
-use crate::model::{Message, Notification, RoomInfo, Status};
+use crate::model::{Message, Notification, RoomInfo, RoomKind, Rules, Status};
 use crate::store::{Marks, Outgoing, Room, Store};
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -40,7 +40,14 @@ pub enum Command {
     Open(Option<String>),
     /// The user scrolled past the oldest stored message.
     Older(String),
-    Send { rid: String, body: String },
+    /// A new message, or an answer in the thread of another one. `quote` is the id of a message in the same chat.
+    Send { rid: String, body: String, thread: Option<String>, quote: Option<String> },
+    /// Changes the text of one of the user's own messages.
+    Edit { id: String, body: String },
+    Delete(String),
+    React { id: String, emoji: String, on: bool },
+    /// The thread on screen, which is compared with the server once per connection.
+    Thread(Option<String>),
     /// Send a failed message once more. It keeps its id, so the server can't store it twice.
     Retry(String),
     Discard(String),
@@ -50,8 +57,8 @@ pub enum Command {
     Unread { rid: String, from: Option<String> },
     /// The pictures on screen right now, most important first. It replaces the previous list, and what was not
     /// asked for yet and is not on the new one is forgotten. Each one fetched or failed is answered with
-    /// `Event::Picture`. One that is stored already, or was refused before, is not answered: the window finds a
-    /// stored file itself.
+    /// `Event::Picture`, and one that failed before at once. One that is stored already is not answered: the
+    /// window finds the file itself.
     Pictures(Vec<Wanted>),
     /// The user clicked a file. A click on one that is already waiting or running for that folder does nothing.
     Download { path: String, name: String, folder: PathBuf },
@@ -113,7 +120,8 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
             syncing: false, cursor: None, open: None, opened_at: Instant::now(), current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
-            data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashSet::new(), not_now: HashSet::new(),
+            data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
+            rules: None, thread: None, threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None,
         };
         let local = tokio::task::LocalSet::new();
@@ -132,6 +140,10 @@ enum Done {
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
     Picture { id: String, epoch: u32, result: Result<Vec<u8>, Miss> },
     Download { path: String, result: Result<PathBuf, String> },
+    Rules(Result<Rules, Error>),
+    Thread { id: String, rid: String, epoch: u32, result: Result<(Vec<Message>, bool), Error> },
+    /// A message was changed, or not. `before` is how it was.
+    Changed { before: Box<Message>, what: &'static str, result: Result<(), Error> },
     Nothing,
 }
 
@@ -158,6 +170,7 @@ struct Download {
 /// A change we asked for. `before` puts the chat's marks back if the server refuses.
 enum Change {
     Send { id: String },
+    Edit { before: Box<Message> },
     Mark { rid: String, before: Marks, what: Write },
 }
 
@@ -213,9 +226,14 @@ struct Engine {
     wanted: Vec<Wanted>,
     pictures: Vec<PictureJob>,
     /// Pictures the server refused, or that can't be shown. Not asked for again in this login.
-    no_picture: HashSet<String>,
+    no_picture: HashMap<String, String>,
     /// Pictures that failed for another reason. Not asked for again on this connection.
-    not_now: HashSet<String>,
+    not_now: HashMap<String, String>,
+    /// The server's settings, once they are asked for in this login.
+    rules: Option<Rules>,
+    thread: Option<String>,
+    /// Threads compared with the server on this connection, or being compared.
+    threads: HashSet<String>,
     downloads: VecDeque<Download>,
     downloading: Option<(Download, AbortHandle)>,
 }
@@ -289,6 +307,7 @@ impl Engine {
         self.stop_files("You were logged out, so this was not downloaded.");
         self.wanted.clear();
         self.no_picture.clear();
+        (self.rules, self.thread) = (None, None);
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
         self.pages.clear();
@@ -316,6 +335,7 @@ impl Engine {
         self.epoch += 1;
         self.cancel(|_| true);
         self.not_now.clear();
+        self.threads.clear();
         self.cancel_pictures();
     }
 
@@ -391,19 +411,54 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
-            Command::Send { rid, body } => {
+            Command::Thread(id) => self.thread = id,
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
-                    self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send() })?;
+                    self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send(), thread, quote })?;
                     self.tell(Event::Messages(rid));
                 }
             }
+            Command::Edit { id, body } => {
+                let body = body.trim();
+                let Some(before) = self.store.message(&id)?.filter(|m| m.body != body && !body.is_empty()) else { return Ok(()) };
+                if !self.gate.may_write(Write::Edit) {
+                    return self.unchanged("That was too fast. Try again in a few seconds.");
+                }
+                if self.change(&before, |m| { m.body = body.to_owned(); m.edited = true; })? {
+                    // The server builds quotes again from their links, so those have to stay.
+                    let quoted: Vec<_> = before.extra.cards.iter().filter_map(|c| c.quoted.clone()).collect();
+                    let msg = self.with_quotes(&before.rid, &quoted, body)?;
+                    self.ask(Change::Edit { before: Box::new(before.clone()) }, Write::Edit, json!([{"_id": id, "rid": before.rid, "msg": msg}]));
+                }
+            }
+            Command::Delete(id) => if let (Some(before), Some(s)) = (self.store.message(&id)?, self.session.clone()) {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                self.store.delete_message(&id)?;
+                self.tell(Event::Messages(before.rid.clone()));
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.delete(&s, &before.rid, &id).await;
+                    Done::Changed { before: Box::new(before), what: "Not deleted.", result }
+                });
+            },
+            Command::React { id, emoji, on } => if let (Some(before), Some(s)) = (self.store.message(&id)?, self.session.clone()) {
+                if self.change(&before, |m| m.react(&emoji, &s.username, on))? {
+                    let api = self.api.clone();
+                    self.job(async move {
+                        let result = api.react(&s, &id, &emoji, on).await;
+                        Done::Changed { before: Box::new(before), what: "Your reaction was not saved.", result }
+                    });
+                }
+            },
             Command::Retry(id) => if let Some(m) = self.store.outgoing(&id)?.filter(|m| m.error.is_some()) {
                 self.store.set_outgoing(&id, self.cannot_send().as_deref())?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Read(rid) => self.mark(rid, Write::Read, |_| (0, 0, false), |rid| json!([rid]))?,
+            Command::Read(rid) => self.mark(rid, Write::Read, |_| (0, 0, false), |rid| json!([rid, true]))?, // true: with the answers in its threads, which the chat shows too
             Command::Unread { rid, from } => self.mark(rid, Write::Unread, |(unread, mentions, _)| (unread, mentions, true), |rid| match from {
                 Some(id) => json!([{"_id": id}]),
                 None => json!([null, rid]),
@@ -419,6 +474,11 @@ impl Engine {
                 // Asked for again below in the new order.
                 self.cancel_pictures();
                 self.wanted = list.into_iter().filter(|w| files::file_id(&w.path).as_ref() == Some(&w.id)).collect();
+                for w in &self.wanted {
+                    if let Some(why) = self.no_picture.get(&w.id).or(self.not_now.get(&w.id)) {
+                        self.tell(Event::Picture { id: w.id.clone(), error: Some(why.clone()) });
+                    }
+                }
             }
             Command::Download { path, name, folder } => {
                 let same = |d: &Download| d.path == path && d.folder == folder;
@@ -463,6 +523,55 @@ impl Engine {
         self.gate.stopped().or((!self.connected).then(|| "You were offline, so this was not sent.".to_owned()))
     }
 
+    fn cannot_change(&self) -> Option<String> {
+        self.gate.stopped().or((!self.connected).then(|| "You are offline.".to_owned()))
+    }
+
+    fn unchanged(&self, why: &str) -> Stored {
+        self.tell(Event::Refused(why.to_owned()));
+        Ok(())
+    }
+
+    /// Changes a message here at once. False when the server could not be told now, so nothing was changed.
+    fn change(&mut self, before: &Message, how: impl FnOnce(&mut Message)) -> rusqlite::Result<bool> {
+        if let Some(why) = self.cannot_change() {
+            self.unchanged(&why)?;
+            return Ok(false);
+        }
+        let mut m = before.clone();
+        how(&mut m);
+        self.store.overwrite(&m)?;
+        self.tell(Event::Messages(m.rid));
+        Ok(true)
+    }
+
+    /// Puts a message back as it was, unless the server has sent a newer version meanwhile.
+    fn change_back(&mut self, before: &Message, why: &str) -> Stored {
+        let newer = self.store.message(&before.id)?.is_some_and(|m| m.updated_at > before.updated_at);
+        if !newer && self.store.room(&before.rid)?.is_some() {
+            self.store.overwrite(before)?;
+            self.tell(Event::Messages(before.rid.clone()));
+        }
+        self.unchanged(why)
+    }
+
+    /// The text as the server wants it: first a link to every quoted message.
+    fn with_quotes(&self, rid: &str, quoted: &[String], body: &str) -> rusqlite::Result<String> {
+        let mut text = String::new();
+        if let (Some(room), Some(s)) = (self.store.room(rid)?.filter(|_| !quoted.is_empty()), &self.session) {
+            let site = self.rules.as_ref().map(|r| r.site.as_str()).filter(|u| !u.is_empty()).unwrap_or(&s.server);
+            let (place, name) = match room.kind {
+                RoomKind::Channel => ("channel", &room.name),
+                RoomKind::Group => ("group", &room.name),
+                RoomKind::Direct => ("direct", &room.rid),
+            };
+            for id in quoted {
+                text.push_str(&format!("[ ]({site}/{place}/{name}?msg={id})\n"));
+            }
+        }
+        Ok(text + body)
+    }
+
     /// Marks a chat here at once, and then on the server.
     fn mark(&mut self, rid: String, what: Write, change: impl FnOnce(Marks) -> Marks, params: impl FnOnce(&str) -> Value) -> Stored {
         let Some(before) = self.store.room(&rid)?.map(|r| (r.unread, r.mentions, r.alert)) else { return Ok(()) };
@@ -501,6 +610,9 @@ impl Engine {
                 }
                 self.tell(Event::Messages(m.rid));
             }
+            Change::Edit { before } => if let Err(why) = result {
+                self.change_back(&before, &format!("Your change was not saved. {why}"))?;
+            },
             Change::Mark { rid, before, what } => if let Err(why) = result {
                 self.store.mark(&rid, before)?;
                 self.tell(Event::Rooms);
@@ -538,7 +650,12 @@ impl Engine {
         if !self.writing.values().any(|(c, _)| matches!(c, Change::Send { .. })) {
             if let Some(m) = self.store.next_outgoing()? {
                 if self.gate.may_write(Write::Send) {
-                    self.ask(Change::Send { id: m.id.clone() }, Write::Send, json!([{"_id": m.id, "rid": m.rid, "msg": m.body}]));
+                    let msg = self.with_quotes(&m.rid, m.quote.as_slice(), &m.body)?;
+                    let mut new = json!({"_id": m.id, "rid": m.rid, "msg": msg});
+                    if let Some(thread) = m.thread {
+                        new["tmid"] = json!(thread);
+                    }
+                    self.ask(Change::Send { id: m.id }, Write::Send, json!([new]));
                 }
             }
         }
@@ -602,9 +719,9 @@ impl Engine {
                 let result = result.and_then(|bytes| files::store_picture(&self.data, &id, &bytes).map_err(|e| Miss::Later(format!("The picture could not be saved: {e}"))));
                 let error = result.err().map(|miss| {
                     match &miss {
-                        Miss::Refused(_) => { self.no_picture.insert(id.clone()); }
+                        Miss::Refused(why) => { self.no_picture.insert(id.clone(), why.clone()); }
                         // After a new connection it may be tried once more.
-                        Miss::Later(_) => if epoch == self.epoch { self.not_now.insert(id.clone()); },
+                        Miss::Later(why) => if epoch == self.epoch { self.not_now.insert(id.clone(), why.clone()); },
                     }
                     miss.why().to_owned()
                 });
@@ -625,6 +742,31 @@ impl Engine {
                 }
                 self.tell(Event::Download { path, state });
             }
+            Done::Rules(Ok(r)) => self.rules = Some(r),
+            Done::Rules(Err(e)) => self.trouble(e)?, // quotes then use the address the user typed
+            Done::Changed { result: Ok(()), .. } => {}
+            Done::Changed { before, what, result: Err(e) } => {
+                self.change_back(&before, &format!("{what} {e}"))?;
+                self.trouble(e)?;
+            }
+            Done::Thread { id, rid, epoch, result } => match result {
+                Ok((all, complete)) => if self.store.room(&rid)?.is_some() {
+                    let (answers, first): (Vec<_>, Vec<_>) = all.into_iter().partition(|m| m.thread.as_ref() == Some(&id));
+                    // Answers from before the connection dropped are good, but newer ones may be missing.
+                    if epoch != self.epoch {
+                        self.threads.remove(&id);
+                    }
+                    self.store.save_thread(&id, &answers, complete)?;
+                    for m in first.iter().filter(|m| m.id == id) {
+                        self.store.save_live(m, false)?;
+                    }
+                    self.tell(Event::Messages(rid));
+                },
+                Err(e) => {
+                    self.tell(Event::Refused(format!("The thread could not be compared with the server. {e}")));
+                    self.trouble(e)?;
+                }
+            },
             Done::Page { rid, before, epoch, result } => {
                 self.pages.retain(|p| !(p.rid == rid && p.before == before));
                 if before.is_none() && epoch != self.epoch {
@@ -754,6 +896,16 @@ impl Engine {
         }
         self.write()?;
         self.next_pictures(&s);
+        if self.rules.is_none() {
+            self.rules = Some(Rules::default()); // asked for once, whatever comes of it
+            let (api, s) = (self.api.clone(), s.clone());
+            self.job(async move { Done::Rules(api.rules(&s).await) });
+        }
+        if let (Some(id), Some(rid)) = (self.thread.clone().filter(|id| !self.threads.contains(id)), self.open.clone()) {
+            self.threads.insert(id.clone());
+            let (api, s, epoch, first) = (self.api.clone(), s.clone(), self.epoch, self.store.message(&id)?.is_none());
+            self.job(async move { let result = api.thread(&s, &id, first).await; Done::Thread { id, rid, epoch, result } });
+        }
         // The chat on screen comes first.
         if let Some(rid) = self.open.clone() {
             if !self.current.contains(&rid) && !self.refused.contains(&rid) {
@@ -785,7 +937,7 @@ impl Engine {
 
     fn next_pictures(&mut self, s: &Session) {
         while self.pictures.len() < FILES_AT_ONCE {
-            let Some(w) = self.wanted.iter().find(|w| !self.no_picture.contains(&w.id) && !self.not_now.contains(&w.id)
+            let Some(w) = self.wanted.iter().find(|w| !self.no_picture.contains_key(&w.id) && !self.not_now.contains_key(&w.id)
                 && !self.pictures.iter().any(|p| p.id == w.id) && !picture_file(&self.data, &w.id).exists()) else { return };
             let (w, api, s, epoch) = (w.clone(), self.api.clone(), s.clone(), self.epoch);
             let sent = Rc::new(Cell::new(false));

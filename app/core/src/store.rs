@@ -54,6 +54,10 @@ pub struct Outgoing {
     /// When it was written, in milliseconds since 1970.
     pub made: i64,
     pub error: Option<String>,
+    /// The message whose thread it answers in.
+    pub thread: Option<String>,
+    /// The message it quotes.
+    pub quote: Option<String>,
 }
 
 /// How a chat is marked: unread messages, mentions, and whether anything at all is new.
@@ -78,7 +82,7 @@ CREATE TABLE IF NOT EXISTS message(
   extra TEXT);
 CREATE INDEX IF NOT EXISTS message_by_thread ON message(thread, n) WHERE thread IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
-CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT);
+CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT, thread TEXT, quote TEXT);
 CREATE TABLE IF NOT EXISTS draft(rid TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS message_text USING fts5(
   body, content='', contentless_delete=1, detail=none, prefix='2 3 4 5 6 7', tokenize='unicode61');
@@ -112,6 +116,10 @@ impl Store {
             db.pragma_update(None, "user_version", VERSION)?;
         }
         db.execute_batch(SCHEMA)?;
+        // Unsent messages outlive a change of the tables, so theirs is changed in place.
+        if !db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'thread'")?.exists([])? {
+            db.execute_batch("ALTER TABLE outbox ADD COLUMN thread TEXT; ALTER TABLE outbox ADD COLUMN quote TEXT")?;
+        }
         db.set_prepared_statement_cache_capacity(64);
         Ok(Self { db })
     }
@@ -201,21 +209,21 @@ impl Store {
     // ---- our own messages until the server confirms them, and unfinished text
 
     pub fn queue(&self, m: &Outgoing) -> Result<()> {
-        self.db.execute("INSERT INTO outbox(id, rid, body, made, error) VALUES(?,?,?,?,?)", params![m.id, m.rid, m.body, m.made, m.error])?;
+        self.db.execute("INSERT INTO outbox(id, rid, body, made, error, thread, quote) VALUES(?,?,?,?,?,?,?)", params![m.id, m.rid, m.body, m.made, m.error, m.thread, m.quote])?;
         Ok(())
     }
 
     pub fn outbox(&self, rid: &str) -> Result<Vec<Outgoing>> {
-        self.db.prepare_cached("SELECT id, rid, body, made, error FROM outbox WHERE rid = ? ORDER BY n")?.query_map([rid], outgoing)?.collect()
+        self.db.prepare_cached("SELECT id, rid, body, made, error, thread, quote FROM outbox WHERE rid = ? ORDER BY n")?.query_map([rid], outgoing)?.collect()
     }
 
     pub fn outgoing(&self, id: &str) -> Result<Option<Outgoing>> {
-        self.db.prepare_cached("SELECT id, rid, body, made, error FROM outbox WHERE id = ?")?.query_row([id], outgoing).optional()
+        self.db.prepare_cached("SELECT id, rid, body, made, error, thread, quote FROM outbox WHERE id = ?")?.query_row([id], outgoing).optional()
     }
 
     /// The oldest one that is not marked as failed.
     pub fn next_outgoing(&self) -> Result<Option<Outgoing>> {
-        self.db.prepare_cached("SELECT id, rid, body, made, error FROM outbox WHERE error IS NULL ORDER BY n LIMIT 1")?.query_row([], outgoing).optional()
+        self.db.prepare_cached("SELECT id, rid, body, made, error, thread, quote FROM outbox WHERE error IS NULL ORDER BY n LIMIT 1")?.query_row([], outgoing).optional()
     }
 
     /// Marks it as failed, or with None as on its way again.
@@ -306,6 +314,34 @@ impl Store {
         tx.commit()
     }
 
+    /// Stores a message as it is, even over a newer one: a change of the user's own before the server has
+    /// confirmed it, or the message as it was before.
+    pub fn overwrite(&mut self, m: &Message) -> Result<()> {
+        let tx = self.db.transaction()?;
+        if let Some(n) = tx.query_row("SELECT n FROM message WHERE id = ?", [&m.id], |r| r.get(0)).optional()? {
+            delete_row(&tx, n)?;
+        }
+        put(&tx, m)?;
+        tx.commit()
+    }
+
+    /// Stores the newest answers of a thread. With `all`, there are no others, so what is not among them was deleted.
+    pub fn save_thread(&mut self, id: &str, answers: &[Message], all: bool) -> Result<()> {
+        let from = if all { 0 } else { answers.iter().map(|m| m.ts + 1).min().unwrap_or(i64::MAX) };
+        let to = answers.iter().map(|m| m.ts).max().unwrap_or(0);
+        let gone: Vec<_> = self.thread(id)?.into_iter().filter(|m| (from..=to).contains(&m.ts) && !answers.iter().any(|a| a.id == m.id)).collect();
+        let tx = self.db.transaction()?;
+        for m in gone {
+            if let Some(n) = tx.query_row("SELECT n FROM message WHERE id = ?", [&m.id], |r| r.get(0)).optional()? {
+                delete_row(&tx, n)?;
+            }
+        }
+        for m in answers {
+            put(&tx, m)?;
+        }
+        tx.commit()
+    }
+
     /// The last `limit` messages, oldest first. Stays inside the gapless stretch when there is one.
     pub fn latest(&self, rid: &str, limit: usize) -> Result<Vec<Message>> {
         self.before(rid, i64::MAX / SLOTS - 1, limit)
@@ -324,6 +360,15 @@ impl Store {
     pub fn since(&self, rid: &str, ts: i64, limit: usize) -> Result<Vec<Message>> {
         self.db.prepare_cached(&format!("SELECT {MESSAGE} FROM message m WHERE rid = ? AND n >= ? ORDER BY n LIMIT ?"))?
             .query_map(params![rid, ts * SLOTS, limit as i64], message)?.collect()
+    }
+
+    pub fn message(&self, id: &str) -> Result<Option<Message>> {
+        self.db.prepare_cached(&format!("SELECT {MESSAGE} FROM message m WHERE id = ?"))?.query_row([id], message).optional()
+    }
+
+    /// The answers in a thread that are stored, oldest first.
+    pub fn thread(&self, id: &str) -> Result<Vec<Message>> {
+        self.db.prepare_cached(&format!("SELECT {MESSAGE} FROM message m WHERE thread = ? ORDER BY n"))?.query_map([id], message)?.collect()
     }
 
     pub fn message_count(&self) -> Result<i64> {
@@ -353,7 +398,7 @@ fn room(r: &Row) -> Result<Room> {
 }
 
 fn outgoing(r: &Row) -> Result<Outgoing> {
-    Ok(Outgoing { id: r.get(0)?, rid: r.get(1)?, body: r.get(2)?, made: r.get(3)?, error: r.get(4)? })
+    Ok(Outgoing { id: r.get(0)?, rid: r.get(1)?, body: r.get(2)?, made: r.get(3)?, error: r.get(4)?, thread: r.get(5)?, quote: r.get(6)? })
 }
 
 fn put(db: &Connection, m: &Message) -> Result<()> {
@@ -462,7 +507,9 @@ mod tests {
         m.thread = Some("t".into());
         m.extra = Extra { files: vec![crate::model::File { name: "Price list.pdf".into(), path: "/file-upload/1/x".into(), ..Default::default() }], reactions: vec![(":tada:".into(), vec!["bo".into()])], replies: Some((2, 9)), ..Extra::default() };
         s.save_live(&m, true).unwrap();
-        assert_eq!(s.latest("r", 1).unwrap(), [m]);
+        assert_eq!(s.latest("r", 1).unwrap(), [m.clone()]);
+        assert_eq!((s.message("a").unwrap(), s.thread("t").unwrap()), (Some(m.clone()), vec![m]));
+        assert!(s.message("t").unwrap().is_none() && s.thread("a").unwrap().is_empty());
         assert_eq!(found(&s, "price"), ["a"]);
     }
 
@@ -544,7 +591,7 @@ mod tests {
     #[test]
     fn our_message_is_shown_once_and_only_until_it_is_confirmed() {
         let mut s = store();
-        let mine = |id: &str| Outgoing { id: id.into(), rid: "r".into(), body: id.into(), made: 1, error: None };
+        let mine = |id: &str| Outgoing { id: id.into(), rid: "r".into(), body: id.into(), made: 1, error: None, thread: None, quote: None };
         s.queue(&mine("x")).unwrap();
         s.queue(&mine("y")).unwrap();
         assert_eq!(s.next_outgoing().unwrap().unwrap().id, "x");
@@ -558,6 +605,48 @@ mod tests {
         s.set_outgoing("y", Some("no answer")).unwrap();
         s.save_page("r", &[msg("x", 50, "x"), msg("y", 60, "y")], None, 100).unwrap();
         assert_eq!(s.outbox("r").unwrap(), []);
+    }
+
+    #[test]
+    fn unsent_messages_survive_a_newer_version_of_the_app() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT);
+            CREATE TABLE message(n INTEGER PRIMARY KEY, id TEXT); INSERT INTO outbox VALUES(1, 'x', 'r', 'hello', 5, 'offline'); PRAGMA user_version = 1;").unwrap();
+        let s = Store::prepare(db).unwrap();
+        assert_eq!(s.outbox("r").unwrap(), [Outgoing { id: "x".into(), rid: "r".into(), body: "hello".into(), made: 5, error: Some("offline".into()), thread: None, quote: None }]);
+        assert_eq!(s.message_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_thread_is_kept_as_the_server_has_it() {
+        let mut s = Store::in_memory().unwrap();
+        s.save_subscriptions(&[sub("r")]).unwrap();
+        let answer = |id: &str, ts: i64| Message { thread: Some("a".into()), ..msg(id, ts, id) };
+        let ids = |s: &Store| s.thread("a").unwrap().into_iter().map(|m| m.id).collect::<Vec<_>>();
+        s.save_thread("a", &[answer("1", 10), answer("2", 20), answer("3", 30)], true).unwrap();
+        // One live message is newer than the answer from the server, which is no reason to drop it.
+        s.save_live(&answer("4", 40), true).unwrap();
+        s.save_thread("a", &[answer("1", 10), answer("3", 30)], true).unwrap();
+        assert_eq!(ids(&s), ["1", "3", "4"]);
+        s.save_thread("a", &[answer("3", 30), answer("4", 40)], false).unwrap();
+        assert_eq!(ids(&s), ["1", "3", "4"], "older answers are not judged by the newest ones alone");
+    }
+
+    #[test]
+    fn a_change_shows_at_once_and_can_be_taken_back() {
+        let mut s = Store::in_memory().unwrap();
+        s.save_subscriptions(&[sub("r")]).unwrap();
+        let before = msg("m", 10, "hello");
+        s.save_live(&before, true).unwrap();
+        let mut changed = before.clone();
+        changed.react(":tada:", "me", true);
+        changed.react(":tada:", "me", true);
+        s.overwrite(&changed).unwrap();
+        assert_eq!(s.message("m").unwrap().unwrap().extra.reactions, [(":tada:".to_owned(), vec!["me".to_owned()])]);
+        s.overwrite(&before).unwrap();
+        assert_eq!(s.message("m").unwrap(), Some(before));
+        changed.react(":tada:", "me", false);
+        assert!(changed.extra.reactions.is_empty());
     }
 
     #[test]

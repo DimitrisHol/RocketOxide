@@ -3,6 +3,7 @@
 mod content;
 mod files;
 mod format;
+mod icons;
 mod popups;
 mod rows;
 mod settings;
@@ -31,7 +32,7 @@ fn main() {
     let (database, data) = (config.database(), config.data.clone());
     let started = engine::start(config).and_then(|(handle, events)| Ok((handle, events, Store::open(&database)?, Store::open(&database)?)));
 
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    gpui_kit::application().with_assets(icons::Icons).run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(settings);
         cx.set_app_identity(popups::APP, "RocketOxide");

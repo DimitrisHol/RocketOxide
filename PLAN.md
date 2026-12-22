@@ -37,7 +37,12 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 4. **Pop-ups and a count.** The server decides what pops up, from your own notification settings there. The unread count is in the window's title and on the taskbar button.
 5. **Themes.** Omarchy's 24, picked with Ctrl+T or the "Theme" button. "Follow Windows" is the default. Colours that were hard to read are adjusted, and the status dots are always green, amber and red.
 
-**After that:** formatting, pictures and files, threads, reactions, editing and deleting, completing @names, starting new direct chats, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
+6. **Formatting and pictures.** Text looks as it does in the official client, checked against its own parser with 76,000 messages. Pictures show in the chat, larger with a click, and files go to the Downloads folder.
+7. **Threads, quotes and reactions.** A thread opens beside the chat, or instead of it in a narrow window. The chat shows each answer as one line.
+8. **Editing and deleting** your own messages. Deleting asks first.
+9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing.
+
+**After that:** sending files, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 
 ## How it works
 
@@ -49,8 +54,10 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - **Fetching history marks nothing as read.** Checked on 8.5.5 for the three calls the app uses: `channels.history`, `groups.history` and `im.history`. Only the rule above does.
 - **Sending** goes over the live connection, one message at a time, so the order holds. A message shows at once in grey, and counts as sent only when the server returns it or it comes back live.
 - **A message that fails** stays, with the reason, "Try again" and "Delete". Nothing is sent again by itself. If the connection dropped halfway, the app can't know whether it arrived. "Try again" keeps the message's id, so the server can't store it twice.
+- **Edits, reactions and deletions** show at once, and are taken back with the reason if the server refuses.
+- **Pictures** are fetched only when they are on screen for a moment, and kept on this PC. Nothing is fetched from other websites, so no link previews with pictures.
 - **Text that looks like a command,** such as `/invite`, is not sent, because the server would post it as plain text.
-- **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
+- **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages and pictures, and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
 
 ### Filling in history
 
@@ -116,7 +123,9 @@ Every request goes through one limiter inside the app:
 |---|---|
 | Allowed calls | Short fixed list. Anything else is refused inside the app. |
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
-| Changes | Sending, marking as read and marking as unread: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |
+| Pictures and files | A lane of their own, so they never hold up a chat: 2 at a time and at most 20 a minute, of which 18 for pictures |
+| Pop-ups | When many chats write at once, one summary instead of a pile, so Windows stays usable |
+| Changes | Sending, editing, marking as read or unread, looking for people and starting a chat: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |
 | Connections | One live connection. Only one copy of the app runs per data folder. |
 | Reconnecting | A lost live connection is retried by itself, waiting longer each time, up to 60 seconds, with a random part |
 | Automatic stop | A "too many requests" reply pauses everything for at least the time the server asks. For ordinary requests, three server errors in a row stop the app until you press "Try again". |

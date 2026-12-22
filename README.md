@@ -2,7 +2,7 @@
 
 A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in SQLite on your PC, so opening a stored chat and searching don't wait for the server.
 
-**Status:** works against the test server on this PC: reading, searching, sending, read and unread marks, and pop-ups. It refuses every other address.
+**Status:** works against the test server on this PC: reading, searching, writing, pictures and files, threads, reactions, unread marks and pop-ups. It refuses every other address.
 
 | Folder | What it is |
 |---|---|
@@ -22,7 +22,7 @@ cargo build --release -p rocketoxide
 target/release/rocketoxide.exe
 ```
 
-The database and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
+The database, fetched pictures and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
 
 With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder, the app sends nothing and marks nothing as read.
 
@@ -30,14 +30,18 @@ With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder
 |---|---|
 | Ctrl+K or Ctrl+F | Search |
 | Up, Down, Enter | Pick a search result and open it |
-| Esc | Close search |
+| Esc | Close search, a thread, a picture or a list, or stop quoting or editing |
 | Alt+Up, Alt+Down | Previous or next chat |
 | Enter, Shift+Enter | Send, or start a new line |
+| Up in an empty message box | Edit your last message |
+| @ and some letters, then Enter or Tab | Complete a name |
 | Alt+U | Mark the open chat as unread |
 | Ctrl+T | Pick a colour theme |
 | Ctrl+F in the list of themes | Add a theme to your favourites, or take it out |
 
-The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read.
+The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read. Most icons come with the toolkit, and the others are from [Lucide](https://lucide.dev), under its [licence](app/ui/icons/LICENSE).
+
+Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. To start a direct chat with someone new, search for their name.
 
 ## Test server
 
@@ -52,6 +56,8 @@ docker compose up -d
 |---|---|
 | `seed.js` | Fills the server with made-up users, chats and messages |
 | `add-tester.js` | Adds users with the same chats as `tester`, so that tests can run side by side |
+| `samples.js` | Posts one of everything into a new channel: formatting, pictures, files, a quote, a thread and reactions |
+| `emoji-list.js` | Makes `app/core/src/emoji.txt` from the emoji the server knows |
 | `delay-proxy.js` | Adds a round trip of 135 ms, on port 3100 |
 | `fault-proxy.js` | Used by the tests: adds the delay, misbehaves on command, counts requests, and gives each test its own address |
 | `engine-test.js` | Tests the engine, normally and with each kind of trouble |
@@ -84,7 +90,7 @@ cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing` and `themes`. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures` and `themes`. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

@@ -30,6 +30,9 @@ The database and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login i
 | Up, Down, Enter | Pick a search result and open it |
 | Esc | Close search |
 | Alt+Up, Alt+Down | Previous or next chat |
+| Ctrl+T | Pick a colour theme |
+
+The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read.
 
 ## Test server
 

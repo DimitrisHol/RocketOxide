@@ -3,9 +3,9 @@
 mod format;
 mod rows;
 mod settings;
+mod themes;
 mod window;
 
-use gpui_kit::component::Theme;
 use gpui_kit::*;
 use rocketoxide_core::engine::{self, Config};
 use rocketoxide_core::store::Store;
@@ -28,6 +28,7 @@ fn main() {
         gpui_kit::init(cx);
         cx.set_global(settings);
         window::bind_keys(cx);
+        themes::bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         let options = WindowOptions {
@@ -38,7 +39,7 @@ fn main() {
         };
         match started {
             Ok((engine, events, store, search)) => gpui_kit::open_window(options, cx, move |window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
+                themes::apply_saved(window, cx); // before the first picture, so no other theme flashes by
                 cx.new(|cx| window::ChatWindow::new(engine, events, store, search, window, cx))
             }).detach_and_log_err(cx),
             Err(e) => {

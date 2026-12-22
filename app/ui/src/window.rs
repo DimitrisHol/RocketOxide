@@ -2,7 +2,8 @@
 
 use crate::format::{short, snippet};
 use crate::rows::{self, Row};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme};
+use crate::themes;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -130,6 +131,7 @@ pub struct ChatWindow {
 
     leaving: bool,
     focus: FocusHandle,
+    themes: Entity<themes::Picker>,
     timing: Option<Timing>,
     _subscriptions: Vec<Subscription>,
 }
@@ -152,7 +154,7 @@ impl ChatWindow {
                 InputEvent::PressEnter { .. } => this.open_chosen(window, cx),
                 _ => {}
             }),
-            cx.observe_window_appearance(window, |_, window, cx| Theme::sync_system_appearance(Some(window), cx)),
+            cx.observe_window_appearance(window, |_, window, cx| themes::apply_saved(window, cx)),
         ];
         for field in [&login.server, &login.user, &login.password, &login.code] {
             subscriptions.push(cx.subscribe_in(field, window, |this, _, e: &InputEvent, window, cx| {
@@ -168,7 +170,7 @@ impl ChatWindow {
             list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
-            found_scroll: UniformListScrollHandle::new(), leaving: false, focus: cx.focus_handle(), timing: None, _subscriptions: subscriptions,
+            found_scroll: UniformListScrollHandle::new(), leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -559,7 +561,7 @@ impl ChatWindow {
         let row = match f {
             Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
             Found::Message { line, marks, about, time, .. } => {
-                let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(0.35)), ..Default::default() };
+                let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
                 row.child(v_flex().flex_1().min_w_0()
                     .child(h_flex().gap_2().text_xs().text_color(t.muted_foreground).child(div().flex_1().min_w_0().truncate().child(about.clone())).child(time.clone()))
                     .child(div().truncate().child(StyledText::new(line.clone()).with_highlights(marks.iter().map(|r| (r.clone(), mark))))))
@@ -585,6 +587,7 @@ impl ChatWindow {
             .child(list.flex_1().min_h_0().pb_2())
             .child(h_flex().flex_none().px_3().py_1().gap_2().border_t_1().border_color(border).text_xs().text_color(muted)
                 .child(div().flex_1().min_w_0().truncate().child(if done < total { format!("Storing recent history: {done} of {total} chats") } else { self.session.clone().unwrap_or_default().to_string() }))
+                .child(themes::button(&self.themes))
                 .child(Button::new("log-out").ghost().xsmall().label(if self.leaving { "Delete stored messages and log out?" } else { "Log out" })
                     .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)))))
     }
@@ -649,7 +652,7 @@ impl ChatWindow {
                 .child(Button::new("log-in").primary().label(if self.login.busy { "Logging in…" } else { "Log in" }).disabled(self.login.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx))))
                 .child(div().text_xs().text_color(t.muted_foreground).child("This version only connects to the test server on this PC.")),
-        ).into_any_element()
+        ).child(self.themes.clone()).into_any_element()
     }
 }
 
@@ -673,6 +676,7 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &PreviousChat, _, cx| this.step_chat(-1, cx)))
             .child(self.draw_side(cx))
             .child(div().flex_1().h_full().min_w_0().child(self.draw_chat(cx)))
+            .child(self.themes.clone())
             // Painted last, so everything else is done by then.
             .children(self.timing.take().map(|mut t| canvas(|_, _, _| (), move |_, _, _, _| {
                 t.work += drawing.elapsed();

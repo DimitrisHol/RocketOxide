@@ -29,6 +29,9 @@ pub enum Call {
     Delete,
     /// A picture or a file. It is not part of the API and has a lane of its own, see `files.rs`.
     File,
+    /// The two steps of sending a file: its bytes, then the message that shows it. They share a third lane.
+    Media,
+    MediaConfirm,
 }
 
 impl Call {
@@ -48,11 +51,13 @@ impl Call {
             Self::React => "chat.react",
             Self::Delete => "chat.delete",
             Self::File => "file", // only the name in the log: the address is the file's own
+            Self::Media => "rooms.media",
+            Self::MediaConfirm => "rooms.mediaConfirm",
         }
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::React | Self::Delete)
+        matches!(self, Self::Login | Self::Logout | Self::React | Self::Delete | Self::Media | Self::MediaConfirm)
     }
 }
 
@@ -104,6 +109,8 @@ pub const ERRORS_BEFORE_STOP: u32 = 3;
 /// Files are counted apart, so a long download never holds up opening a chat. The server has no limit of its own on them.
 pub const FILES_PER_WINDOW: usize = 20;
 pub const FILES_AT_ONCE: usize = 2;
+/// One file is sent at a time. It may take minutes, so it must not hold one of the ordinary places.
+const UPLOADS_AT_ONCE: usize = 1;
 /// Pictures leave this many for what the user clicks.
 const FILES_KEPT_FOR_USER: usize = 2;
 
@@ -133,6 +140,7 @@ pub struct Gate {
     state: Mutex<State>,
     slots: Arc<Semaphore>,
     file_slots: Arc<Semaphore>,
+    upload_slots: Arc<Semaphore>,
     changed: Notify,
     log: Mutex<Option<File>>,
 }
@@ -195,7 +203,7 @@ impl Gate {
             }
             OpenOptions::new().create(true).append(true).open(p).ok()
         });
-        Self { state: Mutex::default(), slots: Arc::new(Semaphore::new(AT_ONCE)), file_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)), changed: Notify::new(), log: Mutex::new(log) }
+        Self { state: Mutex::default(), slots: Arc::new(Semaphore::new(AT_ONCE)), file_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)), upload_slots: Arc::new(Semaphore::new(UPLOADS_AT_ONCE)), changed: Notify::new(), log: Mutex::new(log) }
     }
 
     /// Waits for permission. Fails only when the app has stopped itself.
@@ -206,7 +214,11 @@ impl Gate {
         });
         loop {
             let changed = self.changed.notified();
-            let lane = if call == Call::File { &self.file_slots } else { &self.slots };
+            let lane = match call {
+                Call::File => &self.file_slots,
+                Call::Media | Call::MediaConfirm => &self.upload_slots,
+                _ => &self.slots,
+            };
             let slot = lane.clone().acquire_owned().await.expect("never closed");
             let wait = {
                 let mut s = self.state.lock().unwrap();
@@ -399,6 +411,22 @@ mod tests {
         let _d = gate.enter(Call::Presence, Who::User).await.unwrap();
         drop(a);
         assert!(gate.enter(Call::File, Who::User).await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sending_a_file_takes_no_place_from_anything_else() {
+        let gate = Gate::new(None);
+        let sending = gate.enter(Call::Media, Who::User).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), gate.enter(Call::MediaConfirm, Who::User));
+        assert!(second.await.is_err(), "one upload at a time");
+        let _a = gate.enter(Call::Rooms, Who::User).await.unwrap();
+        let _b = gate.enter(Call::Presence, Who::User).await.unwrap();
+        let _c = gate.enter(Call::File, Who::User).await.unwrap();
+        drop(sending);
+        for call in [Call::Media, Call::MediaConfirm] {
+            let so_far = if call == Call::Media { 1 } else { 0 };
+            assert_eq!(count_within(&gate, call, Who::User, Duration::from_secs(1)).await, PER_CALL - so_far, "{call:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

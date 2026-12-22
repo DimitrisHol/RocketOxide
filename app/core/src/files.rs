@@ -1,12 +1,18 @@
-//! Pictures kept on the PC and files the user downloads: everything about files that touches the disk.
-//! The bytes and the names come from other people, so neither is trusted.
+//! Pictures kept on the PC, files the user downloads and files the user sends: everything about files that
+//! touches the disk. The bytes and names that arrive come from other people, so neither is trusted.
 
-use crate::api::{Api, Miss, Session};
-use crate::gate::Who;
+use crate::api::{Api, Error, Miss, REPORT_EVERY, Session};
+use crate::gate::{Call, Who};
+use crate::model::Message;
+use futures_util::stream;
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 pub const FOLDER_LIMIT: u64 = 500_000_000;
 const PICTURE_BYTES: usize = 10_000_000;
@@ -27,6 +33,28 @@ pub struct Wanted {
 pub enum Progress {
     Running { received: u64, total: Option<u64> },
     Done(PathBuf),
+    Failed(String),
+}
+
+/// What the user wants to send.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    Path(PathBuf),
+    /// A picture pasted from the clipboard.
+    Bytes(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub name: String,
+    pub source: Source,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sending {
+    Waiting,
+    Running { sent: u64, total: u64 },
+    Done,
     Failed(String),
 }
 
@@ -274,6 +302,192 @@ pub(crate) async fn download(api: &Api, s: &Session, path: &str, name: &str, fol
     part.finish().map_err(not_saved)
 }
 
+// ---- sending
+
+const CHUNK: usize = 64 * 1024;
+const CHANGED: &str = "The file changed while it was being sent, so it was not sent.";
+const UNREADABLE: &str = "The file could not be read, so it was not sent.";
+
+/// A file on its way to a chat.
+pub(crate) struct Outbound {
+    pub rid: String,
+    pub thread: Option<String>,
+    pub text: String,
+    pub file: Attachment,
+}
+
+/// How far an upload is, which decides what can still be taken back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Stage {
+    Waiting,
+    Sending,
+    /// The message has been asked for, so it may be there whatever happens now.
+    Confirming,
+}
+
+/// Why a file was not sent, with the server's error if there was one.
+pub(crate) struct NotSent {
+    pub why: String,
+    pub error: Option<Error>,
+}
+
+impl From<String> for NotSent {
+    fn from(why: String) -> Self {
+        Self { why, error: None }
+    }
+}
+
+/// From the name's extension. The server shows pictures, sound and video by this.
+fn content_type(name: &str) -> &'static str {
+    let extension = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_ascii_lowercase());
+    match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" => "image/heic",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "gz" => "application/gzip",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "mkv" => "video/x-matroska",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether a file of this size may be sent. `limit` is the server's, where zero means no files at all.
+fn check_size(size: u64, limit: Option<i64>) -> Result<u64, String> {
+    match limit.map(|n| n.max(0) as u64) {
+        Some(0) => Err("Sending files is switched off on this server.".into()),
+        _ if size == 0 => Err("The file is empty, so it was not sent.".into()),
+        Some(most) if size > most => Err(format!("The file is larger than the server allows ({} MB).", most / (1 << 20))),
+        _ => Ok(size),
+    }
+}
+
+/// The size of what is to be sent, if it can be.
+async fn measure(source: &Source, limit: Option<i64>) -> Result<u64, String> {
+    const NOT_A_FILE: &str = "Only ordinary files can be sent.";
+    let path = match source {
+        Source::Bytes(bytes) => return check_size(bytes.len() as u64, limit),
+        Source::Path(path) => path,
+    };
+    // Windows has devices and pipes that look like files. Opening one can hang, so they are not even tried.
+    if path.to_string_lossy().replace('/', "\\").starts_with(r"\\.\") || path.file_name().is_some_and(|n| is_device(&n.to_string_lossy())) {
+        return Err(NOT_A_FILE.into());
+    }
+    let unopened = |_| "The file could not be opened.".to_owned();
+    if !tokio::fs::metadata(path).await.map_err(unopened)?.is_file() {
+        return Err(NOT_A_FILE.into());
+    }
+    let file = tokio::fs::File::open(path).await.map_err(unopened)?;
+    check_size(file.metadata().await.map_err(unopened)?.len(), limit)
+}
+
+/// The next piece of a file that had `total` bytes when it was measured, of which `done` are read.
+async fn next_chunk(from: &mut (impl AsyncRead + Unpin), total: u64, done: u64) -> Result<Option<Vec<u8>>, &'static str> {
+    if done >= total {
+        return Ok(None);
+    }
+    let mut chunk = vec![0; (total - done).min(CHUNK as u64) as usize];
+    let n = from.read(&mut chunk).await.map_err(|_| UNREADABLE)?;
+    if n == 0 {
+        return Err(CHANGED);
+    }
+    chunk.truncate(n);
+    // Looked for before the last piece leaves, so that the server never gets a file that is only a part.
+    if done + n as u64 == total && from.read(&mut [0]).await.map_err(|_| UNREADABLE)? != 0 {
+        return Err(CHANGED);
+    }
+    Ok(Some(chunk))
+}
+
+/// The request's body, read as it leaves. `moved` counts it, and `broken` says why it ended early.
+fn body(from: Box<dyn AsyncRead + Send + Unpin>, total: u64, moved: Arc<AtomicU64>, broken: Arc<OnceLock<&'static str>>) -> reqwest::Body {
+    reqwest::Body::wrap_stream(stream::try_unfold((from, 0), move |(mut from, done)| {
+        let (moved, broken) = (moved.clone(), broken.clone());
+        async move {
+            match next_chunk(&mut from, total, done).await {
+                Ok(chunk) => Ok(chunk.map(|chunk| {
+                    let done = done + chunk.len() as u64;
+                    moved.store(done, Ordering::Relaxed);
+                    (chunk, (from, done))
+                })),
+                Err(why) => {
+                    let _ = broken.set(why);
+                    Err(io::Error::other(why))
+                }
+            }
+        }
+    }))
+}
+
+/// Sends a file and the message that shows it. Nothing is ever tried a second time.
+/// `limit` is the server's largest file. Returns the message, as far as the server says.
+pub(crate) async fn upload(api: &Api, s: &Session, out: Outbound, limit: Option<i64>, stage: &Cell<Stage>, mut report: impl FnMut(Sending)) -> Result<Option<Message>, NotSent> {
+    let Outbound { rid, thread, text, file: Attachment { name, source } } = out;
+    let not_sent = |e: Error| NotSent { why: match &e {
+        Error::Rejected(why) => why.clone(),
+        Error::Server(what) if what == "broken answer" => "The connection was lost, so the file was not sent.".into(),
+        _ => format!("{e} The file was not sent."),
+    }, error: Some(e) };
+    // Looked at before waiting for our turn, so that a file that can't be sent is refused at once.
+    measure(&source, limit).await?;
+    let pass = api.gate.enter(Call::Media, Who::User).await.map_err(|why| not_sent(Error::Stopped(why)))?;
+    let total = measure(&source, limit).await?;
+    let from: Box<dyn AsyncRead + Send + Unpin> = match source {
+        Source::Path(path) => Box::new(tokio::fs::File::open(path).await.map_err(|_| UNREADABLE.to_owned())?),
+        Source::Bytes(bytes) => Box::new(io::Cursor::new(bytes)),
+    };
+    let name = safe_name(&name);
+    let (moved, broken) = (Arc::new(AtomicU64::new(0)), Arc::new(OnceLock::new()));
+    let part = reqwest::multipart::Part::stream_with_length(body(from, total, moved.clone(), broken.clone()), total)
+        .mime_str(content_type(&name)).expect("a known type").file_name(name);
+    stage.set(Stage::Sending);
+    report(Sending::Running { sent: 0, total });
+    let (mut told, mut last) = (Instant::now(), 0);
+    let id = api.media(s, &rid, part, &moved, total, pass, |sent| {
+        (told, last) = (Instant::now(), sent);
+        report(Sending::Running { sent, total });
+    }).await;
+    // When the file itself was the trouble, that is what to say.
+    let id = id.map_err(|e| broken.get().map_or_else(|| not_sent(e), |why| NotSent::from((*why).to_owned())))?;
+    if last < total {
+        tokio::time::sleep(REPORT_EVERY.saturating_sub(told.elapsed())).await;
+        report(Sending::Running { sent: total, total });
+    }
+    api.confirm(s, &rid, &id, &text, thread.as_deref(), || stage.set(Stage::Confirming)).await.map_err(|e| match e {
+        // Without a clear no, the message may be there.
+        Error::Server(_) => NotSent { why: format!("{e} The file may or may not have been sent."), error: Some(e) },
+        e => not_sent(e),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +526,56 @@ mod tests {
         assert!(safe_name(&"🎉".repeat(400)).encode_utf16().count() <= 150);
         assert!(safe_name(&format!("x.{}", "y".repeat(400))).len() == 150);
         assert!(numbered(&long, 12).chars().count() == 150 && numbered(&long, 12).ends_with("ä (12).pdf"));
+    }
+
+    #[test]
+    fn the_type_comes_from_the_name() {
+        for (name, kind) in [("a.PNG", "image/png"), ("Καλημέρα.jpeg", "image/jpeg"), ("x.tar.gz", "application/gzip"), ("list.csv", "text/csv"),
+            ("png", "application/octet-stream"), ("a.exe", "application/octet-stream"), ("", "application/octet-stream")] {
+            assert_eq!(content_type(name), kind, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_can_not_break_the_request() {
+        let name = safe_name("..\\up/\"Καλημέρα\"\r\nContent-Type: x.txt");
+        assert_eq!(name, "_Καλημέρα___Content-Type_ x.txt");
+    }
+
+    #[test]
+    fn only_a_size_the_server_takes_is_sent() {
+        assert_eq!(check_size(5, None), Ok(5));
+        assert_eq!(check_size(5, Some(5)), Ok(5));
+        assert!(check_size(6, Some(5)).unwrap_err().contains("larger"));
+        assert!(check_size(0, None).unwrap_err().contains("empty"));
+        assert!(check_size(1, Some(0)).unwrap_err().contains("switched off"));
+    }
+
+    #[tokio::test]
+    async fn only_ordinary_files_are_measured() {
+        let dir = folder("measure");
+        for no in [dir.clone(), "NUL".into(), dir.join("nul.txt"), r"\\.\pipe\x".into(), "//./NUL".into(), dir.join("not there")] {
+            assert!(measure(&Source::Path(no.clone()), None).await.is_err(), "{no:?}");
+        }
+        fs::write(dir.join("a"), "abc").unwrap();
+        assert_eq!(measure(&Source::Path(dir.join("a")), None).await, Ok(3));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changes_size_is_given_up() {
+        async fn read(holds: usize, measured: usize) -> Result<usize, &'static str> {
+            let (mut from, mut done) = (io::Cursor::new(vec![7; holds]), 0);
+            while let Some(chunk) = next_chunk(&mut from, measured as u64, done).await? {
+                done += chunk.len() as u64;
+            }
+            Ok(done as usize)
+        }
+        let long = 2 * CHUNK + 5;
+        assert_eq!(read(long, long).await, Ok(long));
+        assert_eq!(read(long - 1, long).await, Err(CHANGED));
+        assert_eq!(read(long + 1, long).await, Err(CHANGED));
+        assert_eq!(read(CHUNK + 1, CHUNK).await, Err(CHANGED));
     }
 
     #[test]

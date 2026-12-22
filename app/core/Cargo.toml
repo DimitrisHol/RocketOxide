@@ -7,8 +7,8 @@ publish.workspace = true
 [dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
 # Windows' own TLS, so certificates installed in Windows keep working and there is less to build.
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "gzip"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "gzip", "multipart", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls", "url"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }

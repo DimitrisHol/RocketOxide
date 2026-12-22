@@ -364,6 +364,7 @@ impl ChatWindow {
                 self.open_expected(cx);
             }
             Event::People => self.more_people(cx),
+            Event::Upload { .. } => {}
             Event::Direct(rid) => {
                 self.expected = Some(rid);
                 self.open_expected(cx);

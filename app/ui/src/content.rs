@@ -1,0 +1,223 @@
+//! Draws what is inside a message: formatted text, quotes, pictures and files.
+
+use crate::files::{Files, Kept, Look};
+use crate::format::size;
+use crate::rows::{Act, OnAct};
+use crate::words::Words;
+use gpui_kit::base::TextSelection;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use rocketoxide_core::files::Progress;
+use rocketoxide_core::markup::{Block, Marker, Rich, Target, parse};
+use rocketoxide_core::model::{Card, Extra, File, Message, Picture};
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
+
+/// The part of a message below the sender's name.
+pub struct Content {
+    pub body: SharedString,
+    pub edited: bool,
+    pub in_thread: bool,
+    pub extra: Extra,
+    /// Read when it is first drawn, since most of a chat never comes into view.
+    text: OnceCell<Vec<Block>>,
+    cards: OnceCell<Vec<Vec<Block>>>,
+}
+
+impl PartialEq for Content {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.body, self.edited, self.in_thread, &self.extra) == (&o.body, o.edited, o.in_thread, &o.extra)
+    }
+}
+
+impl Content {
+    pub fn new(m: &Message) -> Self {
+        Self { body: m.body.clone().into(), edited: m.edited, in_thread: m.thread.is_some(), extra: m.extra.clone(), text: OnceCell::new(), cards: OnceCell::new() }
+    }
+}
+
+/// What every message needs to be drawn and clicked.
+#[derive(Clone)]
+pub struct Tools {
+    pub act: OnAct,
+    /// The user's own username, to highlight it.
+    pub me: SharedString,
+    pub files: Rc<RefCell<Files>>,
+    pub pictures: Entity<Kept>,
+}
+
+/// No picture in a chat is larger than this. The server's own previews are at most this large too.
+const LARGEST: (f32, f32) = (480., 360.);
+
+pub fn draw(c: &Content, tools: &Tools, cx: &App) -> Div {
+    let mut n = 0;
+    let text = c.text.get_or_init(|| parse(&c.body));
+    let cards = c.cards.get_or_init(|| c.extra.cards.iter().map(|c| parse(&c.text)).collect());
+    v_flex().text_sm().gap_1()
+        .children(c.extra.cards.iter().zip(cards).filter(|(c, _)| c.quoted.is_some()).map(|(c, b)| card(c, b, &mut n, tools, cx)).collect::<Vec<_>>())
+        .children(if c.body.is_empty() { vec![] } else { blocks(text, &mut n, tools, cx) })
+        .children(c.extra.cards.iter().zip(cards).filter(|(c, _)| c.quoted.is_none()).map(|(c, b)| card(c, b, &mut n, tools, cx)).collect::<Vec<_>>())
+        .children(c.extra.files.iter().enumerate().map(|(i, f)| match &f.picture {
+            Some(p) => picture(i, f, p, tools, cx),
+            None => file(i, f, tools, cx),
+        }))
+}
+
+/// Each piece of text needs a name of its own to be selected and clicked.
+fn next(n: &mut usize) -> (&'static str, usize) {
+    *n += 1;
+    ("text", *n)
+}
+
+fn blocks(all: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> Vec<AnyElement> {
+    let t = cx.theme();
+    all.iter().map(|b| match b {
+        Block::Text(r) => rich(r, n, tools, cx),
+        Block::Heading(level, r) => div().font_semibold().map(|d| match level { 1 => d.text_xl(), 2 => d.text_lg(), _ => d.text_base() }).child(rich(r, n, tools, cx)).into_any_element(),
+        Block::Code { text, .. } => div().w_full().px_3().py_2().rounded_md().border_1().border_color(t.border).bg(t.muted.opacity(0.5))
+            .font_family(t.mono_font_family.clone()).text_xs().child(Words::plain(next(n), text.clone())).into_any_element(),
+        Block::Quote(inner) => v_flex().pl_3().border_l_2().border_color(t.border).text_color(t.muted_foreground).gap_1().children(blocks(inner, n, tools, cx)).into_any_element(),
+        Block::List(items) => v_flex().children(items.iter().map(|i| h_flex().items_start().gap_2()
+            .child(div().flex_none().min_w(px(16.)).text_right().text_color(t.muted_foreground).child(match i.marker {
+                Marker::Bullet => SharedString::from("•"),
+                Marker::Number(n) => format!("{n}.").into(),
+                Marker::Task(done) => if done { "☑" } else { "☐" }.into(),
+            }))
+            .child(div().flex_1().min_w_0().child(rich(&i.text, n, tools, cx)))).collect::<Vec<_>>()).into_any_element(),
+        Block::BigEmoji(e) => div().text_3xl().child(Words::plain(next(n), e.clone())).into_any_element(),
+    }).collect()
+}
+
+fn rich(r: &Rich, n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let (mut looks, mut fonts, mut links, mut targets) = (vec![], vec![], vec![], vec![]);
+    for s in &r.spans {
+        let mut h = HighlightStyle {
+            font_weight: s.style.bold.then_some(FontWeight::BOLD),
+            font_style: s.style.italic.then_some(FontStyle::Italic),
+            strikethrough: s.style.strike.then_some(StrikethroughStyle { thickness: px(1.), color: None }),
+            ..Default::default()
+        };
+        if s.style.code {
+            h.background_color = Some(t.muted);
+            fonts.push((s.range.clone(), t.mono_font_family.clone()));
+        }
+        if let Some(target) = &s.style.target {
+            match target {
+                Target::User(u) if *u == *tools.me || u == "all" || u == "here" => {
+                    h.background_color = Some(t.warning.opacity(0.3));
+                    h.font_weight = Some(FontWeight::SEMIBOLD);
+                }
+                Target::User(_) | Target::Channel(_) => (h.color, h.font_weight) = (Some(t.link), Some(FontWeight::MEDIUM)),
+                Target::Link(_) => (h.color, h.underline) = (Some(t.link), Some(UnderlineStyle { thickness: px(1.), color: Some(t.link.opacity(0.5)), wavy: false })),
+            }
+            links.push(s.range.clone());
+            targets.push(target.clone());
+        }
+        looks.push((s.range.clone(), h));
+    }
+    let text = SharedString::from(r.text.clone());
+    let styled = StyledText::new(text.clone()).with_highlights(looks).with_font_family_overrides(fonts);
+    if links.is_empty() {
+        return Words::new(next(n), text, styled, |t| t).into_any_element();
+    }
+    let (act, targets) = (tools.act.clone(), Rc::new(targets));
+    // The text of a link can claim anything, so where it really goes is shown.
+    let hidden: Vec<_> = links.iter().zip(targets.iter()).filter_map(|(at, target)| match target {
+        Target::Link(l) if r.text[at.clone()] != *l => Some((at.clone(), SharedString::from(l.clone()))),
+        _ => None,
+    }).collect();
+    let to = targets.clone();
+    Words::new(next(n), text, styled, move |t| t
+        // Letting go after selecting a part of a link is not a click.
+        .on_click(links, move |i, window, cx| if !TextSelection::has_selection(window, cx) { act(Act::Open(to[i].clone()), window, cx) })
+        .tooltip(move |at, window, cx| hidden.iter().find(|(r, _)| r.contains(&at)).map(|(_, l)| Tooltip::new(l.clone()).build(window, cx))))
+        .into_any_element()
+}
+
+/// A quoted message, or what a bot attached.
+fn card(c: &Card, text: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let link = |text: &str| Rich { text: text.to_owned(), spans: vec![rocketoxide_core::markup::Span { range: 0..text.len(), style: rocketoxide_core::markup::Style { target: Some(Target::Link(c.link.clone())), ..Default::default() } }] };
+    v_flex().pl_3().py_0p5().gap_0p5().border_l_2().border_color(if c.quoted.is_some() { t.link.opacity(0.6) } else { t.border })
+        .when(!c.author.is_empty(), |d| d.child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(SharedString::from(c.author.clone()))))
+        .when(!c.title.is_empty() || !c.link.is_empty(), |d| {
+            let title = if c.title.is_empty() { &c.link } else { &c.title };
+            d.child(div().font_semibold().child(if c.link.is_empty() { SharedString::from(title.clone()).into_any_element() } else { rich(&link(title), n, tools, cx) }))
+        })
+        .when(!text.is_empty(), |d| d.child(v_flex().gap_1().when(c.quoted.is_some(), |d| d.max_h(px(180.)).overflow_hidden().text_color(t.muted_foreground)).children(blocks(text, n, tools, cx))))
+        .into_any_element()
+}
+
+/// The size it gets in the chat. It is known before the picture is there, so that nothing moves when it arrives.
+fn fit(p: &Picture) -> (f32, f32) {
+    if p.width == 0 || p.height == 0 {
+        return (240., 160.);
+    }
+    let (w, h) = (p.width as f32, p.height as f32);
+    let by = (LARGEST.0 / w).min(LARGEST.1 / h).min(1.);
+    ((w * by).max(24.), (h * by).max(24.))
+}
+
+fn picture(i: usize, f: &File, p: &Picture, tools: &Tools, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let (w, h) = fit(p);
+    let (act, view) = (tools.act.clone(), f.clone());
+    let name = SharedString::from(f.name.clone());
+    div().id(("picture", i)).flex_none().w(px(w)).h(px(h)).max_w_full().rounded_md().overflow_hidden().cursor_pointer()
+        .map(|d| match tools.files.borrow_mut().look(&p.path) {
+            Look::Here(file) => d.child(img(file).image_cache(&tools.pictures).object_fit(ObjectFit::Contain).size_full()),
+            // Too small a box for words gets none.
+            Look::Coming => d.bg(t.muted.opacity(0.6)),
+            Look::Failed(why) => d.bg(t.muted.opacity(0.6)).flex().items_center().justify_center().p_2().text_xs().text_color(t.muted_foreground).when(w > 150. && h > 40., |d| d.child(why)),
+        })
+        .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+        .on_click(move |_, window, cx| act(Act::View(view.clone()), window, cx))
+        .into_any_element()
+}
+
+fn file(i: usize, f: &File, tools: &Tools, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let (act, wanted) = (tools.act.clone(), f.clone());
+    let files = tools.files.borrow();
+    let state = files.downloads.get(&f.path);
+    let about = match state {
+        Some(Progress::Running { received, total }) => match total.or(f.size.map(|s| s as u64)).filter(|t| *t > 0) {
+            Some(t) => format!("{} %", (received * 100 / t).min(100)),
+            None => size(*received as i64),
+        },
+        Some(Progress::Failed(_)) => "Not downloaded".into(),
+        Some(Progress::Done(_)) => "Downloaded".into(),
+        None => f.size.map(size).unwrap_or_default(),
+    };
+    let button = match state {
+        Some(Progress::Running { .. }) => None,
+        Some(Progress::Done(file)) => {
+            let (act, file) = (act.clone(), file.clone());
+            Some(Button::new(("show-file", i)).ghost().xsmall().label("Show in folder").on_click(move |_, window, cx| act(Act::ShowInFolder(file.clone()), window, cx)))
+        }
+        _ => Some(Button::new(("download", i)).ghost().xsmall().icon(IconName::ArrowDown).label("Download").on_click(move |_, window, cx| act(Act::Download(wanted.clone()), window, cx))),
+    };
+    h_flex().self_start().max_w(px(LARGEST.0)).px_3().py_1p5().gap_2().rounded_md().border_1().border_color(t.border)
+        .child(Icon::new(IconName::File).small().text_color(t.muted_foreground))
+        .child(div().min_w_0().truncate().child(SharedString::from(f.name.clone())))
+        .child(div().flex_none().text_xs().text_color(t.muted_foreground).child(about)).children(button)
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test; // not the toolkit's own #[test]
+
+    #[test]
+    fn pictures_fit_and_keep_their_shape() {
+        let p = |width, height| fit(&Picture { path: String::new(), width, height });
+        assert_eq!(p(480, 200), (480., 200.));
+        assert_eq!(p(1200, 500), (480., 200.));
+        assert_eq!(p(300, 900), (120., 360.));
+        assert_eq!(p(40, 24), (40., 24.));
+        assert_eq!(p(0, 0), (240., 160.));
+    }
+}

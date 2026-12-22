@@ -1,5 +1,6 @@
 //! The few things version 1 knows about, read from the server's JSON.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,7 +124,7 @@ impl Notification {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Message {
     pub id: String,
     pub rid: String,
@@ -135,8 +136,64 @@ pub struct Message {
     /// Set for notices such as "joined the channel".
     pub system: Option<String>,
     pub edited: bool,
-    pub in_thread: bool,
+    /// The message this one answers in a thread.
+    pub thread: Option<String>,
     pub updated_at: i64,
+    pub extra: Extra,
+}
+
+/// What a message carries besides its text. Most carry nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extra {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<File>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<Card>,
+    /// Each emoji with the usernames of who used it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<(String, Vec<String>)>,
+    /// How many answers its thread has, and when the last one came.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replies: Option<(i64, i64)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct File {
+    pub name: String,
+    /// Where the original is, as the server wrote it.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
+}
+
+/// The version of a picture that is shown in the chat, usually smaller than the original.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Picture {
+    pub path: String,
+    /// Zero when the server doesn't say.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A quoted message, or what a bot attached to its message.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Card {
+    /// The quoted message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub link: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 impl Message {
@@ -145,12 +202,23 @@ impl Message {
         let username = text(&v["u"], "username")?;
         let kind = text(v, "t");
         // We can't decrypt these yet, and what they hold instead is unreadable.
-        let mut body = if kind.as_deref() == Some("e2e") { "[encrypted message]".to_owned() } else { text(v, "msg").unwrap_or_default() };
-        for name in attachment_names(v) {
-            if !body.is_empty() {
-                body.push('\n');
+        let secret = kind.as_deref() == Some("e2e");
+        let mut body = if secret { "[encrypted message]".to_owned() } else { text(v, "msg").unwrap_or_default() };
+        let mut extra = Extra { replies: v["tcount"].as_i64().filter(|n| *n > 0).map(|n| (n, time(&v["tlm"]).unwrap_or(ts))), ..Extra::default() };
+        for a in list(&v["attachments"]).filter(|_| !secret) {
+            match File::parse(a) {
+                Some(f) => {
+                    // Older servers keep what was written with a file here.
+                    if let Some(d) = text(a, "description").filter(|d| !d.is_empty() && *d != body) {
+                        add_line(&mut body, &d);
+                    }
+                    extra.files.push(f);
+                }
+                None => extra.cards.extend(Card::parse(a)),
             }
-            body.push_str(&format!("[file: {name}]"));
+        }
+        for (emoji, who) in v["reactions"].as_object().into_iter().flatten() {
+            extra.reactions.push((emoji.clone(), list(&who["usernames"]).filter_map(|u| u.as_str().map(str::to_owned)).collect()));
         }
         Some(Self {
             id: text(v, "_id")?,
@@ -161,9 +229,25 @@ impl Message {
             body,
             system: kind.filter(|t| t != "e2e"),
             edited: !v["editedAt"].is_null(),
-            in_thread: v["tmid"].is_string(),
+            thread: text(v, "tmid"),
             updated_at: time(&v["_updatedAt"]).unwrap_or(ts),
+            extra,
         })
+    }
+
+    /// Everything in it that can be read, for searching and for one-line previews.
+    pub fn all_text(&self) -> String {
+        let mut all = self.body.clone();
+        for f in &self.extra.files {
+            add_line(&mut all, &format!("[file: {}]", f.name));
+        }
+        // A quote is the text of another message, which is found by itself.
+        for c in self.extra.cards.iter().filter(|c| c.quoted.is_none()) {
+            for t in [&c.author, &c.title, &c.text] {
+                add_line(&mut all, t);
+            }
+        }
+        all
     }
 
     /// What to show for notices, which carry a name or nothing in their text.
@@ -229,14 +313,53 @@ impl Message {
     }
 }
 
-fn attachment_names(v: &Value) -> Vec<String> {
-    let files: Vec<String> = v["files"].as_array().into_iter().flatten()
-        .filter(|f| !f["name"].as_str().unwrap_or("").starts_with("thumb-"))
-        .filter_map(|f| text(f, "name")).collect();
-    if !files.is_empty() {
-        return files;
+impl File {
+    fn parse(a: &Value) -> Option<Self> {
+        // Bots may show pictures from elsewhere. Those are not ours to fetch, and become a card with a link.
+        let ours = |key: &str| text(a, key).filter(|p| p.contains("/file-upload/"));
+        let picture = ours("image_url").map(|path| {
+            let side = |k: &str| a["image_dimensions"][k].as_f64().unwrap_or(0.) as u32;
+            Picture { path, width: side("width"), height: side("height") }
+        });
+        let path = ours("title_link").or_else(|| picture.as_ref().map(|p| p.path.clone())).or_else(|| ours("video_url")).or_else(|| ours("audio_url"))?;
+        let name = text(a, "title").filter(|t| !t.is_empty()).unwrap_or_else(|| "file".to_owned());
+        let size = ["size", "image_size", "video_size", "audio_size"].iter().find_map(|k| a[*k].as_i64());
+        Some(Self { name, path, size, picture })
     }
-    text(&v["file"], "name").into_iter().collect()
+}
+
+impl Card {
+    fn parse(a: &Value) -> Option<Self> {
+        let link = text(a, "message_link").unwrap_or_default();
+        let quoted = link.split_once("?msg=").map(|(_, id)| id.split('&').next().unwrap_or(id).to_owned());
+        let mut body = String::new();
+        for key in ["pretext", "text", "description"] {
+            add_line(&mut body, a[key].as_str().unwrap_or(""));
+        }
+        for f in list(&a["fields"]) {
+            let (title, value) = (f["title"].as_str().unwrap_or(""), f["value"].as_str().map_or_else(|| f["value"].to_string(), str::to_owned));
+            add_line(&mut body, &if title.is_empty() { value } else { format!("*{title}* {value}") });
+        }
+        // Files and quotes inside a quote, by name only.
+        for inner in list(&a["attachments"]).filter_map(File::parse) {
+            add_line(&mut body, &format!("[file: {}]", inner.name));
+        }
+        let first = |keys: &[&str]| keys.iter().find_map(|k| text(a, k).filter(|s| !s.is_empty())).unwrap_or_default();
+        let link = if quoted.is_some() { String::new() } else { first(&["title_link", "author_link", "image_url", "video_url", "audio_url"]) };
+        let c = Self { quoted, author: first(&["author_name"]), title: first(&["title"]), link, text: body };
+        (c != Self::default()).then_some(c)
+    }
+}
+
+fn add_line(all: &mut String, line: &str) {
+    if !all.is_empty() && !line.is_empty() {
+        all.push('\n');
+    }
+    all.push_str(line);
+}
+
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -305,12 +428,38 @@ mod tests {
         }
     }
 
+    fn message(more: Value) -> Message {
+        let mut v = json!({"_id":"a","rid":"r","ts":{"$date":5},"msg":"hi","u":{"username":"bo","name":"Bo B"}});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        Message::parse(&v).unwrap()
+    }
+
     #[test]
-    fn reads_a_message_and_its_file() {
-        let m = Message::parse(&json!({"_id":"a","rid":"r","ts":{"$date":5},"msg":"hi","u":{"username":"bo","name":"Bo B"},
-            "files":[{"name":"menu.pdf"},{"name":"thumb-menu.pdf"}],"editedAt":{"$date":6}})).unwrap();
-        assert_eq!((m.body.as_str(), m.sender.as_str(), m.edited), ("hi\n[file: menu.pdf]", "Bo B", true));
+    fn reads_a_message_and_its_files() {
+        let m = message(json!({"editedAt":{"$date":6},"attachments":[
+            {"title":"menu.pdf","title_link":"/file-upload/1/menu.pdf","type":"file","size":23},
+            {"title":"a.png","title_link":"/file-upload/2/a.png","image_url":"/file-upload/3/a.png","image_dimensions":{"width":480,"height":200.0},"image_size":9,"type":"file","description":"from an older server"}]}));
+        assert_eq!((m.body.as_str(), m.sender.as_str(), m.edited), ("hi\nfrom an older server", "Bo B", true));
+        assert_eq!(m.extra.files, [
+            File { name: "menu.pdf".into(), path: "/file-upload/1/menu.pdf".into(), size: Some(23), picture: None },
+            File { name: "a.png".into(), path: "/file-upload/2/a.png".into(), size: Some(9), picture: Some(Picture { path: "/file-upload/3/a.png".into(), width: 480, height: 200 }) }]);
+        assert_eq!(m.all_text(), "hi\nfrom an older server\n[file: menu.pdf]\n[file: a.png]");
         assert!(Message::parse(&json!({"_id":"a"})).is_none());
+    }
+
+    #[test]
+    fn reads_quotes_threads_reactions_and_what_bots_attach() {
+        let m = message(json!({"tmid":"t","tcount":2,"tlm":{"$date":9},"reactions":{":tada:":{"usernames":["bo","al"]}},"attachments":[
+            {"text":"Shall we?","author_name":"al","message_link":"http://x/channel/y?msg=abc","attachments":[{"title":"b.png","image_url":"/file-upload/4/b.png"}]},
+            {"title":"Build 7","title_link":"https://ci/7","text":"failed","fields":[{"title":"Branch","value":"main"}],"image_url":"https://elsewhere/x.png"},
+            {}]}));
+        assert_eq!((m.thread.as_deref(), m.extra.replies), (Some("t"), Some((2, 9))));
+        assert_eq!(m.extra.reactions, [(":tada:".to_owned(), vec!["bo".to_owned(), "al".to_owned()])]);
+        assert_eq!(m.extra.cards, [
+            Card { quoted: Some("abc".into()), author: "al".into(), text: "Shall we?\n[file: b.png]".into(), ..Card::default() },
+            Card { title: "Build 7".into(), link: "https://ci/7".into(), text: "failed\n*Branch* main".into(), ..Card::default() }]);
+        assert!(m.extra.files.is_empty(), "pictures from elsewhere are never fetched");
+        assert_eq!(m.all_text(), "hi\nBuild 7\nfailed\n*Branch* main");
     }
 
     #[test]

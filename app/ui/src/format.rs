@@ -33,6 +33,16 @@ pub fn short(ms: i64) -> String {
     if then.date() == now.date() { clock(ms) } else if then.year() == now.year() { then.strftime("%-d %b").to_string() } else { then.strftime("%-d %b %Y").to_string() }
 }
 
+/// A file's size: "23 B", "60 KB", "1.2 MB".
+pub fn size(bytes: i64) -> String {
+    match bytes {
+        ..1024 => format!("{bytes} B"),
+        ..1_048_576 => format!("{} KB", (bytes + 512) / 1024),
+        ..1_073_741_824 => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+        _ => format!("{:.1} GB", bytes as f64 / 1_073_741_824.),
+    }
+}
+
 pub fn initials(name: &str) -> String {
     let mut words = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
     let first = words.next().and_then(|w| w.chars().next());

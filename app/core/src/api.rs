@@ -188,7 +188,8 @@ impl Api {
 
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.
     pub async fn history(&self, s: &Session, rid: &str, kind: RoomKind, before: Option<i64>, who: Who, on_sent: impl FnOnce()) -> Result<Vec<Message>, Error> {
-        let mut query = vec![("roomId", rid.to_owned()), ("count", PAGE.to_string())];
+        // Without being asked, the server leaves replies in threads out, and the app would take them for deleted.
+        let mut query = vec![("roomId", rid.to_owned()), ("count", PAGE.to_string()), ("showThreadMessages", "true".into())];
         if let Some(ts) = before {
             query.push(("latest", to_iso(ts)));
             query.push(("inclusive", "true".into()));

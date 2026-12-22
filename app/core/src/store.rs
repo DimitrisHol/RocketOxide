@@ -3,7 +3,7 @@
 //! A message's row number is made from its time, so "newest first" is simply the order of the
 //! row numbers. That lets search stop after the first page instead of sorting every match.
 
-use crate::model::{Message, RoomInfo, RoomKind, Subscription};
+use crate::model::{Extra, Message, RoomInfo, RoomKind, Subscription};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -13,7 +13,7 @@ pub type Result<T> = rusqlite::Result<T>;
 const SLOTS: i64 = 1024;
 
 /// Raise this when the tables change. Older files are emptied, since everything in them can be fetched again.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Room {
@@ -74,7 +74,9 @@ CREATE TABLE IF NOT EXISTS room(
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS message(
   n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
-  body TEXT NOT NULL, system TEXT, edited INTEGER NOT NULL, in_thread INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  body TEXT NOT NULL, system TEXT, edited INTEGER NOT NULL, thread TEXT, updated_at INTEGER NOT NULL,
+  extra TEXT);
+CREATE INDEX IF NOT EXISTS message_by_thread ON message(thread, n) WHERE thread IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
 CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT);
 CREATE TABLE IF NOT EXISTS draft(rid TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
@@ -82,12 +84,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS message_text USING fts5(
   body, content='', contentless_delete=1, detail=none, prefix='2 3 4 5 6 7', tokenize='unicode61');
 ";
 
-const MESSAGE: &str = "m.n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.in_thread, m.updated_at";
+const MESSAGE: &str = "m.n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.thread, m.updated_at, m.extra";
 
 fn message(r: &Row) -> Result<Message> {
     Ok(Message {
         ts: r.get::<_, i64>(0)?.div_euclid(SLOTS), id: r.get(1)?, rid: r.get(2)?, username: r.get(3)?, sender: r.get(4)?,
-        body: r.get(5)?, system: r.get(6)?, edited: r.get(7)?, in_thread: r.get(8)?, updated_at: r.get(9)?,
+        body: r.get(5)?, system: r.get(6)?, edited: r.get(7)?, thread: r.get(8)?, updated_at: r.get(9)?,
+        extra: r.get_ref(10)?.as_str_or_null()?.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
     })
 }
 
@@ -333,7 +336,7 @@ impl Store {
         self.db.prepare_cached(&format!("SELECT {MESSAGE}, r.display, r.kind FROM message_text t JOIN message m ON m.n = t.rowid JOIN room r ON r.rid = m.rid
             WHERE t.message_text MATCH ? ORDER BY t.rowid DESC LIMIT ?"))?
             .query_map(params![query, limit as i64], |r| {
-                Ok(Hit { message: message(r)?, room: r.get(10)?, kind: RoomKind::from_code(&r.get::<_, String>(11)?).unwrap_or(RoomKind::Channel) })
+                Ok(Hit { message: message(r)?, room: r.get(11)?, kind: RoomKind::from_code(&r.get::<_, String>(12)?).unwrap_or(RoomKind::Channel) })
             })?.collect()
     }
 }
@@ -369,10 +372,11 @@ fn put(db: &Connection, m: &Message) -> Result<()> {
     while db.prepare_cached("SELECT 1 FROM message WHERE n = ?")?.exists([n])? {
         n += 1;
     }
-    db.prepare_cached("INSERT INTO message VALUES(?,?,?,?,?,?,?,?,?,?)")?
-        .execute(params![n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.in_thread, m.updated_at])?;
+    let extra = (m.extra != Extra::default()).then(|| serde_json::to_string(&m.extra).unwrap_or_default());
+    db.prepare_cached("INSERT INTO message VALUES(?,?,?,?,?,?,?,?,?,?,?)")?
+        .execute(params![n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.thread, m.updated_at, extra])?;
     if m.system.is_none() {
-        db.prepare_cached("INSERT INTO message_text(rowid, body) VALUES(?, ?)")?.execute(params![n, fold(&m.body)])?;
+        db.prepare_cached("INSERT INTO message_text(rowid, body) VALUES(?, ?)")?.execute(params![n, fold(&m.all_text())])?;
     }
     Ok(())
 }
@@ -414,7 +418,7 @@ mod tests {
     use super::*;
 
     fn msg(id: &str, ts: i64, body: &str) -> Message {
-        Message { id: id.into(), rid: "r".into(), ts, username: "bo".into(), sender: "Bo".into(), body: body.into(), system: None, edited: false, in_thread: false, updated_at: ts }
+        Message { id: id.into(), rid: "r".into(), ts, username: "bo".into(), sender: "Bo".into(), body: body.into(), updated_at: ts, ..Message::default() }
     }
 
     fn sub(rid: &str) -> Subscription {
@@ -449,6 +453,17 @@ mod tests {
         assert!(found(&s, "p").is_empty(), "one letter is not a search");
         assert_eq!(found(&s, "screen p"), ["b"]);
         assert!(found(&s, "rinter").is_empty(), "words match from their beginning");
+    }
+
+    #[test]
+    fn files_reactions_and_threads_are_kept_and_file_names_are_found() {
+        let mut s = store();
+        let mut m = msg("a", 1, "");
+        m.thread = Some("t".into());
+        m.extra = Extra { files: vec![crate::model::File { name: "Price list.pdf".into(), path: "/file-upload/1/x".into(), ..Default::default() }], reactions: vec![(":tada:".into(), vec!["bo".into()])], replies: Some((2, 9)), ..Extra::default() };
+        s.save_live(&m, true).unwrap();
+        assert_eq!(s.latest("r", 1).unwrap(), [m]);
+        assert_eq!(found(&s, "price"), ["a"]);
     }
 
     #[test]

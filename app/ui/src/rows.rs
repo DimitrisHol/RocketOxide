@@ -1,11 +1,14 @@
 //! Turns stored messages into the lines shown on screen, and draws them.
 
+use crate::content::{self, Content, Tools};
 use crate::format::{clock, day, hue, initials, same_day};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use rocketoxide_core::model::Message;
+use rocketoxide_core::markup::Target;
+use rocketoxide_core::model::{File, Message};
 use rocketoxide_core::store::{Coverage, Outgoing};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 #[derive(Clone, PartialEq)]
@@ -14,7 +17,7 @@ pub enum Row {
     /// Messages in between are not stored yet.
     Gap,
     Notice { id: SharedString, text: SharedString, time: SharedString },
-    Message { id: SharedString, sender: SharedString, time: SharedString, body: SharedString, first: bool, edited: bool, in_thread: bool, mine: bool, sending: Sending },
+    Message { id: SharedString, sender: SharedString, time: SharedString, content: Rc<Content>, first: bool, mine: bool, sending: Sending },
 }
 
 /// Our own messages show up before the server has them.
@@ -30,6 +33,10 @@ pub enum Act {
     Retry(SharedString),
     Discard(SharedString),
     UnreadFrom(SharedString),
+    Open(Target),
+    View(File),
+    Download(File),
+    ShowInFolder(PathBuf),
 }
 
 pub type OnAct = Rc<dyn Fn(Act, &mut Window, &mut App)>;
@@ -45,7 +52,7 @@ pub fn build(messages: &[Message], coverage: Option<Coverage>, me: &str, outbox:
     let newest = messages.last().map_or(0, |m| m.ts);
     let mine: Vec<(Message, Sending)> = outbox.iter().map(|o| (Message {
         id: o.id.clone(), rid: o.rid.clone(), ts: o.made.max(newest), username: me.to_owned(), sender: my_name.to_owned(), body: o.body.clone(),
-        system: None, edited: false, in_thread: false, updated_at: o.made,
+        updated_at: o.made, ..Message::default()
     }, o.error.as_ref().map_or(Sending::OnItsWay, |e| Sending::Failed(e.clone().into())))).collect();
     for (m, sending) in messages.iter().map(|m| (m, &Sending::Done)).chain(mine.iter().map(|(m, s)| (m, s))) {
         let new_day = last.is_none_or(|l| !same_day(l.ts, m.ts));
@@ -60,7 +67,7 @@ pub fn build(messages: &[Message], coverage: Option<Coverage>, me: &str, outbox:
         rows.push(match m.notice() {
             Some(text) => Row::Notice { id, text: text.into(), time },
             None => Row::Message {
-                id, time, sender: m.sender.clone().into(), body: m.body.clone().into(), edited: m.edited, in_thread: m.in_thread,
+                id, time, sender: m.sender.clone().into(), content: Rc::new(Content::new(m)),
                 mine: m.username == me, sending: sending.clone(),
                 first: new_day || gap || last.is_none_or(|l| l.system.is_some() || l.username != m.username || m.ts - l.ts > TOGETHER),
             },
@@ -77,7 +84,7 @@ pub fn difference(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, u
     (start + end < old.len() || start + end < new.len()).then(|| (start..old.len() - end, new.len() - end - start))
 }
 
-pub fn draw(row: &Row, marked: bool, act: &OnAct, cx: &App) -> AnyElement {
+pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
     let t = cx.theme();
     let muted = t.muted_foreground;
     match row {
@@ -86,12 +93,12 @@ pub fn draw(row: &Row, marked: bool, act: &OnAct, cx: &App) -> AnyElement {
         Row::Gap => div().px_5().py_2().text_xs().text_color(muted).child("Some messages here are not stored on this PC yet.").into_any_element(),
         Row::Notice { text, time, .. } => h_flex().px_5().py_0p5().gap_2().text_xs().text_color(muted)
             .child(div().w(px(36.)).flex_none().text_right().child(time.clone())).child(div().italic().child(text.clone())).into_any_element(),
-        Row::Message { id, sender, time, body, first, edited, in_thread, mine, sending } => {
+        Row::Message { id, sender, time, content, first, mine, sending } => {
             let hue = hue(sender);
             let side = div().w(px(36.)).flex_none();
-            let copied = body.clone();
+            let copied = content.body.clone();
             let on = |what: fn(SharedString) -> Act| {
-                let (act, id) = (act.clone(), id.clone());
+                let (act, id) = (tools.act.clone(), id.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| act(what(id.clone()), window, cx)
             };
             h_flex().id(id.clone()).group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
@@ -104,12 +111,12 @@ pub fn draw(row: &Row, marked: bool, act: &OnAct, cx: &App) -> AnyElement {
                 })
                 .child(v_flex().flex_1().min_w_0()
                     .when(*first, |d| d.child(h_flex().gap_2().child(div().font_semibold().text_sm().child(sender.clone())).child(div().text_xs().text_color(muted).child(time.clone()))))
-                    .child(div().text_sm().when(*sending != Sending::Done, |d| d.text_color(muted)).child(body.clone()))
+                    .child(content::draw(content, tools, cx).when(*sending != Sending::Done, |d| d.text_color(muted)))
                     .when_some(match sending { Sending::Failed(why) => Some(why.clone()), _ => None }, |d, why| d.child(
                         h_flex().gap_2().text_xs().text_color(t.danger).child(why)
                             .child(Button::new("retry").xsmall().label("Try again").on_click(on(Act::Retry)))
                             .child(Button::new("discard").ghost().xsmall().label("Delete").on_click(on(Act::Discard)))))
-                    .when(*edited || *in_thread, |d| d.child(div().text_xs().text_color(muted).child(match (edited, in_thread) {
+                    .when(content.edited || content.in_thread, |d| d.child(div().text_xs().text_color(muted).child(match (content.edited, content.in_thread) {
                         (true, true) => "reply in a thread, edited",
                         (true, false) => "edited",
                         _ => "reply in a thread",
@@ -129,7 +136,7 @@ mod tests {
     use core::prelude::v1::test; // not the toolkit's own #[test]
 
     fn msg(id: &str, ts: i64, who: &str) -> Message {
-        Message { id: id.into(), rid: "r".into(), ts, username: who.into(), sender: who.into(), body: id.into(), system: None, edited: false, in_thread: false, updated_at: ts }
+        Message { id: id.into(), rid: "r".into(), ts, username: who.into(), sender: who.into(), body: id.into(), updated_at: ts, ..Message::default() }
     }
 
     fn firsts(rows: &[Row]) -> Vec<bool> {
@@ -159,7 +166,7 @@ mod tests {
         let out = |error: Option<&str>| [Outgoing { id: "b".into(), rid: "r".into(), body: "b".into(), made: t + 1000, error: error.map(Into::into) }];
         let waiting = build(&[msg("a", t, "me")], None, "me", &out(None));
         let sent = build(&[msg("a", t, "me"), msg("b", t + 1000, "me")], None, "me", &[]);
-        let done: Vec<Row> = waiting.iter().cloned().map(|r| match r { Row::Message { id, sender, time, body, first, edited, in_thread, mine, .. } => Row::Message { id, sender, time, body, first, edited, in_thread, mine, sending: Sending::Done }, r => r }).collect();
+        let done: Vec<Row> = waiting.iter().cloned().map(|r| match r { Row::Message { id, sender, time, content, first, mine, .. } => Row::Message { id, sender, time, content, first, mine, sending: Sending::Done }, r => r }).collect();
         assert!(waiting != sent && done == sent);
         let failed = build(&[], None, "me", &out(Some("offline")));
         assert!(matches!(&failed[1], Row::Message { sending: Sending::Failed(why), sender, .. } if why == "offline" && sender == "me"));

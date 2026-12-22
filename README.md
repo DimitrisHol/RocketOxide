@@ -34,6 +34,9 @@ With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder
 | Alt+Up, Alt+Down | Previous or next chat |
 | Enter, Shift+Enter | Send, or start a new line |
 | Alt+U | Mark the open chat as unread |
+| Ctrl+T | Pick a colour theme |
+
+The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read.
 
 ## Test server
 

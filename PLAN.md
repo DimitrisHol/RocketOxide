@@ -35,7 +35,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 2. **Mark as read.** A chat counts as read after one second in view: newest messages on screen, in the window in front. Passing by with Alt+Down marks nothing.
 3. **Mark as unread.** Alt+U, a right click on the chat, or "Mark as unread from here" on a message. It stays unread until you open the chat again.
 4. **Pop-ups and a count.** The server decides what pops up, from your own notification settings there. The unread count is in the window's title and on the taskbar button.
-5. **Themes.** Omarchy's, on their own branch `feature/themes`.
+5. **Themes.** Omarchy's 24, picked with Ctrl+T or the "Theme" button. "Follow Windows" is the default. Colours that were hard to read are adjusted, and the status dots are always green, amber and red.
 
 **After that:** formatting, pictures and files, threads, reactions, editing and deleting, completing @names, starting new direct chats, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 

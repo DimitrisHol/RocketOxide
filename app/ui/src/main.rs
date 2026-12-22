@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod content;
+mod files;
 mod format;
+mod icons;
 mod popups;
 mod rows;
 mod settings;
 mod taskbar;
 mod themes;
 mod window;
+mod words;
 
 use gpui_kit::*;
 use rocketoxide_core::engine::{self, Config};
@@ -25,10 +29,10 @@ fn main() {
     // Set in settings.txt, or for one start only with --read-only.
     let read_only = settings.read_only() || std::env::args().any(|a| a == "--read-only");
     let config = Config { data: data_folder(), remember: std::env::var_os("RO_FORGET_LOGIN").is_none(), read_only };
-    let database = config.database();
+    let (database, data) = (config.database(), config.data.clone());
     let started = engine::start(config).and_then(|(handle, events)| Ok((handle, events, Store::open(&database)?, Store::open(&database)?)));
 
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    gpui_kit::application().with_assets(icons::Icons).run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(settings);
         cx.set_app_identity(popups::APP, "RocketOxide");
@@ -46,7 +50,7 @@ fn main() {
         match started {
             Ok((engine, events, store, search)) => gpui_kit::open_window(options, cx, move |window, cx| {
                 themes::apply_saved(window, cx); // before the first picture, so no other theme flashes by
-                cx.new(|cx| window::ChatWindow::new(engine, events, store, search, read_only, window, cx))
+                cx.new(|cx| window::ChatWindow::new(engine, events, store, search, files::Files::new(data), read_only, window, cx))
             }).detach_and_log_err(cx),
             Err(e) => {
                 let why = SharedString::from(e.to_string());

@@ -1,10 +1,11 @@
 //! Runs in the background: keeps the database up to date and tells the window what changed.
 //! The window never waits for it. It reads the same database directly.
 
-use crate::api::{Api, Error, Lists, Session, history_call};
-use crate::gate::{Gate, Who, Write};
+use crate::api::{Api, Error, Lists, Miss, Session, file_url, history_call};
+use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage, Wanted, picture_file};
+use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
-use crate::model::{Message, Notification, RoomInfo, Status};
+use crate::model::{Message, Notification, Person, RoomInfo, RoomKind, Rules, Status};
 use crate::store::{Marks, Outgoing, Room, Store};
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -39,7 +40,18 @@ pub enum Command {
     Open(Option<String>),
     /// The user scrolled past the oldest stored message.
     Older(String),
-    Send { rid: String, body: String },
+    /// A new message, or an answer in the thread of another one. `quote` is the id of a message in the same chat.
+    Send { rid: String, body: String, thread: Option<String>, quote: Option<String> },
+    /// Changes the text of one of the user's own messages.
+    Edit { id: String, body: String },
+    Delete(String),
+    React { id: String, emoji: String, on: bool },
+    /// Looks for people on the server, for names that are not known here. Answered with `Event::People`.
+    FindPeople(String),
+    /// Opens the direct chat with someone, and starts it if there is none. Answered with `Event::Direct`.
+    Direct(String),
+    /// The thread on screen, which is compared with the server once per connection.
+    Thread(Option<String>),
     /// Send a failed message once more. It keeps its id, so the server can't store it twice.
     Retry(String),
     Discard(String),
@@ -47,6 +59,18 @@ pub enum Command {
     Read(String),
     /// Mark as unread: from this message on, or only the chat itself.
     Unread { rid: String, from: Option<String> },
+    /// The pictures on screen right now, most important first. It replaces the previous list, and what was not
+    /// asked for yet and is not on the new one is forgotten. Each one fetched or failed is answered with
+    /// `Event::Picture`, and one that failed before at once. One that is stored already is not answered: the
+    /// window finds the file itself.
+    Pictures(Vec<Wanted>),
+    /// The user clicked a file. A click on one that is already waiting or running for that folder does nothing.
+    Download { path: String, name: String, folder: PathBuf },
+    /// Sends a file, with a text, to a chat or a thread in it. One goes at a time, in the order asked. `key` is the
+    /// window's own number for it, and every upload ends with one `Done` or `Failed` in `Event::Upload`.
+    Upload { key: u32, rid: String, thread: Option<String>, text: String, file: Attachment },
+    /// Too late once the message has been asked for: it then ends as it would have.
+    CancelUpload(u32),
     /// The user pressed "try again" after the app stopped itself.
     Resume,
     Logout,
@@ -64,6 +88,10 @@ pub enum Event {
     Messages(String),
     Statuses(Vec<(String, Status)>),
     Notification(Notification),
+    /// The server's answer to `FindPeople` is stored.
+    People,
+    /// The id of the chat. It may take a moment longer until the chat is in the list.
+    Direct(String),
     /// Something the user asked for did not work.
     Refused(String),
     /// A page is on its way. `wait` is how long the app holds back first, to go easy on the server.
@@ -71,6 +99,10 @@ pub enum Event {
     Loaded { rid: String, error: Option<String> },
     /// Chats whose recent history is stored, out of all chats with messages.
     Progress { done: usize, total: usize },
+    /// Without an error the picture is stored and can be read now.
+    Picture { id: String, error: Option<String> },
+    Download { path: String, state: Progress },
+    Upload { key: u32, rid: String, state: Sending },
 }
 
 #[derive(Clone)]
@@ -88,6 +120,9 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
     let lock = std::fs::File::create(config.data.join("running.lock"))?;
     lock.try_lock().map_err(|_| "RocketOxide is already running.")?;
     let store = Store::open(&config.database())?;
+    // On a thread of its own, so a full folder doesn't slow the start down.
+    let (pictures, started) = (files::pictures_folder(&config.data), SystemTime::now());
+    std::thread::spawn(move || files::tidy(&pictures, files::FOLDER_LIMIT, started));
     let (tx, commands) = unbounded_channel();
     let (events, rx) = unbounded_channel();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -99,6 +134,9 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
             syncing: false, cursor: None, open: None, opened_at: Instant::now(), current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
+            data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
+            rules: None, people: HashSet::new(), thread: None, threads: HashSet::new(),
+            downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
         };
         let local = tokio::task::LocalSet::new();
         if let Err(e) = local.block_on(&runtime, engine.run(commands)) {
@@ -112,8 +150,15 @@ enum Done {
     Login(Result<Session, Error>),
     Logout(Result<(), Error>),
     Lists(Result<Lists, Error>, bool),
-    Presence(Result<Vec<(String, Status)>, Error>),
+    Presence(Result<Vec<(Person, Status)>, Error>),
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
+    Picture { id: String, epoch: u32, result: Result<Vec<u8>, Miss> },
+    Download { path: String, result: Result<PathBuf, String> },
+    Upload(Result<Option<Message>, NotSent>),
+    Rules(Result<Rules, Error>),
+    Thread { id: String, rid: String, epoch: u32, result: Result<(Vec<Message>, bool), Error> },
+    /// A message was changed, or not. `before` is how it was.
+    Changed { before: Box<Message>, what: &'static str, result: Result<(), Error> },
     Nothing,
 }
 
@@ -125,9 +170,36 @@ struct PageJob {
     abort: AbortHandle,
 }
 
+struct PictureJob {
+    id: String,
+    sent: Rc<Cell<bool>>,
+    abort: AbortHandle,
+}
+
+struct Download {
+    path: String,
+    name: String,
+    folder: PathBuf,
+}
+
+struct Upload {
+    key: u32,
+    out: Outbound,
+}
+
+struct UploadJob {
+    key: u32,
+    rid: String,
+    stage: Rc<Cell<Stage>>,
+    abort: AbortHandle,
+}
+
 /// A change we asked for. `before` puts the chat's marks back if the server refuses.
 enum Change {
     Send { id: String },
+    Edit { before: Box<Message> },
+    People,
+    Direct { with: String },
     Mark { rid: String, before: Marks, what: Write },
 }
 
@@ -178,6 +250,25 @@ struct Engine {
     marks: VecDeque<Mark>,
     writing: HashMap<u32, (Change, Instant)>,
     written: u32,
+    data: PathBuf,
+    /// The pictures on screen.
+    wanted: Vec<Wanted>,
+    pictures: Vec<PictureJob>,
+    /// Pictures the server refused, or that can't be shown. Not asked for again in this login.
+    no_picture: HashMap<String, String>,
+    /// Pictures that failed for another reason. Not asked for again on this connection.
+    not_now: HashMap<String, String>,
+    /// The server's settings, once they are asked for in this login.
+    rules: Option<Rules>,
+    /// What was typed when the server was asked for people in this login.
+    people: HashSet<String>,
+    thread: Option<String>,
+    /// Threads compared with the server on this connection, or being compared.
+    threads: HashSet<String>,
+    downloads: VecDeque<Download>,
+    downloading: Option<(Download, AbortHandle)>,
+    uploads: VecDeque<Upload>,
+    uploading: Option<UploadJob>,
 }
 
 const SERVICE: &str = "RocketOxide";
@@ -246,6 +337,12 @@ impl Engine {
     fn end(&mut self, reason: Option<String>, forget: bool) -> Stored {
         self.generation += 1;
         self.disconnect();
+        self.stop_files("You were logged out, so this was not downloaded.");
+        self.stop_uploads("You were logged out.");
+        self.wanted.clear();
+        self.no_picture.clear();
+        (self.rules, self.thread) = (None, None);
+        self.people.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
         self.pages.clear();
@@ -259,6 +356,7 @@ impl Engine {
         }
         if forget {
             self.store.clear()?;
+            files::clear_pictures(&self.data);
             self.tell(Event::Rooms);
         }
         self.tell(Event::LoggedOut { reason, code_needed: false });
@@ -271,6 +369,68 @@ impl Engine {
         self.checked.clear();
         self.epoch += 1;
         self.cancel(|_| true);
+        self.not_now.clear();
+        self.threads.clear();
+        self.cancel_pictures();
+    }
+
+    /// Takes back pictures that have not been asked for yet.
+    fn cancel_pictures(&mut self) {
+        self.pictures.retain(|p| {
+            if !p.sent.get() {
+                p.abort.abort();
+            }
+            p.sent.get()
+        });
+    }
+
+    /// Ends everything about files, what is on its way included.
+    fn stop_files(&mut self, why: &str) {
+        for p in self.pictures.drain(..) {
+            p.abort.abort();
+        }
+        if let Some((d, abort)) = self.downloading.take() {
+            abort.abort();
+            self.failed(d.path, why);
+        }
+        self.fail_waiting(why);
+    }
+
+    fn fail_waiting(&mut self, why: &str) {
+        for d in std::mem::take(&mut self.downloads) {
+            self.failed(d.path, why);
+        }
+    }
+
+    fn failed(&self, path: String, why: &str) {
+        self.tell(Event::Download { path, state: Progress::Failed(why.to_owned()) });
+    }
+
+    fn upload(&self, key: u32, rid: String, state: Sending) {
+        self.tell(Event::Upload { key, rid, state });
+    }
+
+    /// Gives up the running upload, and says why. What the server may have by now is said too.
+    fn abort_upload(&mut self, why: &str) {
+        let Some(job) = self.uploading.take() else { return };
+        job.abort.abort();
+        let sent = if job.stage.get() == Stage::Confirming { "may or may not have been sent" } else { "was not sent" };
+        self.upload(job.key, job.rid, Sending::Failed(format!("{why} The file {sent}.")));
+    }
+
+    /// Fails the uploads that have not started.
+    fn fail_waiting_uploads(&mut self, why: &str) {
+        if self.uploading.as_ref().is_some_and(|job| job.stage.get() == Stage::Waiting) {
+            self.abort_upload(why);
+        }
+        for u in std::mem::take(&mut self.uploads) {
+            self.upload(u.key, u.out.rid, Sending::Failed(format!("{why} The file was not sent.")));
+        }
+    }
+
+    fn stop_uploads(&mut self, why: &str) {
+        self.abort_upload(why);
+        self.fail_waiting_uploads(why);
     }
 
     /// Takes back requests that have not been sent yet, and forgets them so they can be asked again.
@@ -313,19 +473,68 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
-            Command::Send { rid, body } => {
+            Command::Thread(id) => self.thread = id,
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
-                    self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send() })?;
+                    self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send(), thread, quote })?;
                     self.tell(Event::Messages(rid));
                 }
             }
+            Command::FindPeople(typed) => if self.cannot_change().is_none() && !self.people.contains(&typed) && self.gate.may_write(Write::People) {
+                self.ask(Change::People, Write::People, json!([typed, [], {"users": true, "rooms": false}]));
+                self.people.insert(typed);
+            },
+            Command::Direct(username) => {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                if !self.gate.may_write(Write::Direct) {
+                    return self.unchanged("That was too fast. Try again in a few seconds.");
+                }
+                let params = json!([username]);
+                self.ask(Change::Direct { with: username }, Write::Direct, params);
+            }
+            Command::Edit { id, body } => {
+                let body = body.trim();
+                let Some(before) = self.store.message(&id)?.filter(|m| m.body != body && !body.is_empty()) else { return Ok(()) };
+                if !self.gate.may_write(Write::Edit) {
+                    return self.unchanged("That was too fast. Try again in a few seconds.");
+                }
+                if self.change(&before, |m| { m.body = body.to_owned(); m.edited = true; })? {
+                    // The server builds quotes again from their links, so those have to stay.
+                    let quoted: Vec<_> = before.extra.cards.iter().filter_map(|c| c.quoted.clone()).collect();
+                    let msg = self.with_quotes(&before.rid, &quoted, body)?;
+                    self.ask(Change::Edit { before: Box::new(before.clone()) }, Write::Edit, json!([{"_id": id, "rid": before.rid, "msg": msg}]));
+                }
+            }
+            Command::Delete(id) => if let (Some(before), Some(s)) = (self.store.message(&id)?, self.session.clone()) {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                self.store.delete_message(&id)?;
+                self.tell(Event::Messages(before.rid.clone()));
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.delete(&s, &before.rid, &id).await;
+                    Done::Changed { before: Box::new(before), what: "Not deleted.", result }
+                });
+            },
+            Command::React { id, emoji, on } => if let (Some(before), Some(s)) = (self.store.message(&id)?, self.session.clone()) {
+                if self.change(&before, |m| m.react(&emoji, &s.username, on))? {
+                    let api = self.api.clone();
+                    self.job(async move {
+                        let result = api.react(&s, &id, &emoji, on).await;
+                        Done::Changed { before: Box::new(before), what: "Your reaction was not saved.", result }
+                    });
+                }
+            },
             Command::Retry(id) => if let Some(m) = self.store.outgoing(&id)?.filter(|m| m.error.is_some()) {
                 self.store.set_outgoing(&id, self.cannot_send().as_deref())?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Read(rid) => self.mark(rid, Write::Read, |_| (0, 0, false), |rid| json!([rid]))?,
+            Command::Read(rid) => self.mark(rid, Write::Read, |_| (0, 0, false), |rid| json!([rid, true]))?, // true: with the answers in its threads, which the chat shows too
             Command::Unread { rid, from } => self.mark(rid, Write::Unread, |(unread, mentions, _)| (unread, mentions, true), |rid| match from {
                 Some(id) => json!([{"_id": id}]),
                 None => json!([null, rid]),
@@ -337,8 +546,65 @@ impl Engine {
                     }
                 }
             }
+            Command::Pictures(list) => {
+                // Asked for again below in the new order.
+                self.cancel_pictures();
+                self.wanted = list.into_iter().filter(|w| files::file_id(&w.path).as_ref() == Some(&w.id)).collect();
+                for w in &self.wanted {
+                    if let Some(why) = self.no_picture.get(&w.id).or(self.not_now.get(&w.id)) {
+                        self.tell(Event::Picture { id: w.id.clone(), error: Some(why.clone()) });
+                    }
+                }
+            }
+            Command::Download { path, name, folder } => {
+                let same = |d: &Download| d.path == path && d.folder == folder;
+                if self.downloads.iter().any(same) || self.downloading.as_ref().is_some_and(|(d, _)| same(d)) {
+                    return Ok(());
+                }
+                let refusal = match &self.session {
+                    Some(s) if self.connected => self.gate.stopped().or_else(|| file_url(&s.server, &path).is_none().then(|| "That is not a file on this server.".into())),
+                    _ => Some("You are offline, so this was not downloaded.".into()),
+                };
+                match refusal {
+                    Some(why) => self.failed(path, &why),
+                    None => {
+                        self.tell(Event::Download { path: path.clone(), state: Progress::Running { received: 0, total: None } });
+                        self.downloads.push_back(Download { path, name, folder });
+                    }
+                }
+            }
+            Command::Upload { key, rid, thread, text, file } => {
+                let refusal = if self.read_only {
+                    Some("The app is read-only, so nothing is sent.".to_owned())
+                } else if self.session.is_none() {
+                    Some("You are logged out, so this was not sent.".to_owned())
+                } else if self.rules.as_ref().and_then(|r| r.letters).is_some_and(|most| text.chars().count() as i64 > most) {
+                    Some("The text is longer than the server allows. Nothing was sent.".to_owned()) // before the file has gone up for nothing
+                } else {
+                    self.cannot_send()
+                };
+                match refusal {
+                    Some(why) => self.upload(key, rid, Sending::Failed(why)),
+                    None => {
+                        self.upload(key, rid.clone(), Sending::Waiting);
+                        self.uploads.push_back(Upload { key, out: Outbound { rid, thread, text: text.trim_end().to_owned(), file } });
+                    }
+                }
+            }
+            Command::CancelUpload(key) => {
+                const CANCELLED: &str = "Cancelled.";
+                if let Some(at) = self.uploads.iter().position(|u| u.key == key) {
+                    let u = self.uploads.remove(at).expect("just found");
+                    self.upload(key, u.out.rid, Sending::Failed(CANCELLED.into()));
+                } else if self.uploading.as_ref().is_some_and(|job| job.key == key && job.stage.get() != Stage::Confirming) {
+                    let job = self.uploading.take().expect("just found");
+                    job.abort.abort();
+                    self.upload(key, job.rid, Sending::Failed(CANCELLED.into()));
+                }
+            }
             Command::Resume => {
                 self.gate.resume();
+                self.not_now.clear();
                 self.tell(if self.synced { Event::Online } else { Event::Connecting });
             }
             Command::Logout => {
@@ -360,6 +626,55 @@ impl Engine {
     /// Why a message can't leave right now, if it can't.
     fn cannot_send(&self) -> Option<String> {
         self.gate.stopped().or((!self.connected).then(|| "You were offline, so this was not sent.".to_owned()))
+    }
+
+    fn cannot_change(&self) -> Option<String> {
+        self.gate.stopped().or((!self.connected).then(|| "You are offline.".to_owned()))
+    }
+
+    fn unchanged(&self, why: &str) -> Stored {
+        self.tell(Event::Refused(why.to_owned()));
+        Ok(())
+    }
+
+    /// Changes a message here at once. False when the server could not be told now, so nothing was changed.
+    fn change(&mut self, before: &Message, how: impl FnOnce(&mut Message)) -> rusqlite::Result<bool> {
+        if let Some(why) = self.cannot_change() {
+            self.unchanged(&why)?;
+            return Ok(false);
+        }
+        let mut m = before.clone();
+        how(&mut m);
+        self.store.overwrite(&m)?;
+        self.tell(Event::Messages(m.rid));
+        Ok(true)
+    }
+
+    /// Puts a message back as it was, unless the server has sent a newer version meanwhile.
+    fn change_back(&mut self, before: &Message, why: &str) -> Stored {
+        let newer = self.store.message(&before.id)?.is_some_and(|m| m.updated_at > before.updated_at);
+        if !newer && self.store.room(&before.rid)?.is_some() {
+            self.store.overwrite(before)?;
+            self.tell(Event::Messages(before.rid.clone()));
+        }
+        self.unchanged(why)
+    }
+
+    /// The text as the server wants it: first a link to every quoted message.
+    fn with_quotes(&self, rid: &str, quoted: &[String], body: &str) -> rusqlite::Result<String> {
+        let mut text = String::new();
+        if let (Some(room), Some(s)) = (self.store.room(rid)?.filter(|_| !quoted.is_empty()), &self.session) {
+            let site = self.rules.as_ref().map(|r| r.site.as_str()).filter(|u| !u.is_empty()).unwrap_or(&s.server);
+            let (place, name) = match room.kind {
+                RoomKind::Channel => ("channel", &room.name),
+                RoomKind::Group => ("group", &room.name),
+                RoomKind::Direct => ("direct", &room.rid),
+            };
+            for id in quoted {
+                text.push_str(&format!("[ ]({site}/{place}/{name}?msg={id})\n"));
+            }
+        }
+        Ok(text + body)
     }
 
     /// Marks a chat here at once, and then on the server.
@@ -400,6 +715,21 @@ impl Engine {
                 }
                 self.tell(Event::Messages(m.rid));
             }
+            // Without an answer the people we know have to do.
+            Change::People => if let Ok(v) = result {
+                let found: Vec<Person> = v["users"].as_array().into_iter().flatten().filter_map(Person::parse).collect();
+                self.store.save_people(&found)?;
+                self.tell(Event::People);
+            },
+            // For a name it doesn't know, the server opens a chat of the user with themself.
+            Change::Direct { with } => match result.map(|v| v["rid"].as_str().filter(|_| v["usernames"].as_array().is_some_and(|all| all.iter().any(|u| *u == *with))).map(str::to_owned)) {
+                Ok(Some(rid)) => self.tell(Event::Direct(rid)),
+                Ok(None) => self.unchanged("There is nobody with this name on the server.")?,
+                Err(why) => self.unchanged(&format!("The chat was not opened. {why}"))?,
+            },
+            Change::Edit { before } => if let Err(why) = result {
+                self.change_back(&before, &format!("Your change was not saved. {why}"))?;
+            },
             Change::Mark { rid, before, what } => if let Err(why) = result {
                 self.store.mark(&rid, before)?;
                 self.tell(Event::Rooms);
@@ -437,7 +767,12 @@ impl Engine {
         if !self.writing.values().any(|(c, _)| matches!(c, Change::Send { .. })) {
             if let Some(m) = self.store.next_outgoing()? {
                 if self.gate.may_write(Write::Send) {
-                    self.ask(Change::Send { id: m.id.clone() }, Write::Send, json!([{"_id": m.id, "rid": m.rid, "msg": m.body}]));
+                    let msg = self.with_quotes(&m.rid, m.quote.as_slice(), &m.body)?;
+                    let mut new = json!({"_id": m.id, "rid": m.rid, "msg": msg});
+                    if let Some(thread) = m.thread {
+                        new["tmid"] = json!(thread);
+                    }
+                    self.ask(Change::Send { id: m.id }, Write::Send, json!([new]));
                 }
             }
         }
@@ -460,6 +795,7 @@ impl Engine {
                 let same = self.store.meta("server")?.as_ref() == Some(&s.server) && self.store.meta("uid")?.as_ref() == Some(&s.uid);
                 if !same {
                     self.store.clear()?; // another account never sees these messages
+                    files::clear_pictures(&self.data);
                 }
                 for (k, v) in [("server", &s.server), ("uid", &s.uid), ("username", &s.username)] {
                     self.store.set_meta(k, v)?;
@@ -493,8 +829,87 @@ impl Engine {
                 self.syncing = false;
                 self.trouble(e)?;
             }
-            Done::Presence(Ok(list)) => self.tell(Event::Statuses(list)),
+            Done::Presence(Ok(list)) => {
+                let (people, statuses): (Vec<Person>, Vec<Status>) = list.into_iter().unzip();
+                self.store.save_people(&people)?;
+                self.tell(Event::Statuses(people.into_iter().map(|p| p.uid).zip(statuses).collect()));
+            }
             Done::Presence(Err(e)) => self.trouble(e)?,
+            Done::Picture { id, epoch, result } => {
+                self.pictures.retain(|p| p.id != id);
+                let result = result.and_then(|bytes| files::store_picture(&self.data, &id, &bytes).map_err(|e| Miss::Later(format!("The picture could not be saved: {e}"))));
+                let error = result.err().map(|miss| {
+                    match &miss {
+                        Miss::Refused(why) => { self.no_picture.insert(id.clone(), why.clone()); }
+                        // After a new connection it may be tried once more.
+                        Miss::Later(why) => if epoch == self.epoch { self.not_now.insert(id.clone(), why.clone()); },
+                    }
+                    miss.why().to_owned()
+                });
+                if error.is_some() {
+                    if let Some(why) = self.gate.stopped() {
+                        self.tell(Event::Stopped(why));
+                    }
+                }
+                self.tell(Event::Picture { id, error });
+            }
+            Done::Download { path, result } => {
+                self.downloading = None;
+                let state = result.map_or_else(Progress::Failed, Progress::Done);
+                if matches!(state, Progress::Failed(_)) {
+                    if let Some(why) = self.gate.stopped() {
+                        self.tell(Event::Stopped(why));
+                    }
+                }
+                self.tell(Event::Download { path, state });
+            }
+            Done::Upload(result) => {
+                let Some(job) = self.uploading.take() else { return Ok(()) };
+                match result {
+                    Ok(Some(sent)) => {
+                        // It arrives over the live connection too. Stored now, it shows without waiting.
+                        if self.store.room(&sent.rid)?.is_some() {
+                            self.store.save_live(&sent, self.current.contains(&sent.rid))?;
+                            self.tell(Event::Rooms);
+                            self.tell(Event::Messages(sent.rid));
+                        }
+                        self.upload(job.key, job.rid, Sending::Done);
+                    }
+                    // For some refusals the server reports no error and returns nothing.
+                    Ok(None) => self.upload(job.key, job.rid, Sending::Failed("The server did not accept this file.".into())),
+                    Err(NotSent { why, error }) => {
+                        self.upload(job.key, job.rid, Sending::Failed(why));
+                        if let Some(e) = error {
+                            self.trouble(e)?;
+                        }
+                    }
+                }
+            }
+            Done::Rules(Ok(r)) => self.rules = Some(r),
+            Done::Rules(Err(e)) => self.trouble(e)?, // quotes then use the address the user typed
+            Done::Changed { result: Ok(()), .. } => {}
+            Done::Changed { before, what, result: Err(e) } => {
+                self.change_back(&before, &format!("{what} {e}"))?;
+                self.trouble(e)?;
+            }
+            Done::Thread { id, rid, epoch, result } => match result {
+                Ok((all, complete)) => if self.store.room(&rid)?.is_some() {
+                    let (answers, first): (Vec<_>, Vec<_>) = all.into_iter().partition(|m| m.thread.as_ref() == Some(&id));
+                    // Answers from before the connection dropped are good, but newer ones may be missing.
+                    if epoch != self.epoch {
+                        self.threads.remove(&id);
+                    }
+                    self.store.save_thread(&id, &answers, complete)?;
+                    for m in first.iter().filter(|m| m.id == id) {
+                        self.store.save_live(m, false)?;
+                    }
+                    self.tell(Event::Messages(rid));
+                },
+                Err(e) => {
+                    self.tell(Event::Refused(format!("The thread could not be compared with the server. {e}")));
+                    self.trouble(e)?;
+                }
+            },
             Done::Page { rid, before, epoch, result } => {
                 self.pages.retain(|p| !(p.rid == rid && p.before == before));
                 if before.is_none() && epoch != self.epoch {
@@ -554,6 +969,9 @@ impl Engine {
             }
             Live::Lost { retry_in } => {
                 self.disconnect();
+                self.fail_waiting("The connection was lost, so this was not downloaded.");
+                // A file that is on its way has its own connection and may well arrive.
+                self.fail_waiting_uploads("The connection was lost.");
                 self.give_up(DROPPED)?;
                 self.tell(Event::Offline { retry_in });
             }
@@ -606,11 +1024,15 @@ impl Engine {
     fn pump(&mut self) -> Stored {
         let Some(s) = self.session.clone() else { return Ok(()) };
         if let Some(why) = self.gate.stopped() {
+            self.stop_files(&why);
+            self.stop_uploads(&why);
             return self.give_up(&why);
         }
         if !self.connected {
             return Ok(());
         }
+        self.next_download(&s);
+        self.next_upload(&s);
         if !self.synced {
             if !self.syncing {
                 self.syncing = true;
@@ -620,6 +1042,17 @@ impl Engine {
             return Ok(());
         }
         self.write()?;
+        self.next_pictures(&s);
+        if self.rules.is_none() {
+            self.rules = Some(Rules::default()); // asked for once, whatever comes of it
+            let (api, s) = (self.api.clone(), s.clone());
+            self.job(async move { Done::Rules(api.rules(&s).await) });
+        }
+        if let (Some(id), Some(rid)) = (self.thread.clone().filter(|id| !self.threads.contains(id)), self.open.clone()) {
+            self.threads.insert(id.clone());
+            let (api, s, epoch, first) = (self.api.clone(), s.clone(), self.epoch, self.store.message(&id)?.is_none());
+            self.job(async move { let result = api.thread(&s, &id, first).await; Done::Thread { id, rid, epoch, result } });
+        }
         // The chat on screen comes first.
         if let Some(rid) = self.open.clone() {
             if !self.current.contains(&rid) && !self.refused.contains(&rid) {
@@ -647,6 +1080,52 @@ impl Engine {
             Some(rid) => self.fetch(&rid, None, Who::Background),
             None => Ok(()),
         }
+    }
+
+    fn next_pictures(&mut self, s: &Session) {
+        while self.pictures.len() < FILES_AT_ONCE {
+            let Some(w) = self.wanted.iter().find(|w| !self.no_picture.contains_key(&w.id) && !self.not_now.contains_key(&w.id)
+                && !self.pictures.iter().any(|p| p.id == w.id) && !picture_file(&self.data, &w.id).exists()) else { return };
+            let (w, api, s, epoch) = (w.clone(), self.api.clone(), s.clone(), self.epoch);
+            let sent = Rc::new(Cell::new(false));
+            let (mark, id) = (sent.clone(), w.id.clone());
+            let (picture, abort) = abortable(async move { files::fetch_picture(&api, &s, &w.path, || mark.set(true)).await });
+            self.pictures.push(PictureJob { id: id.clone(), sent, abort });
+            self.job(async move { picture.await.map_or(Done::Nothing, |result| Done::Picture { id, epoch, result }) });
+        }
+    }
+
+    fn next_download(&mut self, s: &Session) {
+        if self.downloading.is_some() {
+            return;
+        }
+        let Some(d) = self.downloads.pop_front() else { return };
+        let (api, s, events) = (self.api.clone(), s.clone(), self.events.clone());
+        let (path, name, folder) = (d.path.clone(), d.name.clone(), d.folder.clone());
+        let (file, abort) = abortable(async move {
+            let report = |state| { let _ = events.send(Event::Download { path: path.clone(), state }); };
+            let result = files::download(&api, &s, &path, &name, &folder, report).await;
+            Done::Download { path, result }
+        });
+        self.downloading = Some((d, abort));
+        self.job(async move { file.await.unwrap_or(Done::Nothing) });
+    }
+
+    fn next_upload(&mut self, s: &Session) {
+        if self.uploading.is_some() {
+            return;
+        }
+        let Some(Upload { key, out }) = self.uploads.pop_front() else { return };
+        let (api, s, events, rid) = (self.api.clone(), s.clone(), self.events.clone(), out.rid.clone());
+        let limit = self.rules.as_ref().and_then(|r| r.bytes);
+        let stage = Rc::new(Cell::new(Stage::Waiting));
+        let (mark, chat) = (stage.clone(), rid.clone());
+        let (file, abort) = abortable(async move {
+            let report = |state| { let _ = events.send(Event::Upload { key, rid: chat.clone(), state }); };
+            files::upload(&api, &s, out, limit, &mark, report).await
+        });
+        self.uploading = Some(UploadJob { key, rid, stage, abort });
+        self.job(async move { file.await.map_or(Done::Nothing, Done::Upload) });
     }
 
     fn fetch(&mut self, rid: &str, before: Option<i64>, who: Who) -> Stored {

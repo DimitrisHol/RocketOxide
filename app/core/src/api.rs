@@ -1,15 +1,23 @@
-//! The REST calls version 1 needs. Nothing here writes to the server except logging in and out.
+//! The REST calls the app needs, and fetching and sending files.
 
-use crate::gate::{Call, Gate, Outcome, Who};
-use crate::model::{Message, RoomInfo, RoomKind, Status, Subscription, time, to_iso};
-use reqwest::Url;
+use crate::gate::{Call, Gate, Outcome, Pass, Who};
+use crate::model::{Message, Person, RoomInfo, RoomKind, Rules, Status, Subscription, time, to_iso};
+use reqwest::header::HeaderMap;
+use reqwest::{RequestBuilder, Url, multipart};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Until both the user and the server's admin agree, the app refuses every other address.
 const ALLOWED_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
 pub const PAGE: usize = 100;
+/// A file may take any time to leave, but not this long without a byte moving.
+const UPLOAD_SILENCE: Duration = Duration::from_secs(30);
+/// How long the server may think about a file it has: the last bytes may still be on their way, and it makes thumbnails.
+const UPLOAD_ANSWER: Duration = Duration::from_secs(60);
+/// The least time between two reports of how much has left.
+pub(crate) const REPORT_EVERY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 pub enum Error {
@@ -54,6 +62,105 @@ pub fn check_server(address: &str) -> Result<Url, Error> {
     }
 }
 
+/// The address of a file on our own server, or nothing for anything else. `path` comes from other people.
+pub fn file_url(server: &str, path: &str) -> Option<Url> {
+    // Encoded dots and slashes could mean another path to the server than they do here.
+    let lower = path.to_ascii_lowercase();
+    if path.contains(|c: char| c == '\\' || c.is_control()) || ["%2e", "%2f", "%5c", "%252e", "%252f", "%255c"].iter().any(|s| lower.contains(s)) {
+        return None;
+    }
+    let base = check_server(server).ok()?;
+    let mut url = base.join(path).ok()?;
+    if url.origin() != base.origin() || !url.username().is_empty() || url.password().is_some() || !url.path().starts_with("/file-upload/") {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
+}
+
+/// Why a file did not come.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Miss {
+    /// Asking again would give the same answer.
+    Refused(String),
+    /// The connection or the server failed. It may work later.
+    Later(String),
+}
+
+impl Miss {
+    pub fn why(&self) -> &str {
+        let (Self::Refused(why) | Self::Later(why)) = self;
+        why
+    }
+}
+
+const ELSEWHERE: &str = "The server keeps this file at another address, which the app does not open.";
+
+/// A file on its way. It holds its place at the gate until it is dropped, and is logged then.
+pub struct Incoming {
+    response: reqwest::Response,
+    gate: Arc<Gate>,
+    _pass: Pass,
+    started: Instant,
+    received: u64,
+    result: &'static str,
+}
+
+impl Incoming {
+    pub fn total(&self) -> Option<u64> {
+        self.response.content_length()
+    }
+
+    pub async fn chunk(&mut self) -> Result<Option<impl AsRef<[u8]> + use<>>, Miss> {
+        match self.response.chunk().await {
+            Ok(Some(c)) => {
+                self.received += c.len() as u64;
+                Ok(Some(c))
+            }
+            Ok(None) => {
+                self.end("200", Outcome::Fine);
+                Ok(None)
+            }
+            Err(e) => {
+                let (word, outcome, why) = no_file(&e);
+                self.end(word, outcome);
+                Err(Miss::Later(why.into()))
+            }
+        }
+    }
+
+    /// We don't want the rest. The server did nothing wrong.
+    pub fn refuse(&mut self, word: &'static str, why: &str) -> Miss {
+        self.end(word, Outcome::Fine);
+        Miss::Refused(why.into())
+    }
+
+    fn end(&mut self, word: &'static str, outcome: Outcome) {
+        if self.result.is_empty() {
+            self.result = word;
+            self.gate.report(outcome);
+        }
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let result = if self.result.is_empty() { "dropped" } else { self.result };
+        self.gate.note(Call::File.path(), result, self.started.elapsed(), self.received as usize);
+    }
+}
+
+fn no_file(e: &reqwest::Error) -> (&'static str, Outcome, &'static str) {
+    if e.is_connect() {
+        ("unreachable", Outcome::Unreachable, "The server can't be reached.")
+    } else if e.is_timeout() {
+        ("timeout", Outcome::ServerTrouble, "The server stopped sending, so the app gave up.")
+    } else {
+        ("broken", Outcome::ServerTrouble, "The connection was lost before the whole file had arrived.")
+    }
+}
+
 pub struct Lists {
     pub subscriptions: Vec<Subscription>,
     pub removed: Vec<String>,
@@ -65,43 +172,94 @@ pub struct Lists {
 #[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
+    /// For files: no limit on the whole time, only on silence, and no compression, so the size is known.
+    files: reqwest::Client,
+    /// For sending files: no limit of its own, `media` watches that bytes move.
+    uploads: reqwest::Client,
     pub gate: Arc<Gate>,
 }
 
 impl Api {
     pub fn new(gate: Arc<Gate>) -> Self {
-        let http = reqwest::Client::builder()
+        let client = || reqwest::Client::builder()
             .user_agent(concat!("RocketOxide/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none()) // never follow the server to another address
             .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build().expect("valid settings");
-        Self { http, gate }
+            .connect_timeout(Duration::from_secs(10));
+        let http = client().timeout(Duration::from_secs(20)).build().expect("valid settings");
+        let files = client().read_timeout(Duration::from_secs(30)).no_gzip().build().expect("valid settings");
+        let uploads = client().build().expect("valid settings");
+        Self { http, files, uploads, gate }
+    }
+
+    /// Asks for one file. `limit` is for the whole transfer. The login goes in the headers, never in the address.
+    pub async fn file(&self, s: &Session, path: &str, who: Who, limit: Option<Duration>, on_sent: impl FnOnce()) -> Result<Incoming, Miss> {
+        let url = file_url(&s.server, path).ok_or_else(|| Miss::Refused("That is not a file on this server.".into()))?;
+        let pass = self.gate.enter(Call::File, who).await.map_err(Miss::Later)?;
+        on_sent();
+        let mut request = self.files.get(url).header("X-Auth-Token", &s.token).header("X-User-Id", &s.uid);
+        if let Some(limit) = limit {
+            request = request.timeout(limit);
+        }
+        let started = Instant::now();
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let (word, outcome, why) = no_file(&e);
+                self.gate.note(Call::File.path(), word, started.elapsed(), 0);
+                self.gate.report(outcome);
+                return Err(Miss::Later(why.into()));
+            }
+        };
+        let status = response.status().as_u16();
+        let packed = response.headers().get("content-encoding").is_some_and(|v| v != "identity");
+        if status == 200 && !packed {
+            return Ok(Incoming { response, gate: self.gate.clone(), _pass: pass, started, received: 0, result: "" });
+        }
+        self.gate.note(Call::File.path(), &status.to_string(), started.elapsed(), 0);
+        if status == 429 {
+            let asked = response.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+            self.gate.report(Outcome::TooMany(asked.map(Duration::from_secs)));
+            return Err(Miss::Later(Error::TooMany.to_string()));
+        }
+        if status >= 500 {
+            self.gate.report(Outcome::ServerTrouble);
+            return Err(Miss::Later(Error::Server(format!("HTTP {status}")).to_string()));
+        }
+        self.gate.report(Outcome::Fine);
+        Err(Miss::Refused(match status {
+            200 => "The server packed this file in a way the app does not read.".into(),
+            300..=399 => ELSEWHERE.into(),
+            401 | 403 => "The server does not let you have this file.".into(),
+            404 => "The server no longer has this file.".into(),
+            _ => format!("The server said no (HTTP {status})."),
+        }))
     }
 
     async fn send(&self, server: &str, auth: Option<&Session>, call: Call, who: Who, query: &[(&str, String)], body: Option<Value>, on_sent: impl FnOnce()) -> Result<Value, Error> {
-        let mut url = check_server(server)?.join(&format!("/api/v1/{}", call.path())).map_err(|_| Error::Rejected("Invalid address.".into()))?;
+        let mut url = address(server, call, &[])?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
         let _pass = self.gate.enter(call, who).await.map_err(Error::Stopped)?;
         on_sent();
-        let mut request = if call.is_post() { self.http.post(url) } else { self.http.get(url) };
-        if let Some(s) = auth {
-            request = request.header("X-Auth-Token", &s.token).header("X-User-Id", &s.uid);
-        }
+        let mut request = signed(if call.is_post() { self.http.post(url) } else { self.http.get(url) }, auth);
         if let Some(b) = body {
             request = request.json(&b);
         }
         let started = Instant::now();
-        let reply = match request.send().await {
-            Ok(r) => {
-                let (status, headers) = (r.status().as_u16(), r.headers().clone());
-                r.bytes().await.map(|b| (status, headers, b))
-            }
-            Err(e) => Err(e),
-        };
+        self.answer(call, auth.is_some(), started, read(request).await)
+    }
+
+    /// A request that got no answer.
+    fn lost(&self, call: Call, started: Instant, word: &str, outcome: Outcome, error: Error) -> Error {
+        self.gate.note(call.path(), word, started.elapsed(), 0);
+        self.gate.report(outcome);
+        error
+    }
+
+    /// What the server's answer means, or the lack of one. The log and the gate learn of it here.
+    fn answer(&self, call: Call, signed_in: bool, started: Instant, reply: reqwest::Result<Reply>) -> Result<Value, Error> {
         let (status, headers, bytes) = match reply {
             Ok(r) => r,
             Err(e) => {
@@ -109,9 +267,7 @@ impl Api {
                 let (outcome, error, word) = if e.is_connect() { (Outcome::Unreachable, Error::Unreachable, "unreachable") }
                     else if e.is_timeout() { (Outcome::ServerTrouble, Error::Server("no answer".into()), "timeout") }
                     else { (Outcome::ServerTrouble, Error::Server("broken answer".into()), "broken") };
-                self.gate.note(call.path(), word, started.elapsed(), 0);
-                self.gate.report(outcome);
-                return Err(error);
+                return Err(self.lost(call, started, word, outcome, error));
             }
         };
         self.gate.note(call.path(), &status.to_string(), started.elapsed(), bytes.len());
@@ -132,12 +288,59 @@ impl Api {
         match (status, json) {
             (200, Some(j)) => Ok(j),
             _ if reason.contains("totp-required") => Err(Error::CodeNeeded),
-            (401, _) if auth.is_some() => Err(Error::LoggedOut),
+            (401, _) if signed_in => Err(Error::LoggedOut),
             (401, _) => Err(Error::Rejected("Wrong username or password.".into())),
             (200, None) => Err(Error::Rejected("That address does not answer like a Rocket.Chat server.".into())),
             _ if reason.is_empty() => Err(Error::Rejected(format!("The server said no (HTTP {status})."))),
             _ => Err(Error::Rejected(reason)),
         }
+    }
+
+    /// Step one of sending a file: its bytes. `moved` counts those taken from the file, out of `total`,
+    /// and `report` hears of it at most every [`REPORT_EVERY`]. Returns the id the server gave the file.
+    pub(crate) async fn media(&self, s: &Session, rid: &str, part: multipart::Part, moved: &AtomicU64, total: u64, _pass: Pass, mut report: impl FnMut(u64)) -> Result<String, Error> {
+        let call = Call::Media;
+        let url = address(&s.server, call, &[rid])?;
+        let request = signed(self.uploads.post(url), Some(s)).multipart(multipart::Form::new().part("file", part));
+        let started = Instant::now();
+        let reply = read(request);
+        tokio::pin!(reply);
+        // The first look comes a while after the caller's own report of the start.
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + REPORT_EVERY, REPORT_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (mut seen, mut since) = (0, Instant::now());
+        let answer = loop {
+            tokio::select! {
+                reply = &mut reply => break self.answer(call, true, started, reply)?,
+                _ = tick.tick() => {
+                    let sent = moved.load(Ordering::Relaxed);
+                    if sent != seen {
+                        (seen, since) = (sent, Instant::now());
+                        report(sent);
+                    }
+                    if since.elapsed() > if sent == total { UPLOAD_ANSWER } else { UPLOAD_SILENCE } {
+                        return Err(self.lost(call, started, "timeout", Outcome::ServerTrouble, Error::Server("no answer".into())));
+                    }
+                }
+            }
+        };
+        answer["file"]["_id"].as_str().map(str::to_owned).ok_or_else(|| Error::Rejected("The server's answer was incomplete.".into()))
+    }
+
+    /// Step two: the message that shows the file. `on_sent` is called when it can no longer be taken back.
+    pub(crate) async fn confirm(&self, s: &Session, rid: &str, file: &str, text: &str, thread: Option<&str>, on_sent: impl FnOnce()) -> Result<Option<Message>, Error> {
+        let call = Call::MediaConfirm;
+        let url = address(&s.server, call, &[rid, file])?;
+        let mut body = json!({ "msg": text });
+        if let Some(thread) = thread {
+            body["tmid"] = json!(thread);
+        }
+        let _pass = self.gate.enter(call, Who::User).await.map_err(Error::Stopped)?;
+        on_sent();
+        let request = signed(self.http.post(url), Some(s)).json(&body).timeout(UPLOAD_ANSWER);
+        let started = Instant::now();
+        let answer = self.answer(call, true, started, read(request).await)?;
+        Ok(Message::parse(&answer["message"]))
     }
 
     pub async fn login(&self, server: &str, user: &str, password: &str, code: Option<&str>) -> Result<Session, Error> {
@@ -180,15 +383,16 @@ impl Api {
     }
 
     /// Everyone who is not offline.
-    pub async fn presence(&self, s: &Session) -> Result<Vec<(String, Status)>, Error> {
+    pub async fn presence(&self, s: &Session) -> Result<Vec<(Person, Status)>, Error> {
         let r = self.send(&s.server, Some(s), Call::Presence, Who::User, &[], None, || ()).await?;
         Ok(r["users"].as_array().into_iter().flatten()
-            .filter_map(|u| Some((u["_id"].as_str()?.to_owned(), Status::from_name(u["status"].as_str()?)))).collect())
+            .filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str()?)))).collect())
     }
 
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.
     pub async fn history(&self, s: &Session, rid: &str, kind: RoomKind, before: Option<i64>, who: Who, on_sent: impl FnOnce()) -> Result<Vec<Message>, Error> {
-        let mut query = vec![("roomId", rid.to_owned()), ("count", PAGE.to_string())];
+        // Without being asked, the server leaves replies in threads out, and the app would take them for deleted.
+        let mut query = vec![("roomId", rid.to_owned()), ("count", PAGE.to_string()), ("showThreadMessages", "true".into())];
         if let Some(ts) = before {
             query.push(("latest", to_iso(ts)));
             query.push(("inclusive", "true".into()));
@@ -196,6 +400,59 @@ impl Api {
         let r = self.send(&s.server, Some(s), history_call(kind), who, &query, None, on_sent).await?;
         Ok(r["messages"].as_array().into_iter().flatten().filter_map(Message::parse).collect())
     }
+}
+
+impl Api {
+    /// A thread's newest answers, whether these are all of them, and with `first` also the message it started from.
+    pub async fn thread(&self, s: &Session, id: &str, first: bool) -> Result<(Vec<Message>, bool), Error> {
+        let query = [("tmid", id.to_owned()), ("count", PAGE.to_string()), ("sort", r#"{"ts":-1}"#.into())];
+        let r = self.send(&s.server, Some(s), Call::Thread, Who::User, &query, None, || ()).await?;
+        let mut all: Vec<Message> = r["messages"].as_array().into_iter().flatten().filter_map(Message::parse).collect();
+        let complete = all.len() < PAGE;
+        if first {
+            let r = self.send(&s.server, Some(s), Call::Message, Who::User, &[("msgId", id.to_owned())], None, || ()).await?;
+            all.extend(Message::parse(&r["message"]));
+        }
+        Ok((all, complete))
+    }
+
+    pub async fn rules(&self, s: &Session) -> Result<Rules, Error> {
+        let query = [("_id", Rules::NAMES.join(",")), ("count", "20".into())];
+        self.send(&s.server, Some(s), Call::Settings, Who::Background, &query, None, || ()).await.map(|r| Rules::parse(&r["settings"]))
+    }
+
+    pub async fn react(&self, s: &Session, id: &str, emoji: &str, on: bool) -> Result<(), Error> {
+        let body = json!({ "messageId": id, "emoji": emoji, "shouldReact": on });
+        self.send(&s.server, Some(s), Call::React, Who::User, &[], Some(body), || ()).await.map(|_| ())
+    }
+
+    pub async fn delete(&self, s: &Session, rid: &str, id: &str) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Delete, Who::User, &[], Some(json!({ "roomId": rid, "msgId": id })), || ()).await.map(|_| ())
+    }
+}
+
+/// The address of a call, with what names the chat or file after it.
+fn address(server: &str, call: Call, names: &[&str]) -> Result<Url, Error> {
+    let invalid = || Error::Rejected("Invalid address.".into());
+    let mut url = check_server(server)?.join(&format!("/api/v1/{}", call.path())).map_err(|_| invalid())?;
+    url.path_segments_mut().map_err(|()| invalid())?.extend(names);
+    Ok(url)
+}
+
+fn signed(request: RequestBuilder, auth: Option<&Session>) -> RequestBuilder {
+    match auth {
+        Some(s) => request.header("X-Auth-Token", &s.token).header("X-User-Id", &s.uid),
+        None => request,
+    }
+}
+
+type Reply = (u16, HeaderMap, Vec<u8>);
+
+/// Sends a request and waits for all of the answer.
+async fn read(request: RequestBuilder) -> reqwest::Result<Reply> {
+    let response = request.send().await?;
+    let (status, headers) = (response.status().as_u16(), response.headers().clone());
+    Ok((status, headers, response.bytes().await?.to_vec()))
 }
 
 pub fn history_call(kind: RoomKind) -> Call {
@@ -217,6 +474,24 @@ mod tests {
         }
         for no in ["chat.example.com", "https://chat.example.com", "http://localhost.example.com", "http://localhost@example.com", "ftp://localhost", "file:///c:/", ""] {
             assert!(check_server(no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn only_files_of_our_own_server_are_asked_for() {
+        let server = "http://localhost:3000";
+        let url = |p: &str| file_url(server, p).map(String::from);
+        assert_eq!(url("/file-upload/abc/menu%20one.png").unwrap(), "http://localhost:3000/file-upload/abc/menu%20one.png");
+        assert_eq!(url("/file-upload/abc/Καλημέρα 50%25.png?download&rc_token=x#y").unwrap(), "http://localhost:3000/file-upload/abc/%CE%9A%CE%B1%CE%BB%CE%B7%CE%BC%CE%AD%CF%81%CE%B1%2050%25.png");
+        assert!(url("http://localhost:3000/file-upload/abc/x").is_some());
+        for no in [
+            "", "/", "/api/v1/users.list", "file-upload-not/abc", "/file-upload", "/file-uploads/abc/x",
+            "//other.host/file-upload/abc/x", "http://other.host/file-upload/abc/x", "https://localhost:3000/file-upload/abc/x", "http://localhost:3001/file-upload/abc/x",
+            "http://127.0.0.1:3000/file-upload/abc/x", "http://someone@localhost:3000/file-upload/abc/x", "file:///file-upload/abc/x",
+            "/file-upload/../api/v1/users.list", "/file-upload/abc/../../api/v1/me", "/file-upload/%2e%2e/api/v1/me", "/file-upload/.%2E/api", "/file-upload/abc%2f..%2f..%2fapi",
+            "/file-upload/%252e%252e/api", "/file-upload\\..\\api", "\\\\other.host\\file-upload\\x", "/file-upload/abc/%5c..", "/file-upload/.\t./api", " //other.host/file-upload/a/b",
+        ] {
+            assert_eq!(url(no), None, "{no:?}");
         }
     }
 

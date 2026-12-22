@@ -1,5 +1,5 @@
 //! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
-use rocketoxide_core::{engine::{self, Command, Config, Event}, store::Store};
+use rocketoxide_core::{engine::{self, Command, Config, Event}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
 use serde_json::{Value, json};
 use std::io::BufRead;
 use std::time::Instant;
@@ -26,11 +26,25 @@ fn main() {
                 Event::Rooms => json!({"e": "rooms"}),
                 Event::Messages(rid) => json!({"e": "messages", "rid": rid}),
                 Event::Notification(n) => json!({"e": "notification", "rid": n.rid, "title": n.title, "text": n.text}),
+                Event::People => json!({"e": "people"}),
+                Event::Direct(rid) => json!({"e": "direct", "rid": rid}),
                 Event::Refused(why) => json!({"e": "refused", "why": why}),
                 Event::Statuses(l) => json!({"e": "statuses", "n": l.len(), "first": format!("{:?}", l.first())}),
                 Event::Loading { rid, wait } => json!({"e": "loading", "rid": rid, "wait": wait.as_millis() as u64}),
                 Event::Loaded { rid, error } => json!({"e": "loaded", "rid": rid, "error": error}),
                 Event::Progress { done, total } => json!({"e": "progress", "done": done, "total": total}),
+                Event::Picture { id, error } => json!({"e": "picture", "id": id, "error": error}),
+                Event::Download { path, state } => match state {
+                    File::Running { received, total } => json!({"e": "download", "path": path, "received": received, "total": total}),
+                    File::Done(file) => json!({"e": "downloaded", "path": path, "file": file}),
+                    File::Failed(why) => json!({"e": "download-failed", "path": path, "why": why}),
+                },
+                Event::Upload { key, rid, state } => match state {
+                    Sending::Waiting => json!({"e": "upload-waiting", "key": key, "rid": rid}),
+                    Sending::Running { sent, total } => json!({"e": "upload", "key": key, "rid": rid, "sent": sent, "total": total}),
+                    Sending::Done => json!({"e": "uploaded", "key": key, "rid": rid}),
+                    Sending::Failed(why) => json!({"e": "upload-failed", "key": key, "rid": rid, "why": why}),
+                },
             });
         }
     });
@@ -43,12 +57,61 @@ fn main() {
             "login" => engine.send(Command::Login { server: var("RO_SERVER"), user: var("RO_USER"), password: if rest.is_empty() { var("RO_PASS") } else { rest.into() }, code: None }),
             "open" => engine.send(Command::Open(rid())),
             "older" => if let Some(rid) = rid() { engine.send(Command::Older(rid)) },
+            // Paths hold no spaces, as the server sends them.
+            "pictures" => engine.send(Command::Pictures(rest.split_whitespace().map(|p| Wanted { id: file_id(p).unwrap_or_default(), path: p.into() }).collect())),
+            // download <folder>|<path>|<name>
+            "download" => {
+                let mut part = rest.splitn(3, '|');
+                let mut next = || part.next().unwrap_or_default().to_owned();
+                let (folder, path, name) = (next(), next(), next());
+                engine.send(Command::Download { path, name, folder: folder.into() });
+            }
+            // upload <key>|<chat>|<thread>|<name>|<path>|<text>. "paste:" before the path sends its bytes, as from the clipboard.
+            "upload" => {
+                let mut part = rest.splitn(6, '|');
+                let mut next = || part.next().unwrap_or_default().to_owned();
+                let (key, chat, thread, name, path, text) = (next(), next(), next(), next(), next(), next());
+                let rid = store.rooms().unwrap().into_iter().find(|r| r.name == chat).unwrap().rid;
+                let source = match path.strip_prefix("paste:") {
+                    Some(path) => Source::Bytes(std::fs::read(path).unwrap()),
+                    None => Source::Path(path.into()),
+                };
+                engine.send(Command::Upload { key: key.parse().unwrap(), rid, thread: Some(thread).filter(|t| !t.is_empty()), text: text.replace("\\n", "\n"), file: Attachment { name, source } });
+            }
+            "cancel" => engine.send(Command::CancelUpload(rest.parse().unwrap())),
             "resume" => engine.send(Command::Resume),
             "logout" => engine.send(Command::Logout),
             "say" => {
                 let (name, body) = rest.split_once(' ').unwrap();
                 let rid = store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid;
-                engine.send(Command::Send { rid, body: body.replace("\\n", "\n") });
+                engine.send(Command::Send { rid, body: body.replace("\\n", "\n"), thread: None, quote: None });
+            }
+            // <chat> <id> <text>, where the id is what is answered or quoted.
+            "reply" | "quote" => {
+                let mut part = rest.splitn(3, ' ');
+                let mut next = || part.next().unwrap_or_default().to_owned();
+                let (name, id, body) = (next(), Some(next()), next());
+                let rid = store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid;
+                engine.send(if word == "reply" { Command::Send { rid, body, thread: id, quote: None } } else { Command::Send { rid, body, thread: None, quote: id } });
+            }
+            "edit" => {
+                let (id, body) = rest.split_once(' ').unwrap();
+                engine.send(Command::Edit { id: id.into(), body: body.into() });
+            }
+            "delete" => engine.send(Command::Delete(rest.into())),
+            // react <id> <emoji> on|off
+            "react" => {
+                let part: Vec<&str> = rest.split(' ').collect();
+                engine.send(Command::React { id: part[0].into(), emoji: part[1].into(), on: part[2] == "on" });
+            }
+            "find-people" => engine.send(Command::FindPeople(rest.into())),
+            "people" => say(json!({"e": "known", "list": store.people(rest, 8).unwrap().iter().map(|p| &p.username).collect::<Vec<_>>()})),
+            "direct" => engine.send(Command::Direct(rest.into())),
+            "thread" => engine.send(Command::Thread(Some(rest.into()).filter(|r: &String| !r.is_empty()))),
+            "message" => {
+                let m = store.message(rest).unwrap();
+                say(json!({"e": "message", "id": rest, "body": m.as_ref().map(|m| &m.body), "edited": m.as_ref().map(|m| m.edited), "thread": m.as_ref().map(|m| &m.thread), "extra": m.as_ref().map(|m| &m.extra),
+                    "answers": store.thread(rest).unwrap().iter().map(|m| &m.id).collect::<Vec<_>>()}));
             }
             "retry" => engine.send(Command::Retry(rest.into())),
             "discard" => engine.send(Command::Discard(rest.into())),

@@ -1,6 +1,6 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly]
-const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js');
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files threads uploads]
+const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
 const exe = process.argv[2], sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
@@ -13,7 +13,7 @@ const start = async (who, port, extra = {}) => {
   const p = await proxy({ port }), data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-test-')), events = [], waiting = new Set();
   const c = spawn(exe, [], { env: { ...process.env, RO_DATA: data, RO_SERVER: `http://127.0.0.1:${port}`, RO_USER: env.TESTER_USERNAME, RO_PASS: env.TESTER_PASS, ...extra }, stdio: ['pipe', 'pipe', 'inherit'] });
   let rest = ''; c.stdout.on('data', d => { rest += d; const l = rest.split('\n'); rest = l.pop(); for (const x of l) { const e = JSON.parse(x); e.t = Date.now(); events.push(e); waiting.forEach(w => w(e)); } });
-  const s = { p, events, send: x => c.stdin.write(x + '\n'), check: (...a) => check(who, ...a),
+  const s = { p, events, data, send: x => c.stdin.write(x + '\n'), check: (...a) => check(who, ...a),
     wait: (f, ms = 10_000, since = 0) => new Promise(r => { const test = typeof f === 'string' ? e => e.e === f : f, old = events.find(e => e.t >= since && test(e)); if (old) return r(old); const w = e => test(e) && done(e), done = e => { clearTimeout(k); waiting.delete(w); r(e); }, k = setTimeout(() => done(null), ms); waiting.add(w); }),
     ask: async (x, e) => { const t = Date.now(); c.stdin.write(x + '\n'); return (await s.wait(e, 5000, t)) || {}; },
     end: async () => { c.stdin.end(); await sleep(300); c.kill(); p.close(); const log = fs.readFileSync(path.join(data, 'requests.log'), 'utf8'); const many = s.p.log.filter(e => e.status === 429 && e.mode === 'ok').map(e => e.path); s.check('server never said "too many"', !many.length, many.join(', ')); s.check('request log holds no password or token', !log.includes(env.TESTER_PASS) && !/token/i.test(log)); fs.rmSync(data, { recursive: true, force: true }); } };
@@ -23,7 +23,11 @@ const start = async (who, port, extra = {}) => {
 let tester; const chats = async () => (await get(tester ??= await login(env.TESTER_USERNAME, env.TESTER_PASS), 'subscriptions.get')).update.length;
 const until = async (f, ms = 6000) => { const t = Date.now(); while (Date.now() - t < ms) { const v = await f(); if (v) return v; await sleep(150); } return null; };
 
+// A channel with only the test user in it, so that nobody else gets pop-ups.
+const quiet = async (bot, name) => { const { channel } = await api(bot, 'channels.create', { name: `${name}-${Date.now()}`, members: [env.TESTER_USERNAME] }); await api(bot, 'chat.postMessage', { roomId: channel._id, text: 'first' }); return { name: channel.name, id: channel._id, end: () => api(bot, 'channels.delete', { roomId: channel._id }) }; };
+
 const normal = async (bot, admin) => {
+  const room = await quiet(bot, 'normal');
   const s = await start('normal', 3211), stamp = Date.now(), t0 = Date.now();
   s.send('login not-the-password'); const bad = await s.wait('logged-out', 8000, t0 + 1) && await s.wait(e => e.e === 'logged-out' && e.reason);
   await sleep(2500); s.check('wrong password is refused and not retried', /Wrong username or password/.test(bad?.reason) && s.p.count(0, e => e.path === 'login') === 1, bad?.reason);
@@ -34,10 +38,10 @@ const normal = async (bot, admin) => {
   const ms = await open('general-chat-team'), big = await s.ask('last general-chat-team', 'last'); s.check('open a chat that is not stored yet', big.n === 100 && big.sorted, `${big.n} messages in ${ms} ms`);
   s.send('older general-chat-team'); const big2 = await until(async () => { const l = await s.ask('last general-chat-team', 'last'); return l.n > 100 && l; }, 65_000) || big; s.check('scrolling back joins on without a gap or repeat', big2.n === 199 || big2.n === 200, `${big2.n} messages`);
   // Live, while another chat is open.
-  await open('billing-help'); const m = await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `live zebra${stamp}` });
-  const seen = await until(async () => (await s.ask('last billing-help', 'last')).bodies?.[0] === `live zebra${stamp}`); s.check('live message is stored', seen); s.check('and can be searched at once', (await s.ask(`search zebra${stamp}`, 'found')).n === 1);
+  await open(room.name); const m = await api(bot, 'chat.postMessage', { roomId: room.id, text: `live zebra${stamp}` });
+  const seen = await until(async () => (await s.ask('last ' + room.name, 'last')).bodies?.[0] === `live zebra${stamp}`); s.check('live message is stored', seen); s.check('and can be searched at once', (await s.ask(`search zebra${stamp}`, 'found')).n === 1);
   await api(bot, 'chat.update', { roomId: m.message.rid, msgId: m.message._id, text: `edited yak${stamp}` });
-  s.check('edit replaces the text', await until(async () => (await s.ask('last billing-help', 'last')).bodies?.[0] === `edited yak${stamp}`) && (await s.ask(`search zebra${stamp}`, 'found')).n === 0);
+  s.check('edit replaces the text', await until(async () => (await s.ask('last ' + room.name, 'last')).bodies?.[0] === `edited yak${stamp}`) && (await s.ask(`search zebra${stamp}`, 'found')).n === 0);
   await sleep(2500); await api(admin, 'chat.delete', { roomId: m.message.rid, msgId: m.message._id }); s.check('deleted message disappears', await until(async () => (await s.ask(`search yak${stamp}`, 'found')).n === 0));
   const lone = await api(admin, 'channels.create', { name: 'not-joined-' + stamp }); await api(admin, 'chat.postMessage', { roomId: lone.channel._id, text: `walrus${stamp}` }); await sleep(800);
   s.check('channels I never joined are ignored', (await s.ask(`search walrus${stamp}`, 'found')).n === 0); await api(admin, 'channels.delete', { roomId: lone.channel._id });
@@ -47,7 +51,7 @@ const normal = async (bot, admin) => {
   const h = Date.now(); for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help']) { s.send('open ' + n); await sleep(40); }
   await sleep(Math.max(0, 62_000 - (Date.now() - t))); const per = {}; for (const e of s.p.log.filter(e => e.path !== 'websocket')) { const n = s.p.log.filter(x => x.path === e.path && x.t >= e.t && x.t < e.t + 59_500).length; per[e.path] = Math.max(per[e.path] || 0, n); }
   s.check('never more than 5 a minute per call', Object.values(per).every(n => n <= 5), JSON.stringify(per)); s.check('one live connection', s.p.count(0, e => e.path === 'websocket') === 1);
-  const end = await s.ask('state', 'state'); s.check('history fills in by itself', end.covered >= 6, `${end.covered} chats after a minute`); await s.end();
+  const end = await s.ask('state', 'state'); s.check('history fills in by itself', end.covered >= 6, `${end.covered} chats after a minute`); await s.end(); await room.end();
 };
 const trouble = async (mode, port) => {
   const s = await start(mode, port); s.send('login'); await s.wait('logged-in'); s.p.set(mode); const t = Date.now(); const stop = await s.wait('stopped', 60_000);
@@ -60,11 +64,11 @@ const limited = async () => {
   s.check('"too many requests" silences everything', s.p.count(q) === 0, `${had} request${had === 1 ? '' : 's'} refused, then none for 50 s, though the server asked for only 10 s`); s.check('then continues alone', await until(async () => (await s.ask('last incidents-team', 'last')).n >= 100, 20_000)); await s.end();
 };
 const outage = async bot => {
-  const s = await start('down', 3214), stamp = Date.now(); s.send('login'); await s.wait('online'); s.send('open billing-help'); await until(async () => (await s.ask('last billing-help', 'last')).n >= 100); const doomed = await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `doomed otter${stamp}` });
-  s.check('message before the outage is there', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 1)); const t = Date.now(); s.p.set('down'); s.check('notices at once', await s.wait('offline', 3000, t)); await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `missed heron${stamp}` }); await api(bot, 'chat.delete', { roomId: doomed.message.rid, msgId: doomed.message._id });
+  const room = await quiet(bot, 'outage'), s = await start('down', 3214), stamp = Date.now(); s.send('login'); await s.wait('online'); s.send('open billing-help'); await until(async () => (await s.ask('last billing-help', 'last')).n >= 100); s.send('open ' + room.name); await until(async () => (await s.ask('last ' + room.name, 'last')).n > 1); const doomed = await api(bot, 'chat.postMessage', { roomId: room.id, text: `doomed otter${stamp}` });
+  s.check('message before the outage is there', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 1)); const t = Date.now(); s.p.set('down'); s.check('notices at once', await s.wait('offline', 3000, t)); await api(bot, 'chat.postMessage', { roomId: room.id, text: `missed heron${stamp}` }); await api(bot, 'chat.delete', { roomId: doomed.message.rid, msgId: doomed.message._id });
   s.check('stored chats still open while offline', (await s.ask('last billing-help', 'last')).n >= 100); await sleep(25_000); const tries = s.p.log.filter(e => e.t > t && e.path === 'refused').map(e => ((e.t - t) / 1000).toFixed(1)); s.check('tries less and less often', tries.length >= 2 && tries.length <= 5, `at ${tries.join(', ')} s`);
   s.p.set('ok'); s.check('reconnects alone', await s.wait('online', 40_000, Date.now())); s.check('fetches what was missed', await until(async () => (await s.ask(`search heron${stamp}`, 'found')).n === 1, 10_000)); s.check('removes what was deleted meanwhile', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 0, 10_000));
-  s.p.set('down'); const l = Date.now(); s.send('logout'); s.check('logging out while offline says the server was not told', await s.wait(e => e.e === 'logged-out' && /could not be told/.test(e.reason), 20_000, l)); s.check('and still deletes the messages', (await s.ask(`search heron${stamp}`, 'found')).n === 0); await s.end();
+  s.p.set('down'); const l = Date.now(); s.send('logout'); s.check('logging out while offline says the server was not told', await s.wait(e => e.e === 'logged-out' && /could not be told/.test(e.reason), 20_000, l)); s.check('and still deletes the messages', (await s.ask(`search heron${stamp}`, 'found')).n === 0); await s.end(); await room.end();
 };
 // What the user changes: messages sent, and chats marked as read or unread.
 const get = async (a, ep) => { const r = await fetch(`http://127.0.0.1:3000/api/v1/${ep}`, { headers: { ...elsewhere(), 'X-Auth-Token': a.t, 'X-User-Id': a.u } }); if (!r.ok) throw new Error(`${ep.split('?')[0]}: HTTP ${r.status}`); return r.json(); };
@@ -93,10 +97,205 @@ const readonly = async (bot, me) => {
   const s = await start('readonly', 3220, { RO_READ_ONLY: '1' }), stamp = Date.now(), dm = (await api(bot, 'im.create', { username: env.TESTER_USERNAME })).room; s.send('login'); await s.wait('online'); await sleep(500); s.send('open general-chat-team'); s.send(`say general-chat-team never ${stamp}`); s.send('read bree.ashford'); await sleep(3000);
   const l = (await get(bot, 'channels.history?roomName=general-chat-team&count=20')).messages; s.check('read-only sends nothing and marks nothing', !l.some(m => m.msg.includes('never ' + stamp)) && (await s.ask('marks bree.ashford', 'marks')).unread > 0 && !(await s.ask('outbox general-chat-team', 'outbox')).list.length); await s.end();
 };
+const threads = async (bot, me, admin) => {
+  const room = await quiet(bot, 'threads'), post = async (text, extra = {}) => (await api(bot, 'chat.postMessage', { roomId: room.id, text, ...extra })).message._id;
+  const s = await start('threads', 3232);
+  try {
+    const old = await post('an old question'), early = await post('early answer', { tmid: old }), doomed = await post('an answer that goes away', { tmid: old });
+    for (let i = 0; i < 110; i += 10) await Promise.all([...Array(10).keys()].map(j => post(`filler ${i + j}`)));
+    const late = await post('late answer', { tmid: old }), first = await post('a new question'), answer = await post('an answer', { tmid: first });
+    const local = async id => { let m; do m = await s.ask('message ' + id, 'message'); while (m.id !== id); return m; }, remote = async id => (await get(bot, 'chat.getMessage?msgId=' + id).catch(() => ({}))).message, mine = async body => (await s.ask('last ' + room.name, 'last')).ids[(await s.ask('last ' + room.name, 'last')).bodies.indexOf(body)];
+    // Before the server can have answered, which takes 135 ms.
+    const soon = async f => { const t = Date.now(); while (Date.now() - t < 100) { if (await f()) return `${Date.now() - t} ms`; await sleep(5); } }, refused = since => s.wait('refused', 8000, since), asks = p => s.p.count(0, e => e.path === p);
+    s.send('login'); await s.wait('online'); s.send('open ' + room.name); await until(async () => (await local(answer)).body); await sleep(4500);
+    s.check('answers in threads stay after the chat was compared with the server', (await local(answer)).thread === first && (await local(first)).extra?.replies?.[0] === 1);
+
+    s.check('an old thread is not stored yet', !(await local(old)).body && (await local(old)).answers.join() === late); const n = (await s.ask('last ' + room.name, 'last')).n;
+    await api(bot, 'chat.delete', { roomId: room.id, msgId: doomed }); s.send('thread ' + old); await until(async () => (await local(old)).body);
+    s.check('opening it fetches its first message and all answers', (await local(old)).answers.join() === [early, late].join()); s.check('without making a hole in the chat', (await s.ask('last ' + room.name, 'last')).n === n);
+    s.send('thread'); s.send('thread ' + old); await sleep(1000); s.check('opening it again asks for nothing', asks('chat.getThreadMessages') === 1 && asks('chat.getMessage') === 1); s.check('the settings are asked for once', asks('settings.public') === 1);
+
+    s.send(`reply ${room.name} ${first} my answer`); const replied = await until(() => mine('my answer')); s.check('an answer lands in its thread', (await remote(replied))?.tmid === first && await until(async () => (await local(first)).extra.replies?.[0] === 2));
+    s.send(`quote ${room.name} ${first} about this`); const quoting = await until(() => mine('about this')), q = await remote(quoting);
+    s.check('a quote reaches the server as one', q?.attachments?.[0]?.message_link?.endsWith('?msg=' + first) && q.attachments[0].text === 'a new question'); s.check('and shows without its link here', (await local(quoting)).extra?.cards?.[0]?.quoted === first);
+
+    let t = Date.now(); s.send(`react ${first} :tada: on`); const own = async (id, on) => JSON.stringify((await local(id)).extra?.reactions ?? []).includes(env.TESTER_USERNAME) === on; const quick = await soon(() => own(first, true));
+    s.check('a reaction shows at once', quick, quick); s.check('and reaches the server', await until(async () => (await remote(first))?.reactions?.[':tada:']?.usernames?.includes(env.TESTER_USERNAME)));
+    s.send(`react ${first} :tada: off`); s.check('and can be taken back', await until(async () => !(await remote(first)).reactions && await own(first, false)));
+    t = Date.now(); s.send(`react ${first} :no-such-emoji: on`); const no = await refused(t); s.check('a refused reaction disappears again', no && await own(first, false), no?.why);
+
+    s.send(`edit ${quoting} about that`); s.check('an edit shows at once', await soon(async () => (await local(quoting)).body === 'about that')); const edited = await until(async () => { const m = await remote(quoting); return m?.editedAt && m; });
+    s.check('and reaches the server with its quote', edited?.msg.endsWith('about that') && edited.attachments?.[0]?.text === 'a new question' && await until(async () => { const m = await local(quoting); return m.body === 'about that' && m.extra.cards[0]?.quoted === first; }));
+    t = Date.now(); s.send(`edit ${first} not mine`); const e = await refused(t); s.check('an edit of someone else\'s message is undone', e && (await local(first)).body === 'a new question' && (await remote(first)).msg === 'a new question', e?.why);
+    s.send('delete ' + quoting); s.check('deleting works here at once and on the server', await soon(async () => !(await local(quoting)).body) && await until(async () => !(await remote(quoting))) && !(await local(quoting)).body);
+    t = Date.now(); s.send('delete ' + first); const d = await refused(t); s.check('and is undone when it is not allowed', d && (await local(first)).body === 'a new question', d?.why);
+
+    const stranger = 'stranger' + Date.now(), { user } = await api(admin, 'users.create', { username: stranger, name: 'Xanthippe Example', email: stranger + '@example.com', password: 'x' + Math.random(), verified: true });
+    try {
+      s.check('someone new is not known here', !(await s.ask('people xanth', 'known')).list.includes(stranger)); s.send('find-people xanth'); await s.wait('people');
+      s.check('but found on the server', (await s.ask('people xanth', 'known')).list.includes(stranger)); s.send('direct ' + stranger); const chat = await s.wait('direct');
+      s.check('and a direct chat with them can be started', chat && await until(async () => { const m = await s.ask('marks ' + stranger, 'marks').catch(() => null); return m; }));
+      t = Date.now(); s.send('direct nobody-at-all' + Date.now()); const none = await refused(t); s.check('a chat with nobody is refused', none, none?.why);
+    } finally { await api(admin, 'users.delete', { userId: user._id }); }
+
+    await post('one more answer', { tmid: first }); const sub = async () => (await get(me, 'subscriptions.getOne?roomId=' + room.id)).subscription; await until(async () => (await sub()).tunread?.length);
+    s.send('read ' + room.name); s.check('reading a chat also reads its threads', await until(async () => { const x = await sub(); return !x.alert && !x.tunread?.length; }));
+    s.p.set('down'); await s.wait('offline', 5000, Date.now() - 1000); t = Date.now(); s.send(`react ${first} :tada: on`); s.check('nothing changes while offline', await refused(t) && await own(first, false));
+  } finally { await s.end(); await room.end(); }
+};
+// Pictures and downloads. Two runs one after the other, because one minute allows only 20 files.
+const files = async (bot, admin) => {
+  const stamp = Date.now(), made = [];
+  const channel = async (a, name, members) => { const id = (await api(a, 'channels.create', { name: `${name}-${stamp}`, members })).channel._id; made.push([a, id]); return id; };
+  try {
+    const rid = await channel(bot, 'files', [env.TESTER_USERNAME]), secret = await channel(admin, 'files-secret', []);
+    const put = async (a, room, name, type, bytes) => { const x = (await samples.upload(a, room, name, type, bytes)).attachments[0]; return { thumb: x.image_url, path: x.title_link, bytes }; };
+    const pics = []; for (let i = 0; i < 30; i += 5) pics.push(...await Promise.all([0, 1, 2, 3, 4].map(j => put(bot, rid, `picture ${i + j}.png`, 'image/png', samples.png(500, 380, i + j)))));
+    const big = await put(bot, rid, 'big file.bin', 'application/octet-stream', require('crypto').randomBytes(3_000_000));
+    const fake = await put(bot, rid, 'not really.png', 'text/plain', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'));
+    const hidden = await put(admin, secret, 'hidden.png', 'image/png', samples.png(600, 400, 7));
+    const thumbs = pics.map(p => p.thumb ?? p.path), id = p => p.split('/')[2];
+    const asked = (s, p, since = 0) => s.p.count(since, e => e.path === p), fileAsks = (s, since = 0) => s.p.log.filter(e => e.t >= since && e.path.startsWith('/file-upload/'));
+    const stored = (s, p) => path.join(s.data, 'pictures', id(p)), atOnce = list => Math.max(0, ...list.map(e => list.filter(x => x.t <= e.t && !(x.done <= e.t)).length));
+    const pictured = (s, p, since = 0, ms = 10_000) => s.wait(e => e.e === 'picture' && e.id === id(p), ms, since);
+    const download = (s, folder, p, name, since = Date.now()) => { s.send(`download ${folder}|${p}|${name}`); return s.wait(e => (e.e === 'downloaded' || e.e === 'download-failed') && e.path === p, 20_000, since); };
+    const folder = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-downloads-'));
+    const done = async s => { const log = fs.readFileSync(path.join(s.data, 'requests.log'), 'utf8'); s.check('the log names no file', /Z file 200 \d+ms [1-9]\d*B/.test(log) && !/file-upload|hidden|\.png|\.bin|big file/.test(log)); await s.end(); };
+
+    // ---- first run: pictures, the limits, two downloads and logging out
+    let s = await start('files', 3231); s.send('login'); await s.wait('online');
+    let t = Date.now(); s.send('pictures ' + thumbs.slice(0, 12).join(' ')); s.send('pictures ' + thumbs.slice(12, 16).join(' '));
+    for (const p of thumbs.slice(12, 16)) await pictured(s, p, t);
+    await sleep(700); const dropped = thumbs.slice(0, 12).filter(p => asked(s, p)).length;
+    s.check('a list replaced at once drops what was not asked for', dropped <= 2 && thumbs.slice(12, 16).every(p => asked(s, p) === 1), `${dropped} of the 12 dropped ones were already on their way`);
+    const same = async p => Buffer.from(await (await fetch('http://127.0.0.1:3000' + p, { headers: { 'X-Auth-Token': me.t, 'X-User-Id': me.u } })).arrayBuffer()).equals(fs.readFileSync(stored(s, p)));
+    const me = await login(env.TESTER_USERNAME, env.TESTER_PASS);
+    s.check('pictures arrive as the thumbnails on the server', pics[0].thumb && (await Promise.all(thumbs.slice(12, 16).map(same))).every(Boolean));
+    const before = fileAsks(s).length; t = Date.now(); s.send('pictures ' + thumbs.slice(12, 16).join(' ')); await sleep(1000); s.check('a stored picture is not asked for again', fileAsks(s).length === before && !s.events.some(e => e.e === 'picture' && e.t >= t));
+    s.send('pictures ' + thumbs.join(' ')); await until(() => fileAsks(s).length >= 18, 20_000); await sleep(3000);
+    s.check('pictures stop at 18 in a minute', fileAsks(s).length === 18, `${fileAsks(s).length} asked for`);
+    const out = folder(); t = Date.now(); const first = await download(s, out, big.path, 'big file.bin'), pause = await sleep(20), second = await download(s, out, big.path, 'big file.bin', Date.now());
+    s.check('and leave room for a download', first?.e === 'downloaded' && second?.e === 'downloaded', first && `after ${first.t - t} ms`);
+    s.check('a download equals the original', first?.file && fs.readFileSync(first.file).equals(big.bytes));
+    s.check('and is marked as from the internet', first?.file && fs.readFileSync(first.file + ':Zone.Identifier', 'utf8') === '[ZoneTransfer]\r\nZoneId=3\r\n');
+    s.check('the second one gets (2)', path.basename(second?.file ?? '') === 'big file (2).bin' && fs.readdirSync(out).length === 2, fs.readdirSync(out).join(', '));
+    await sleep(500); const all = fileAsks(s); s.check('never more than 2 files at once or 20 a minute', atOnce(all) === 2 && all.length === 20, `${atOnce(all)} at once, ${all.length} in the minute`);
+    t = Date.now(); s.send('logout'); await s.wait('logged-out', 10_000, t); s.check('logging out deletes the pictures', fs.readdirSync(path.join(s.data, 'pictures')).length === 0);
+    await done(s); fs.rmSync(out, { recursive: true, force: true });
+
+    // ---- second run: refusals, a slow and a cut download, server errors
+    s = await start('files', 3231); s.send('login'); await s.wait('online');
+    const twice = async (p, why) => { const t = Date.now(); s.send('pictures ' + p); const e = await pictured(s, p, t); s.send('pictures'); s.send('pictures ' + p); await sleep(600); return { ok: why.test(e?.error) && asked(s, p) === 1 && !fs.existsSync(stored(s, p)), detail: e?.error }; };
+    let r = await twice(hidden.path, /does not let you/); s.check('a file of a chat I am not in is refused, and not asked for again', r.ok, r.detail);
+    r = await twice(fake.path, /not a picture/); s.check('what is not a picture is not kept', r.ok, r.detail);
+    s.p.shape = ({ a }) => { a.writeHead(302, { location: 'http://other.invalid/x' }); a.end(); return true; };
+    r = await twice(thumbs[0], /another address/); s.check('a redirect is not followed', r.ok, r.detail);
+    s.p.shape = ({ a, body }) => { a.writeHead(200, { 'content-length': 11_000_000 }); a.write(body); return true; };
+    r = await twice(thumbs[1], /too large/); s.check('a too large picture is given up on', r.ok, r.detail);
+    s.p.shape = null; const to = folder();
+    let n = fileAsks(s).length, e = await download(s, to, '/file-upload/../api/v1/me', 'x'); s.check('an address outside the files is never asked for', e?.e === 'download-failed' && fileAsks(s).length === n && !asked(s, 'me'), e?.why);
+    // 400 KB a second, so a little over 7 seconds.
+    s.p.shape = ({ a, body, headers }) => { a.writeHead(200, headers); let at = 0; const k = setInterval(() => { a.write(body.subarray(at, at += 40_000)); if (at >= body.length) { clearInterval(k); a.end(); } }, 100); a.on('close', () => clearInterval(k)); return true; };
+    t = Date.now(); const slow = download(s, to, big.path, 'CON', t); await s.wait(x => x.e === 'download' && x.received > 0, 10_000, t);
+    const o = Date.now(); s.send('open support-help'); const opened = await until(async () => (await s.ask('last support-help', 'last')).n > 1, 8000);
+    s.check('opening a chat stays quick during a slow download', opened && !s.events.some(x => x.e === 'downloaded'), `${Date.now() - o} ms`);
+    e = await slow; const told = s.events.filter(x => x.e === 'download' && x.t >= t && x.received > 0);
+    s.check('progress is told at most 5 times a second', told.length > 5 && told.length <= (e.t - t) / 200 + 1 && told.at(-1).total === big.bytes.length, `${told.length} times in ${((e.t - t) / 1000).toFixed(1)} s`);
+    s.check('a reserved name is changed', path.basename(e?.file ?? '') === '_CON' && fs.readFileSync(e.file).equals(big.bytes), path.basename(e?.file ?? e?.why));
+    s.p.shape = ({ a, body, headers }) => { a.writeHead(200, headers); a.write(body.subarray(0, body.length >> 1)); setTimeout(() => a.socket.destroy(), 500); return true; };
+    const cut = folder(); e = await download(s, cut, big.path, 'cut.bin'); s.check('a cut connection reports a failure and leaves nothing', e?.e === 'download-failed' && /connection was lost/.test(e.why) && fs.readdirSync(cut).length === 0, e?.why);
+    s.p.shape = null; await sleep(300);
+    s.p.set('error'); t = Date.now(); s.send('pictures ' + thumbs.slice(2, 8).join(' ')); const stop = await s.wait('stopped', 20_000, t); await sleep(500);
+    n = s.p.count(t, x => x.status === 503); s.check('server errors stop the files', stop && n <= 4, `after ${n} requests`);
+    const q = Date.now(); e = await download(s, to, big.path, 'later.bin'); await sleep(2000); s.check('and then nothing is asked, downloads included', e?.e === 'download-failed' && s.p.count(q, x => x.path !== 'websocket') === 0, e?.why);
+    s.p.set('ok'); await done(s); for (const d of [to, cut]) fs.rmSync(d, { recursive: true, force: true });
+  } finally {
+    for (const [a, roomId] of made) await api(a, 'channels.delete', { roomId }).catch(() => {});
+  }
+};
+// Sending files. One app after another, because one minute allows only 5 per app.
+const uploads = async (bot, admin) => {
+  const crypto = require('crypto'), room = await quiet(bot, 'uploads'), made = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-uploads-')), me = await login(env.TESTER_USERNAME, env.TESTER_PASS);
+  const write = (name, bytes) => { const file = path.join(made, name); fs.writeFileSync(file, bytes); return file; };
+  const small = write('small.bin', crypto.randomBytes(200_000)), large = write('large.bin', crypto.randomBytes(16_000_000)), greek = write('greek.txt', 'Καλημέρα'), picture = write('picture.png', samples.png(900, 600, 3));
+  const onServer = async () => (await get(bot, `channels.history?roomId=${room.id}&count=100&showThreadMessages=true`)).messages.filter(m => !m.t).reverse();
+  const posted = async text => (await onServer()).find(m => m.msg === text);
+  const bytes = async m => Buffer.from(await (await fetch('http://127.0.0.1:3000' + encodeURI(m.attachments[0].title_link), { headers: { 'X-Auth-Token': me.t, 'X-User-Id': me.u, ...elsewhere() } })).arrayBuffer());
+  let key = 0, names = [];
+  const send = (s, file, { text = '', thread = '', name = path.basename(file) } = {}) => { const k = ++key; names.push(name, path.basename(file)); s.send(`upload ${k}|${room.name}|${thread}|${name}|${file}|${text}`); return k; };
+  const end = (s, k, ms = 20_000) => s.wait(e => (e.e === 'uploaded' || e.e === 'upload-failed') && e.key === k, ms);
+  const started = (s, k) => s.wait(e => e.e === 'upload' && e.key === k && e.sent > 0, 10_000);
+  const asked = (s, since = 0) => s.p.count(since, e => e.path.startsWith('rooms.media'));
+  const ready = async (who, extra) => { const s = await start(who, 3233, extra); s.send('login'); await s.wait('online'); s.send('open ' + room.name); await until(async () => (await s.ask('last ' + room.name, 'last')).n > 0); await until(() => s.p.log.some(x => x.path === 'settings.public' && x.done)); await sleep(200); return s; };
+  const done = async s => {
+    const log = fs.readFileSync(path.join(s.data, 'requests.log'), 'utf8'); s.check('the log names no file, text or id', !names.some(n => log.includes(n)) && !/Καλημέρα|with its text|rooms\.media\S*\//.test(log) && !log.includes(room.id));
+    s.check('every upload ends exactly once', [...new Set(s.events.filter(e => e.key).map(e => e.key))].every(k => s.events.filter(e => e.key === k && (e.e === 'uploaded' || e.e === 'upload-failed')).length === 1));
+    await s.end();
+  };
+  let s;
+  try {
+    // ---- what arrives
+    s = await ready('uploads');
+    let k = send(s, small, { text: 'with its text\\nand a second line' }), e = await end(s, k), m = await posted('with its text\nand a second line');
+    s.check('a file arrives byte for byte, with its text', e?.e === 'uploaded' && m && (await bytes(m)).equals(fs.readFileSync(small)), e?.why);
+    s.check('and shows here without waiting', m && (await s.ask('message ' + m._id, 'message')).body === m.msg);
+    s.check('with its size told in advance', s.p.log.find(x => x.path.startsWith('rooms.media/'))?.length > 200_000);
+    const first = (await onServer())[0]; k = send(s, greek, { thread: first._id, name: 'Τιμοκατάλογος "νέος" 2026.txt' }); e = await end(s, k);
+    m = (await onServer()).find(x => x.tmid === first._id);
+    s.check('a file goes into a thread, without a text', e?.e === 'uploaded' && m?.msg === '', e?.why);
+    s.check('a Greek name arrives intact, without its quotes', m?.file?.name === 'Τιμοκατάλογος _νέος_ 2026.txt' && m.file.type === 'text/plain', m?.file?.name);
+    k = send(s, 'paste:' + picture, { name: 'pasted.png' }); e = await end(s, k); m = (await onServer()).at(-1);
+    s.check('a pasted picture arrives and gets a thumbnail', e?.e === 'uploaded' && m?.attachments?.[0]?.image_url !== m?.attachments?.[0]?.title_link && (await bytes(m)).equals(fs.readFileSync(picture)), m?.attachments?.[0]?.image_url);
+    // 2.5 MB a second, so about 6 seconds.
+    s.p.throttle = 2_500_000; let t = Date.now(); k = send(s, large, { text: 'slowly' }); const next = send(s, small, { text: 'after the slow one' }); await started(s, k);
+    const o = Date.now(); s.send('open support-help'); const opened = await until(async () => (await s.ask('last support-help', 'last')).n > 1, 8000);
+    s.check('opening a chat stays quick during a slow upload', opened && !s.events.some(x => x.e === 'uploaded' && x.key === k), `${Date.now() - o} ms`);
+    e = await end(s, k); const told = s.events.filter(x => x.e === 'upload' && x.key === k);
+    s.check('progress is told at most 5 times a second, up to the total', e?.e === 'uploaded' && told.length >= 3 && told.length <= (e.t - t) / 200 + 1 && told.at(-1).sent === 16_000_000 && told.every((x, i) => !i || x.sent >= told[i - 1].sent), `${told.length} times in ${((e.t - t) / 1000).toFixed(1)} s`);
+    s.p.throttle = 0; const second = await end(s, next); s.check('the next one waits its turn', second?.e === 'uploaded' && s.events.find(x => x.e === 'upload' && x.key === next)?.t >= e.t && (await onServer()).slice(-2).map(x => x.msg).join() === 'slowly,after the slow one');
+    await done(s);
+
+    // ---- what is refused, cancelled or cut off
+    s = await ready('uploads');
+    t = Date.now(); const too = write('too large.bin', ''); fs.truncateSync(too, 104_857_601);
+    for (const [what, file, why] of [['a too large file', too, /larger than the server allows \(100 MB\)/], ['an empty file', write('empty.txt', ''), /empty/], ['a folder', made, /ordinary files/], ['NUL', 'NUL', /ordinary files/], ['a missing file', path.join(made, 'not there'), /could not be opened/]]) {
+      e = await end(s, send(s, file, { name: 'refused.bin' }), 3000); s.check(`${what} is refused`, why.test(e?.why), e?.why);
+    }
+    s.check('all without a request', asked(s) === 0, `${asked(s)} requests`);
+    let n = (await onServer()).length; s.p.throttle = 1_000_000; k = send(s, large, { text: 'cancelled one' }); const waiting = send(s, small, { text: 'never sent' }), after = send(s, small, { text: 'after the cancel' });
+    await started(s, k); s.send('cancel ' + waiting); t = Date.now(); s.send('cancel ' + k); e = await end(s, k, 3000); const w = await end(s, waiting, 3000);
+    s.check('cancel stops a running and a waiting upload', e?.why === 'Cancelled.' && w?.why === 'Cancelled.' && e.t - t < 1000);
+    s.p.throttle = 0; e = await end(s, after); await sleep(500); s.check('and the next one still goes out', e?.e === 'uploaded' && (await onServer()).length === n + 1 && await posted('after the cancel'), e?.why);
+    s.p.cut = 1_000_000; n = (await onServer()).length; e = await end(s, send(s, large, { text: 'cut off' })); await sleep(1500);
+    s.check('a cut connection fails and nothing is posted', e?.e === 'upload-failed' && /was not sent/.test(e.why) && (await onServer()).length === n, e?.why);
+    s.p.cut = 0;
+    // Only the live connection goes. The file has its own.
+    s.p.throttle = 2_000_000; k = send(s, large, { text: 'the live connection dropped' }); const queued = send(s, small, { text: 'was waiting' }); await started(s, k); t = Date.now(); s.p.dropLive();
+    e = await end(s, queued, 3000); s.check('a waiting upload fails when the live connection drops', /connection was lost/.test(e?.why), e?.why);
+    e = await end(s, k); s.check('the running one still arrives', e?.e === 'uploaded' && await posted('the live connection dropped') && !await posted('was waiting'), e?.why);
+    await s.wait('online', 20_000, t); await done(s);
+
+    // ---- logging out, read-only, too many requests and server errors
+    s = await ready('uploads'); s.p.throttle = 1_000_000; n = (await onServer()).length; k = send(s, large, { text: 'logged out' }); const behind = send(s, small); await started(s, k); s.send('logout');
+    e = await end(s, k, 5000); const b = await end(s, behind, 5000); s.check('logging out stops all uploads', /logged out.*was not sent/.test(e?.why) && /logged out/.test(b?.why), e?.why);
+    s.p.throttle = 0; await sleep(1000); s.check('and nothing is posted', (await onServer()).length === n); await done(s);
+    // The second step gets no answer. By then the message may be there, so it can't be called back.
+    s = await ready('uploads'); s.p.hold = '/api/v1/rooms.mediaConfirm/'; k = send(s, small); await until(() => s.p.count(0, x => x.path.startsWith('rooms.mediaConfirm')));
+    s.send('cancel ' + k); await sleep(500); s.check('too late to cancel once the message is asked for', !s.events.some(x => x.key === k && x.e !== 'upload' && x.e !== 'upload-waiting'));
+    s.send('logout'); e = await end(s, k, 5000); s.check('logging out then says it may have been sent', /may or may not have been sent/.test(e?.why), e?.why); s.p.hold = null; await done(s);
+    s = await ready('uploads', { RO_READ_ONLY: '1' }); e = await end(s, send(s, small), 3000); await sleep(500); s.check('read-only sends nothing', /read-only/.test(e?.why) && asked(s) === 0, e?.why); await done(s);
+    s = await ready('uploads'); s.p.set('limit'); e = await end(s, send(s, small)); s.check('"too many requests" is said, and not tried again', /slow down.*was not sent/.test(e?.why) && asked(s) === 1, e?.why); s.p.set('ok'); await done(s);
+    s = await ready('uploads');
+    // An answer to an earlier request would start the count of errors again.
+    await until(() => s.p.log.every(x => x.path === 'websocket' || x.done)); await sleep(1000); s.p.set('error'); t = Date.now(); const all = [1, 2, 3, 4].map(() => send(s, small)), ends = await Promise.all(all.map(x => end(s, x, 30_000)));
+    s.check('server errors stop everything', ends.every(x => x?.e === 'upload-failed') && await s.wait('stopped', 2000, t) && asked(s, t) <= 3, `${asked(s, t)} requests, then: ${ends.at(-1)?.why}`);
+    const q = Date.now(); e = await end(s, send(s, small), 3000); await sleep(1000); s.check('and then nothing more is sent', e?.e === 'upload-failed' && s.p.count(q, x => x.path !== 'websocket') === 0, e?.why); s.p.set('ok'); await done(s);
+  } finally { await room.end(); fs.rmSync(made, { recursive: true, force: true }); }
+};
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

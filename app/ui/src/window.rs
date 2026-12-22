@@ -1,8 +1,11 @@
 //! The one window: login, chat list, messages, writing and search.
 
+use crate::content::{self, Tools};
+use crate::files::{self, Files, Look};
 use crate::format::{short, snippet};
-use crate::popups;
-use crate::rows::{self, Act, OnAct, Row};
+use crate::icons::icon;
+use crate::popups::{self, Show};
+use crate::rows::{self, Act, OnAct, Place, Row};
 use crate::taskbar;
 use crate::themes;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
@@ -10,13 +13,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
 use rocketoxide_core::engine::{Command, Event, Handle};
-use rocketoxide_core::model::{Message, Notification, RoomKind, Status};
+use rocketoxide_core::files::{Attachment, Progress, Wanted};
+use rocketoxide_core::markup::Target;
+use rocketoxide_core::model::{File, Message, Notification, Person, RoomKind, Status};
 use rocketoxide_core::store::{Hit, Room, Store, fold};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::ops::Range;
@@ -25,6 +31,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
+
+mod picker;
+mod sending;
+mod thread;
+mod writing;
 
 actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread]);
 
@@ -39,6 +50,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
         KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
     ]);
+    cx.bind_keys(writing::keys());
 }
 
 /// Messages put on screen when a chat opens. More are added while scrolling back.
@@ -49,6 +61,8 @@ const EVERYTHING: usize = 1_000_000;
 /// A chat counts as read after it has been in view this long, so that passing by doesn't mark it.
 const LOOKED_AT: Duration = Duration::from_secs(1);
 const NOTICE: Duration = Duration::from_secs(8);
+/// Pictures that are in view for less than this are not asked for.
+const PASSING: Duration = Duration::from_millis(200);
 
 pub struct Problem(pub SharedString);
 
@@ -73,6 +87,8 @@ enum Item {
 enum Found {
     Title(SharedString),
     Chat(Room),
+    /// Someone the user has no direct chat with yet.
+    Person(Person),
     Message { hit: Box<Hit>, line: SharedString, marks: Vec<Range<usize>>, about: SharedString, time: SharedString },
 }
 
@@ -130,6 +146,31 @@ pub struct ChatWindow {
     loading: Option<Instant>,
     error: Option<SharedString>,
 
+    thread: Option<thread::Thread>,
+    picker: Option<picker::Picker>,
+    /// The message the next one will quote.
+    quoting: Option<Message>,
+    /// The message being changed, and in which message box.
+    editing: Option<(Message, Place)>,
+    /// The user is asked whether to really delete it.
+    deleting: Option<Message>,
+    names: Option<writing::Names>,
+    /// Files that go with the next message, under the id of its chat or thread.
+    attached: HashMap<String, Vec<Attachment>>,
+    uploads: Vec<sending::Upload>,
+    last_upload: u32,
+    /// The short wait before the server is asked for people.
+    finding: Option<Task<()>>,
+    /// A direct chat that was just started, and opens as soon as it is stored.
+    expected: Option<String>,
+    files: Rc<RefCell<Files>>,
+    pictures: Entity<files::Kept>,
+    /// The pictures last asked for, and the short wait before that, so that scrolling past doesn't ask.
+    asked: Vec<Wanted>,
+    asking: Option<Task<()>>,
+    /// A picture shown large, over everything else.
+    viewing: Option<File>,
+
     search: Entity<InputState>,
     search_store: Arc<Mutex<Store>>,
     search_serial: Arc<AtomicU64>,
@@ -153,6 +194,7 @@ pub struct ChatWindow {
     kept: Option<(String, bool)>,
     /// Chats with a pop-up that may still be on screen.
     popped: HashSet<String>,
+    pop_up_limit: popups::Limit,
     count: i64,
     window: AnyWindowHandle,
 
@@ -164,7 +206,7 @@ pub struct ChatWindow {
 }
 
 impl ChatWindow {
-    pub fn new(engine: Handle, events: UnboundedReceiver<Event>, store: Store, search_store: Store, read_only: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(engine: Handle, events: UnboundedReceiver<Event>, store: Store, search_store: Store, files: Files, read_only: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let server = store.meta("server").ok().flatten().unwrap_or_else(|| "http://localhost:3000".into());
         let user = store.meta("username").ok().flatten().unwrap_or_default();
         let login = Login {
@@ -182,18 +224,24 @@ impl ChatWindow {
             let this = this.clone();
             handle.update(cx, |_, window, cx| {
                 window.activate_window();
-                this.update(cx, |this, cx| if this.session.is_some() { this.open_chat(answer.tag.to_string(), None, window, cx) }).ok();
+                this.update(cx, |this, cx| if this.session.is_some() && answer.tag != popups::MANY { this.open_chat(answer.tag.to_string(), None, window, cx) }).ok();
             }).ok();
         });
         let mut subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, e: &InputEvent, window, cx| match e {
-                InputEvent::Change => this.keep_draft(cx),
+                InputEvent::Change => {
+                    this.keep_draft(cx);
+                    this.look_for_name(Place::Chat, cx);
+                }
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 _ => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if pretend_active().is_none() {
                     this.active = window.is_window_active();
+                    if this.active {
+                        this.remove_pop_up(popups::MANY, cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -217,9 +265,10 @@ impl ChatWindow {
             engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
+            thread: None, picker: None, quoting: None, editing: None, deleting: None, names: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
-            active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -293,12 +342,22 @@ impl ChatWindow {
                 self.drafts.clear();
                 self.unsaved.clear();
                 self.popped.clear();
+                self.files.borrow_mut().forget();
+                self.pictures.update(cx, |p, cx| p.clear(cx));
+                (self.viewing, self.thread, self.picker, self.quoting) = (None, None, None, None);
+                (self.editing, self.deleting, self.names, self.finding, self.expected) = (None, None, None, None, None);
+                self.attached.clear();
+                self.uploads.clear();
                 clear_pop_ups(cx);
                 self.take_keyboard(cx);
                 self.statuses.clear();
             }
             Event::Connecting => self.connection = Connection::Connecting,
-            Event::Online => self.connection = Connection::Online,
+            Event::Online => {
+                self.connection = Connection::Online;
+                self.files.borrow_mut().try_again();
+                self.asked.clear();
+            }
             Event::Offline { retry_in } => {
                 self.connection = Connection::Offline { until: Instant::now() + retry_in };
                 self.loading = None;
@@ -307,14 +366,33 @@ impl ChatWindow {
                 self.connection = Connection::Stopped(why.into());
                 self.loading = None;
             }
-            Event::Rooms => self.load_rooms(cx),
+            Event::Rooms => {
+                self.load_rooms(cx);
+                self.open_expected(cx);
+            }
+            Event::People => self.more_people(cx),
+            Event::Upload { key, state, .. } => self.upload_changed(key, state),
+            Event::Direct(rid) => {
+                self.expected = Some(rid);
+                self.open_expected(cx);
+            }
             Event::Messages(rid) => if self.open.as_ref() == Some(&rid) {
                 self.asked_older = false;
                 self.reload(cx);
+                self.reload_thread(&rid, cx);
             },
             Event::Statuses(list) => self.statuses.extend(list),
             Event::Notification(n) => self.pop_up(n, cx),
-            Event::Refused(why) => self.notice = Some((why.into(), Instant::now() + NOTICE)),
+            Event::Picture { id, error } => self.files.borrow_mut().arrived(id, error),
+            Event::Download { path, state } => {
+                match &state {
+                    Progress::Running { .. } => {}
+                    Progress::Done(file) => self.say(format!("Saved {} in {}", file.file_name().unwrap_or_default().to_string_lossy(), file.parent().and_then(|f| f.file_name()).unwrap_or_default().to_string_lossy())),
+                    Progress::Failed(why) => self.say(format!("Not downloaded. {why}")),
+                }
+                self.files.borrow_mut().downloads.insert(path, state);
+            }
+            Event::Refused(why) => self.say(why),
             Event::Loading { rid, wait } => if self.open.as_ref() == Some(&rid) {
                 self.loading = Some(Instant::now() + wait);
             },
@@ -374,6 +452,18 @@ impl ChatWindow {
         }
         self.group();
         self.show_count(cx);
+    }
+
+    /// Opens the direct chat the user asked for, once it is in the list.
+    fn open_expected(&mut self, cx: &mut Context<Self>) {
+        let Some(rid) = self.expected.take_if(|rid| self.rooms.iter().any(|r| &r.rid == rid)) else { return };
+        let (window, this) = (self.window, cx.weak_entity());
+        cx.defer(move |cx| {
+            window.update(cx, |_, window, cx| this.update(cx, |this, cx| {
+                this.open_chat(rid, None, window, cx);
+                this.show_in_list();
+            }).ok()).ok();
+        });
     }
 
     fn is_unread(&self, r: &Room) -> bool {
@@ -448,7 +538,7 @@ impl ChatWindow {
         (self.asked_older, self.no_older, self.loading, self.error) = (false, false, None, None);
         self.rows = Rc::new(self.lines(&rid));
         let database = started.elapsed();
-        let target = self.marked.as_ref().and_then(|id| self.rows.iter().position(|r| matches!(r, Row::Message { id: i, .. } if i == id)));
+        let target = self.marked.as_ref().and_then(|id| self.rows.iter().position(|r| matches!(r, Row::Message { id: i, .. } | Row::Reply { id: i, .. } if i == id)));
         let count = self.rows.len();
         self.scroller.update(cx, |s, cx| {
             s.reset(count, cx);
@@ -458,6 +548,8 @@ impl ChatWindow {
         });
         self.held = None;
         if self.open.as_ref() != Some(&rid) {
+            self.close_thread();
+            (self.quoting, self.editing, self.names, self.expected) = (None, None, None, None);
             self.save_drafts();
             self.engine.send(Command::Open(Some(rid.clone())));
             if let Some(room) = self.rooms.iter().find(|r| r.rid == rid) {
@@ -492,8 +584,8 @@ impl ChatWindow {
 
     fn lines(&self, rid: &str) -> Vec<Row> {
         let coverage = self.store.room(rid).ok().flatten().and_then(|r| r.coverage);
-        let outbox = if self.at_latest { self.store.outbox(rid).unwrap_or_default() } else { vec![] };
-        rows::build(&self.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox)
+        let outbox = if self.at_latest { self.store.outbox(rid).unwrap_or_default().into_iter().filter(|o| o.thread.is_none()).collect() } else { vec![] };
+        rows::build(&self.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox, Place::Chat)
     }
 
     fn show(&mut self, rid: &str, cx: &mut Context<Self>) {
@@ -545,11 +637,19 @@ impl ChatWindow {
     // ---- writing, reading and pop-ups
 
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        if self.is_editing(Place::Chat) {
+            return;
+        }
         let Some(rid) = self.open.clone() else { return };
         let text = self.composer.read(cx).value().to_string();
-        if self.drafts.get(&rid).map_or("", String::as_str) != text {
-            self.unsaved.insert(rid.clone());
-            if text.is_empty() { self.drafts.remove(&rid) } else { self.drafts.insert(rid, text) };
+        self.keep_text(rid, text);
+    }
+
+    /// Unfinished text, kept under the id of its chat or thread.
+    fn keep_text(&mut self, id: String, text: String) {
+        if self.drafts.get(&id).map_or("", String::as_str) != text {
+            self.unsaved.insert(id.clone());
+            if text.is_empty() { self.drafts.remove(&id) } else { self.drafts.insert(id, text) };
         }
     }
 
@@ -561,16 +661,27 @@ impl ChatWindow {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_editing(Place::Chat) {
+            return self.save_edit(window, cx);
+        }
         let Some(rid) = self.open.clone().filter(|_| !self.read_only) else { return };
         let body = self.composer.read(cx).value().to_string();
-        if body.trim().is_empty() {
-            return;
-        }
-        if is_command(&body) {
-            self.notice = Some(("Commands that start with / don't work here yet. Put a space first to send it as text.".into(), Instant::now() + NOTICE));
+        let (empty, files) = (body.trim().is_empty(), self.has_files(&rid));
+        if empty && files && self.quoting.is_some() {
+            self.say("Write something to go with the quote.".into());
             return cx.notify();
         }
-        self.engine.send(Command::Send { rid: rid.clone(), body });
+        if empty && !files || self.refuse_command(&body, cx) {
+            return;
+        }
+        // A file can carry text but no quote, so that goes first as a message of its own.
+        let quote = self.quoting.take().map(|m| m.id);
+        if files && quote.is_none() {
+            self.send_files(&rid, None, body);
+        } else {
+            self.engine.send(Command::Send { rid: rid.clone(), body, thread: None, quote });
+            self.send_files(&rid, None, String::new());
+        }
         self.composer.update(cx, |c, cx| c.set_value("", window, cx));
         self.keep_draft(cx);
         if self.at_latest {
@@ -580,8 +691,89 @@ impl ChatWindow {
         }
     }
 
-    fn act(&mut self, act: Act, cx: &mut Context<Self>) {
+    fn refuse_command(&mut self, body: &str, cx: &mut Context<Self>) -> bool {
+        let refused = is_command(body);
+        if refused {
+            self.say("Commands that start with / don't work here yet. Put a space first to send it as text.".into());
+            cx.notify();
+        }
+        refused
+    }
+
+    fn say(&mut self, what: String) {
+        self.notice = Some((what.into(), Instant::now() + NOTICE));
+    }
+
+    /// Asks for the pictures on screen that are not stored yet, the newest first.
+    fn want_pictures(&mut self, mut wanted: Vec<Wanted>, cx: &mut Context<Self>) {
+        wanted.reverse();
+        if wanted == self.asked {
+            return;
+        }
+        self.asked = wanted.clone();
+        self.asking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PASSING).await;
+            this.update(cx, |this, _| this.engine.send(Command::Pictures(wanted))).ok();
+        }));
+    }
+
+    fn follow(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = match target {
+            // Windows opens these, so only what is meant for a browser or a mail program gets there.
+            Target::Link(l) => {
+                let is = |s: &str| l.get(..s.len()).is_some_and(|x| x.eq_ignore_ascii_case(s));
+                if is("mailto:") {
+                    cx.open_url(l.split('?').next().unwrap_or(&l)); // only the address: more could attach files in some programs
+                } else if is("http://") || is("https://") {
+                    cx.open_url(&l);
+                }
+                return;
+            }
+            Target::User(name) => self.rooms.iter().find(|r| r.kind == RoomKind::Direct && r.name == name),
+            Target::Channel(name) => self.rooms.iter().find(|r| r.kind != RoomKind::Direct && r.name == name),
+        };
+        if let Some(rid) = chat.map(|r| r.rid.clone()) {
+            self.open_chat(rid, None, window, cx);
+            self.show_in_list();
+        }
+    }
+
+    fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
+            Act::Open(target) => self.follow(target, window, cx),
+            Act::Jump(id) => match self.store.message(&id).ok().flatten() {
+                Some(m) => {
+                    self.open_chat(m.rid.clone(), Some(&m), window, cx);
+                    if let Some(thread) = m.thread {
+                        self.open_thread(thread, window, cx);
+                    }
+                }
+                None => self.say("That message is not stored on this PC yet.".into()),
+            },
+            Act::Thread(id) => self.open_thread(id.into(), window, cx),
+            Act::Quote(id) => {
+                if self.is_editing(Place::Chat) {
+                    self.stop_editing(window, cx);
+                }
+                self.quoting = self.store.message(&id).ok().flatten();
+                self.focus_chat(window, cx);
+                cx.notify();
+            }
+            Act::Edit(id, place) => self.edit(&id, place, window, cx),
+            Act::Delete(id) => {
+                self.deleting = self.store.message(&id).ok().flatten();
+                self.focus.focus(window, cx);
+                cx.notify();
+            }
+            Act::Pick(id) => self.pick(id.into(), window, cx),
+            Act::React { id, emoji, on } => self.engine.send(Command::React { id: id.into(), emoji, on }),
+            Act::View(file) => {
+                self.viewing = Some(file);
+                self.focus.focus(window, cx);
+                cx.notify();
+            }
+            Act::Download(file) => self.engine.send(Command::Download { path: file.path, name: file.name, folder: files::downloads() }),
+            Act::ShowInFolder(file) => cx.reveal_path(&file),
             Act::Retry(id) => self.engine.send(Command::Retry(id.into())),
             Act::Discard(id) => self.engine.send(Command::Discard(id.into())),
             Act::UnreadFrom(id) => if let Some(rid) = self.open.clone() { self.mark_unread(rid, Some(id.into()), cx) },
@@ -635,6 +827,11 @@ impl ChatWindow {
         if self.active && self.open.as_ref() == Some(&n.rid) {
             return;
         }
+        let n = match self.pop_up_limit.next(Instant::now()) {
+            Show::This => n,
+            Show::Many => Notification { rid: popups::MANY.into(), title: "More new messages".into(), text: "Several chats have new messages.".into() },
+            Show::Nothing => return,
+        };
         // Tests read this file instead of filling the screen with pop-ups.
         if let Some(file) = std::env::var_os("RO_POPUPS") {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
@@ -663,6 +860,7 @@ impl ChatWindow {
             let name = fold(&format!("{} {}", r.display, r.name));
             wanted.split_whitespace().all(|w| name.contains(w))
         }).take(8).cloned().collect();
+        self.ask_for_people(typed.clone(), cx);
         let (store, current) = (self.search_store.clone(), self.search_serial.clone());
         cx.spawn(async move |this, cx| {
             let query = typed.clone();
@@ -685,13 +883,14 @@ impl ChatWindow {
                     found.push(Found::Title("Chats".into()));
                     found.extend(chats.into_iter().map(Found::Chat));
                 }
+                found.extend(this.strangers(&typed));
                 found.push(Found::Title(match hits.len() {
                     0 => "No stored messages match".into(),
                     100.. => "Messages (newest 100)".into(),
                     _ => "Messages".into(),
                 }));
                 found.extend(hits.into_iter().map(|h| {
-                    let (line, marks) = snippet(&h.message.body, &typed);
+                    let (line, marks) = snippet(&h.message.all_text(), &typed);
                     let place = match h.kind { RoomKind::Direct => h.room.clone(), _ => format!("#{}", h.room) };
                     Found::Message { line: line.into(), marks, about: format!("{} in {place}", h.message.sender).into(), time: short(h.message.ts).into(), hit: Box::new(h) }
                 }));
@@ -714,6 +913,21 @@ impl ChatWindow {
     }
 
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewing.take().is_some() {
+            self.focus_chat(window, cx);
+            return cx.notify();
+        }
+        // One thing at a time, the innermost first.
+        if self.names.take().is_some() {
+            return cx.notify();
+        }
+        if self.deleting.is_none() && self.picker.is_none() && self.found.is_none() && self.stop_editing(window, cx) {
+            return;
+        }
+        if self.deleting.take().is_some() || self.picker.take().is_some() || self.found.is_none() && (self.quoting.take().is_some() || self.close_thread()) {
+            self.focus_chat(window, cx);
+            return cx.notify();
+        }
         self.search_serial.fetch_add(1, Ordering::Relaxed);
         self.search.update(cx, |f, cx| f.set_value("", window, cx));
         self.found = None;
@@ -739,6 +953,10 @@ impl ChatWindow {
         let Some(found) = self.found.as_ref().and_then(|f| f.get(self.chosen)) else { return };
         match found {
             Found::Title(_) => {}
+            Found::Person(p) => {
+                self.engine.send(Command::Direct(p.username.clone()));
+                self.close_search(window, cx);
+            }
             Found::Chat(r) => {
                 let rid = r.rid.clone();
                 self.close_search(window, cx);
@@ -811,6 +1029,8 @@ impl ChatWindow {
                 this.open_chosen(window, cx);
             }));
         let row = match f {
+            Found::Person(p) => row.child(div().w(px(14.)).flex_none().text_center().text_color(t.muted_foreground).child("+")).child(v_flex().flex_1().min_w_0()
+                .child(div().truncate().child(p.name.clone())).child(div().text_xs().text_color(t.muted_foreground).truncate().child(p.username.clone()))),
             Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
             Found::Message { line, marks, about, time, .. } => {
                 let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
@@ -862,9 +1082,16 @@ impl ChatWindow {
             })))))
     }
 
+    fn tools(&self, place: Place, cx: &mut Context<Self>) -> Tools {
+        let this = cx.weak_entity();
+        let act: OnAct = Rc::new(move |act, window, cx| { this.update(cx, |this, cx| this.act(act, window, cx)).ok(); });
+        Tools { act, me: self.session.clone().unwrap_or_default(), files: self.files.clone(), pictures: self.pictures.clone(), place }
+    }
+
     fn draw_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tools = self.tools(Place::Chat, cx);
         let t = cx.theme();
-        let (muted, border) = (t.muted_foreground, t.border);
+        let (muted, border, over) = (t.muted_foreground, t.border, t.link.opacity(0.08));
         let Some(room) = self.open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid)) else {
             return div().size_full().flex().items_center().justify_center().text_color(muted).child("Pick a chat on the left, or press Ctrl+K to search.").into_any_element();
         };
@@ -878,25 +1105,44 @@ impl ChatWindow {
             _ => None,
         };
         let (rows, marked) = (self.rows.clone(), self.marked.clone());
-        let this = cx.weak_entity();
-        let act: OnAct = Rc::new(move |act, _, cx| { this.update(cx, |this, cx| this.act(act, cx)).ok(); });
-        v_flex().size_full().min_w_0()
+        v_flex().size_full().min_w_0().drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| this.drop_files(Place::Chat, files, window, cx)))
             .child(h_flex().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(border)
                 .child(self.dot(room, cx)).child(div().font_semibold().truncate().child(room.display.clone()))
                 .child(div().flex_1()).children(note.map(|n| div().text_xs().text_color(muted).child(n))))
             .child(div().flex_1().min_h_0().child(
                 MessageScroller::new("messages", self.scroller.clone(), move |i, _, cx| match rows.get(i) {
-                    Some(row) => rows::draw(row, matches!((row, &marked), (Row::Message { id, .. }, Some(m)) if id == m), &act, cx),
+                    Some(row) => rows::draw(row, matches!((row, &marked), (Row::Message { id, .. } | Row::Reply { id, .. }, Some(m)) if id == m), &tools, cx),
                     None => div().into_any_element(),
                 }).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
             .when(!self.at_latest, |d| d.child(h_flex().flex_none().justify_center().py_1().child(Button::new("newest").small().label("Show newest messages")
                 .on_click(cx.listener(|this, _, window, cx| if let Some(rid) = this.open.clone() { this.open_chat(rid, None, window, cx) })))))
             .child(if self.read_only {
-                div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only. Nothing is sent, and no chat is marked as read.")
+                div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only. Nothing is sent, and no chat is marked as read.").into_any_element()
             } else {
-                div().flex_none().px_5().pt_1().pb_3().child(Textarea::new(&self.composer).accessibility_id("compose").aria_label("Message"))
+                self.draw_compose(Place::Chat, Textarea::new(&self.composer).accessibility_id("compose").aria_label("Message"), cx).into_any_element()
             })
             .into_any_element()
+    }
+
+    fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {
+        let light = hsla(0., 0., 1., 0.85);
+        let mut files = self.files.borrow_mut();
+        let (large, note) = match files.look(&file.path) {
+            Look::Here(p) => (Some(p), None),
+            Look::Coming => (None, Some("Loading…".into())),
+            Look::Failed(why) => (None, Some(why)),
+        };
+        // The small one stands in for it until then.
+        let shown = large.or_else(|| match file.picture.as_ref().map(|p| files.look(&p.path)) { Some(Look::Here(p)) => Some(p), _ => None });
+        let (saved, close) = (file.clone(), cx.listener(|this, _: &ClickEvent, _, cx| { this.viewing = None; cx.notify(); }));
+        v_flex().id("picture-large").test_support().absolute().inset_0().occlude().bg(hsla(0., 0., 0., 0.88)).text_color(light).on_click(close)
+            .child(h_flex().flex_none().h(px(44.)).px_5().gap_3().child(div().font_semibold().truncate().child(file.name.clone()))
+                .children(note.map(|n: SharedString| div().text_xs().child(n))).child(div().flex_1())
+                .child(Button::new("save-picture").small().label("Save to Downloads").on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.act(Act::Download(saved.clone()), window, cx) })))
+                .child(div().text_xs().child("Esc closes")))
+            .child(div().flex_1().min_h_0().p_4().flex().items_center().justify_center()
+                .children(shown.map(|p| img(p).image_cache(&self.pictures).object_fit(ObjectFit::ScaleDown).size_full())))
     }
 
     fn draw_login(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -926,6 +1172,7 @@ impl Render for ChatWindow {
             window.defer(cx, move |_, cx| { this.update(cx, |this, cx| this.load_older(cx)).ok(); });
         }
         self.notice_reading(cx);
+        self.files.borrow_mut().wanted.clear();
         let t = cx.theme();
         h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |f, cx| f.focus(window, cx))))
@@ -936,8 +1183,20 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
             .on_action(cx.listener(|this, _: &MarkUnread, _, cx| if let Some(rid) = this.open.clone() { this.mark_unread(rid, None, cx) }))
             .child(self.draw_side(cx))
-            .child(div().flex_1().h_full().min_w_0().child(self.draw_chat(cx)))
+            .when(self.thread.is_none() || Self::beside(window), |d| d.child(div().flex_1().h_full().min_w_0().child(self.draw_chat(cx))))
+            .children(self.thread.as_ref().map(|t| self.draw_thread(t, window, cx)))
+            .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
+            .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
+            .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .child(self.themes.clone())
+            // By now every picture on screen has been looked for.
+            .child({
+                let (files, this) = (self.files.clone(), cx.weak_entity());
+                canvas(|_, _, _| (), move |_, _, _, cx| {
+                    let wanted = std::mem::take(&mut files.borrow_mut().wanted);
+                    cx.defer(move |cx| { this.update(cx, |this, cx| this.want_pictures(wanted, cx)).ok(); });
+                }).absolute().size_0()
+            })
             // Painted last, so everything else is done by then.
             .children(self.timing.take().map(|mut t| canvas(|_, _, _| (), move |_, _, _, _| {
                 t.work += drawing.elapsed();

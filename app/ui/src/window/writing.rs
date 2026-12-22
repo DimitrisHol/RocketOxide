@@ -1,0 +1,292 @@
+//! Help with writing: changing and deleting one's own messages, and finishing @names.
+
+use super::*;
+use rocketoxide_core::model::Person;
+
+actions!(rocketoxide, [Up, Down, Take]);
+
+pub fn keys() -> [KeyBinding; 4] {
+    let here = Some("Compose > Input");
+    [KeyBinding::new("up", Up, here), KeyBinding::new("down", Down, here), KeyBinding::new("enter", Take, here), KeyBinding::new("tab", Take, here)]
+}
+
+/// A name being typed after an @, and who it could be.
+pub struct Names {
+    place: Place,
+    /// Where the @ and the letters after it are.
+    range: Range<usize>,
+    typed: String,
+    found: Vec<Person>,
+    chosen: usize,
+}
+
+const SHOWN: usize = 6;
+/// The server is asked for more people only after a pause in typing.
+const PAUSE: Duration = Duration::from_millis(400);
+
+/// The @ and the letters after it, if the cursor is at the end of such a name.
+fn name_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    let before = text.get(..cursor)?;
+    let at = before.rfind('@')?;
+    let letters = before[at + 1..].chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let starts = before[..at].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '*' | '_' | '~'));
+    (letters && starts).then_some(at..cursor)
+}
+
+/// Replaces the people in the search results, just before the messages. Returns where the chosen line is now,
+/// because the user may be on the way down the list with the arrow keys.
+fn put_in(found: &mut Vec<Found>, new: Vec<Found>, chosen: usize) -> usize {
+    let title = |f: &Found| matches!(f, Found::Title(_));
+    let end = found.iter().rposition(title).unwrap_or(0);
+    let start = match found.iter().filter(|f| matches!(f, Found::Person(_))).count() { 0 => end, n => end - n - 1 };
+    let name = match found.get(chosen) { Some(Found::Person(p)) => Some(p.username.clone()), _ => None };
+    let added = new.len();
+    found.splice(start..end, new);
+    let now = match name {
+        Some(name) => found.iter().position(|f| matches!(f, Found::Person(p) if p.username == name)).unwrap_or(start),
+        None if chosen >= end => chosen - (end - start) + added,
+        None => chosen,
+    };
+    // A title can't be chosen.
+    if found.get(now).is_some_and(|f| !title(f)) { now } else { found.iter().position(|f| !title(f)).unwrap_or(0) }
+}
+
+impl ChatWindow {
+    fn text_box(&self, place: Place) -> Option<Entity<TextareaState>> {
+        match place {
+            Place::Chat => Some(self.composer.clone()),
+            Place::Thread => self.thread.as_ref().map(|t| t.composer.clone()),
+        }
+    }
+
+    pub(super) fn is_editing(&self, place: Place) -> bool {
+        self.editing.as_ref().is_some_and(|(_, p)| *p == place)
+    }
+
+    pub(super) fn edit(&mut self, id: &str, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(m), Some(input)) = (self.store.message(id).ok().flatten(), self.text_box(place)) else { return };
+        self.stop_editing(window, cx);
+        self.names = None;
+        // Set first, so that this text isn't taken for a new message and kept as one.
+        let body = m.body.clone();
+        self.editing = Some((m, place));
+        input.update(cx, |c, cx| {
+            let end = body.len();
+            c.set_value(body, window, cx);
+            c.set_selected_range(end..end, cx);
+            c.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Puts back what was being written before.
+    pub(super) fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((_, place)) = self.editing.take() else { return false };
+        self.notice = None;
+        let id = match place { Place::Chat => self.open.clone(), Place::Thread => self.thread.as_ref().map(|t| t.id.clone()) };
+        let text = id.and_then(|id| self.drafts.get(&id).cloned()).unwrap_or_default();
+        if let Some(input) = self.text_box(place) {
+            input.update(cx, |c, cx| c.set_value(text, window, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    /// Enter was pressed while editing.
+    pub(super) fn save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((m, place)) = &self.editing else { return };
+        let Some(input) = self.text_box(*place) else { return };
+        let body = input.read(cx).value().trim().to_owned();
+        if body.is_empty() {
+            self.say("A message can't be empty. To remove it, use Delete.".into());
+            return cx.notify();
+        }
+        if body != m.body {
+            self.engine.send(Command::Edit { id: m.id.clone(), body });
+        }
+        self.stop_editing(window, cx);
+    }
+
+    /// The newest message of one's own in this place, for the Up key.
+    fn edit_last(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let rows = match place { Place::Chat => &self.rows, Place::Thread => match &self.thread { Some(t) => &t.rows, None => return false } };
+        let last = rows.iter().rev().find_map(|r| match r { Row::Message { id, mine: true, sending: rows::Sending::Done, .. } => Some(id.clone()), _ => None });
+        let empty = self.text_box(place).is_some_and(|c| c.read(cx).value().is_empty());
+        match last.filter(|_| empty && self.editing.is_none()) {
+            Some(id) => { self.edit(&id, place, window, cx); true }
+            None => false,
+        }
+    }
+
+    // ---- @names
+
+    /// After every change of the text.
+    pub(super) fn look_for_name(&mut self, place: Place, cx: &mut Context<Self>) {
+        let before = self.names.take();
+        let Some(input) = self.text_box(place) else { return };
+        let (text, cursor) = (input.read(cx).value(), input.read(cx).cursor());
+        if let Some(range) = name_at(&text, cursor) {
+            let typed = text[range.start + 1..range.end].to_owned();
+            self.names = Some(Names { place, range, found: self.known(&typed, SHOWN), typed: typed.clone(), chosen: 0 }).filter(|n| !n.found.is_empty() || typed.len() > 1);
+            self.ask_for_people(typed, cx);
+        }
+        if before.is_some() || self.names.is_some() {
+            cx.notify();
+        }
+    }
+
+    /// People other than the user, who fit what was typed.
+    pub(super) fn known(&self, typed: &str, limit: usize) -> Vec<Person> {
+        let me = self.session.as_deref().unwrap_or_default();
+        self.store.people(typed, limit + 1).unwrap_or_default().into_iter().filter(|p| p.username != me).take(limit).collect()
+    }
+
+    /// Asks the server too, once per word and only after a pause.
+    pub(super) fn ask_for_people(&mut self, typed: String, cx: &mut Context<Self>) {
+        self.finding = (typed.trim().chars().count() > 1).then(|| cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            this.update(cx, |this, _| this.engine.send(Command::FindPeople(typed.trim().to_owned()))).ok();
+        }));
+    }
+
+    /// The server knew more people.
+    pub(super) fn more_people(&mut self, cx: &mut Context<Self>) {
+        if let Some(found) = self.names.as_ref().map(|n| self.known(&n.typed, SHOWN)) && let Some(n) = &mut self.names {
+            let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.username == p.username));
+            (n.found, n.chosen) = (found, kept.unwrap_or(0));
+        }
+        let new = self.strangers(&self.search.read(cx).value());
+        if let Some(found) = &mut self.found {
+            self.chosen = put_in(found, new, self.chosen);
+        }
+    }
+
+    /// The part of the search results with people the user has no direct chat with yet.
+    pub(super) fn strangers(&self, typed: &str) -> Vec<Found> {
+        let mut people = self.known(typed, 20);
+        people.retain(|p| !self.rooms.iter().any(|r| r.kind == RoomKind::Direct && r.name == p.username));
+        people.truncate(5);
+        let title = (!people.is_empty()).then(|| Found::Title("Start a new chat".into()));
+        title.into_iter().chain(people.into_iter().map(Found::Person)).collect()
+    }
+
+    fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(n) = self.names.take() else { return };
+        if let (Some(p), Some(input)) = (n.found.get(i), self.text_box(n.place)) {
+            input.update(cx, |c, cx| {
+                c.set_selected_range(n.range, cx);
+                c.replace(format!("@{} ", p.username), window, cx);
+                c.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn step_name(&mut self, by: isize, cx: &mut Context<Self>) -> bool {
+        let Some(n) = self.names.as_mut().filter(|n| !n.found.is_empty()) else { return false };
+        n.chosen = (n.chosen as isize + by).rem_euclid(n.found.len() as isize) as usize;
+        cx.notify();
+        true
+    }
+
+    // ---- drawing
+
+    /// A message box, with what belongs above it. Keys it has no use for go on to the text.
+    pub(super) fn draw_compose(&self, place: Place, input: Textarea, cx: &mut Context<Self>) -> Stateful<Div> {
+        let here = cx.weak_entity();
+        let t = cx.theme();
+        let (muted, back) = (t.muted_foreground, t.muted.opacity(0.5));
+        let bar = |id: &'static str| h_flex().id(id).mb_1().px_3().py_1().gap_2().rounded_md().bg(back).text_xs();
+        // Both boxes can be on screen, and must not share the state of their buttons.
+        let name = match place { Place::Chat => "write-chat", Place::Thread => "write-thread" };
+        div().id(name).relative().flex_none().px_5().pt_1().pb_3().key_context("Compose")
+            .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) && !this.edit_last(place, window, cx) { cx.propagate() }))
+            .on_action(cx.listener(|this, _: &Down, _, cx| if !this.step_name(1, cx) { cx.propagate() }))
+            .on_action(cx.listener(|this, _: &Take, window, cx| match this.names.as_ref().filter(|n| !n.found.is_empty()).map(|n| n.chosen) {
+                Some(i) => this.take_name(i, window, cx),
+                None => cx.propagate(),
+            }))
+            .children(self.names.as_ref().filter(|n| n.place == place && !n.found.is_empty()).map(|n| self.draw_names(n, cx)))
+            .children(self.quoting.as_ref().filter(|_| place == Place::Chat && !self.is_editing(place)).map(|m| bar("quoting")
+                .child(icon("reply").xsmall().text_color(muted)).child(div().flex_none().font_semibold().child(m.sender.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_color(muted).child(content::one_line(m)))
+                .child(Button::new("no-quote").ghost().xsmall().icon(IconName::Close).tooltip("Don't quote it (Esc)").on_click(cx.listener(|this, _, _, cx| { this.quoting = None; cx.notify(); })))))
+            .when(self.is_editing(place), |d| d.child(bar("editing").child(icon("pencil").xsmall().text_color(muted))
+                .child(div().flex_1().child("Editing your message. Enter saves it."))
+                .child(Button::new("no-edit").ghost().xsmall().icon(IconName::Close).tooltip("Leave it as it was (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| { this.stop_editing(window, cx); })))))
+            .children(self.draw_files(place, cx))
+            .child(h_flex().items_end().gap_1()
+                .child(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx))))
+                .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false)))))
+    }
+
+    fn draw_names(&self, n: &Names, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let (active, hover, muted) = (t.list_active, t.list_hover, t.muted_foreground);
+        deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(px(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
+            .children(n.found.iter().enumerate().map(|(i, p)| h_flex().id(SharedString::from(format!("name-{}", p.username))).px_2().py_1().gap_2().rounded_md().text_sm().cursor_pointer()
+                .when(i == n.chosen, |d| d.bg(active)).when(i != n.chosen, |d| d.hover(move |d| d.bg(hover)))
+                .child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())).test_support()
+                .on_click(cx.listener(move |this, _, window, cx| this.take_name(i, window, cx))))))
+    }
+
+    /// Asks once before a message is gone for everyone.
+    pub(super) fn draw_delete(&self, m: &Message, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let id = m.id.clone();
+        let mut line = content::one_line(m);
+        if line.is_empty() {
+            line = m.extra.files.first().map(|f| f.name.clone()).unwrap_or_default();
+        }
+        div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(hsla(0., 0., 0., 0.45)).child(
+            v_flex().id("delete").w(px(420.)).p_5().gap_3().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
+                .child(div().font_semibold().child("Delete this message?"))
+                .child(div().text_sm().truncate().text_color(t.muted_foreground).child(line))
+                .child(div().text_sm().child("It disappears for everyone and can't be brought back."))
+                .child(h_flex().justify_end().gap_2()
+                    .child(Button::new("keep-message").small().label("Keep it").on_click(cx.listener(|this, _, window, cx| { this.deleting = None; this.focus_chat(window, cx); cx.notify(); })))
+                    .child(Button::new("delete-message").small().danger().label("Delete").on_click(cx.listener(move |this, _, window, cx| {
+                        this.deleting = None;
+                        if this.editing.as_ref().is_some_and(|(m, _)| m.id == id) {
+                            this.stop_editing(window, cx);
+                        }
+                        this.engine.send(Command::Delete(id.clone()));
+                        this.focus_chat(window, cx);
+                        cx.notify();
+                    })))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn people_found_later_do_not_move_the_choice() {
+        let title = |t: &'static str| Found::Title(t.into());
+        let people = |names: &[&str]| -> Vec<Found> { std::iter::once(title("new")).chain(names.iter().map(|n| Found::Person(Person { username: (*n).into(), name: (*n).into(), uid: String::new() }))).collect() };
+        let hit = || Found::Message { hit: Box::new(Hit { message: Message::default(), room: String::new(), kind: RoomKind::Channel }), line: "".into(), marks: vec![], about: "".into(), time: "".into() };
+        let mut found = vec![title("messages"), hit(), hit()];
+        assert_eq!(put_in(&mut found, people(&["ann", "bo"]), 2), 5, "still the second message");
+        assert_eq!(put_in(&mut found, people(&["bo"]), 2), 1, "still bo");
+        assert_eq!((found.len(), put_in(&mut found, vec![], 3)), (5, 1), "still the first message, and nobody left");
+        assert_eq!(found.len(), 3);
+        let mut nothing = vec![title("no messages")];
+        assert_eq!((put_in(&mut nothing, people(&["ann"]), 0), nothing.len()), (1, 3), "the first person, when nothing was chosen");
+    }
+
+    #[test]
+    fn names_are_recognised_where_they_are_typed() {
+        let at = |text: &str| name_at(text, text.len()).map(|r| text[r].to_owned());
+        assert_eq!(at("@").as_deref(), Some("@"));
+        assert_eq!(at("hello @mar").as_deref(), Some("@mar"));
+        assert_eq!(at("(@maria.k").as_deref(), Some("@maria.k"));
+        assert_eq!(at("γειά @Μαρ").as_deref(), Some("@Μαρ"));
+        assert_eq!((at("someone@example"), at("@maria hello"), at("no name"), at("@a @")), (None, None, None, Some("@".into())));
+        assert_eq!(name_at("hi @maria there", 6), Some(3..6), "only up to the cursor");
+        assert_eq!(name_at("é", 1), None, "a cursor inside a letter");
+    }
+}

@@ -1,5 +1,5 @@
 //! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
-use rocketoxide_core::{engine::{self, Command, Config, Event}, store::Store};
+use rocketoxide_core::{engine::{self, Command, Config, Event}, files::{Progress as File, Wanted, file_id}, store::Store};
 use serde_json::{Value, json};
 use std::io::BufRead;
 use std::time::Instant;
@@ -31,6 +31,12 @@ fn main() {
                 Event::Loading { rid, wait } => json!({"e": "loading", "rid": rid, "wait": wait.as_millis() as u64}),
                 Event::Loaded { rid, error } => json!({"e": "loaded", "rid": rid, "error": error}),
                 Event::Progress { done, total } => json!({"e": "progress", "done": done, "total": total}),
+                Event::Picture { id, error } => json!({"e": "picture", "id": id, "error": error}),
+                Event::Download { path, state } => match state {
+                    File::Running { received, total } => json!({"e": "download", "path": path, "received": received, "total": total}),
+                    File::Done(file) => json!({"e": "downloaded", "path": path, "file": file}),
+                    File::Failed(why) => json!({"e": "download-failed", "path": path, "why": why}),
+                },
             });
         }
     });
@@ -43,6 +49,15 @@ fn main() {
             "login" => engine.send(Command::Login { server: var("RO_SERVER"), user: var("RO_USER"), password: if rest.is_empty() { var("RO_PASS") } else { rest.into() }, code: None }),
             "open" => engine.send(Command::Open(rid())),
             "older" => if let Some(rid) = rid() { engine.send(Command::Older(rid)) },
+            // Paths hold no spaces, as the server sends them.
+            "pictures" => engine.send(Command::Pictures(rest.split_whitespace().map(|p| Wanted { id: file_id(p).unwrap_or_default(), path: p.into() }).collect())),
+            // download <folder>|<path>|<name>
+            "download" => {
+                let mut part = rest.splitn(3, '|');
+                let mut next = || part.next().unwrap_or_default().to_owned();
+                let (folder, path, name) = (next(), next(), next());
+                engine.send(Command::Download { path, name, folder: folder.into() });
+            }
             "resume" => engine.send(Command::Resume),
             "logout" => engine.send(Command::Logout),
             "say" => {

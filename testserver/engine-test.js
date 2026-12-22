@@ -1,6 +1,6 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly]
-const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js');
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files]
+const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
 const exe = process.argv[2], sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
@@ -13,7 +13,7 @@ const start = async (who, port, extra = {}) => {
   const p = await proxy({ port }), data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-test-')), events = [], waiting = new Set();
   const c = spawn(exe, [], { env: { ...process.env, RO_DATA: data, RO_SERVER: `http://127.0.0.1:${port}`, RO_USER: env.TESTER_USERNAME, RO_PASS: env.TESTER_PASS, ...extra }, stdio: ['pipe', 'pipe', 'inherit'] });
   let rest = ''; c.stdout.on('data', d => { rest += d; const l = rest.split('\n'); rest = l.pop(); for (const x of l) { const e = JSON.parse(x); e.t = Date.now(); events.push(e); waiting.forEach(w => w(e)); } });
-  const s = { p, events, send: x => c.stdin.write(x + '\n'), check: (...a) => check(who, ...a),
+  const s = { p, events, data, send: x => c.stdin.write(x + '\n'), check: (...a) => check(who, ...a),
     wait: (f, ms = 10_000, since = 0) => new Promise(r => { const test = typeof f === 'string' ? e => e.e === f : f, old = events.find(e => e.t >= since && test(e)); if (old) return r(old); const w = e => test(e) && done(e), done = e => { clearTimeout(k); waiting.delete(w); r(e); }, k = setTimeout(() => done(null), ms); waiting.add(w); }),
     ask: async (x, e) => { const t = Date.now(); c.stdin.write(x + '\n'); return (await s.wait(e, 5000, t)) || {}; },
     end: async () => { c.stdin.end(); await sleep(300); c.kill(); p.close(); const log = fs.readFileSync(path.join(data, 'requests.log'), 'utf8'); const many = s.p.log.filter(e => e.status === 429 && e.mode === 'ok').map(e => e.path); s.check('server never said "too many"', !many.length, many.join(', ')); s.check('request log holds no password or token', !log.includes(env.TESTER_PASS) && !/token/i.test(log)); fs.rmSync(data, { recursive: true, force: true }); } };
@@ -93,10 +93,80 @@ const readonly = async (bot, me) => {
   const s = await start('readonly', 3220, { RO_READ_ONLY: '1' }), stamp = Date.now(), dm = (await api(bot, 'im.create', { username: env.TESTER_USERNAME })).room; s.send('login'); await s.wait('online'); await sleep(500); s.send('open general-chat-team'); s.send(`say general-chat-team never ${stamp}`); s.send('read bree.ashford'); await sleep(3000);
   const l = (await get(bot, 'channels.history?roomName=general-chat-team&count=20')).messages; s.check('read-only sends nothing and marks nothing', !l.some(m => m.msg.includes('never ' + stamp)) && (await s.ask('marks bree.ashford', 'marks')).unread > 0 && !(await s.ask('outbox general-chat-team', 'outbox')).list.length); await s.end();
 };
+// Pictures and downloads. Two runs one after the other, because one minute allows only 20 files.
+const files = async (bot, admin) => {
+  const stamp = Date.now(), made = [];
+  const channel = async (a, name, members) => { const id = (await api(a, 'channels.create', { name: `${name}-${stamp}`, members })).channel._id; made.push([a, id]); return id; };
+  try {
+    const rid = await channel(bot, 'files', [env.TESTER_USERNAME]), secret = await channel(admin, 'files-secret', []);
+    const put = async (a, room, name, type, bytes) => { const x = (await samples.upload(a, room, name, type, bytes)).attachments[0]; return { thumb: x.image_url, path: x.title_link, bytes }; };
+    const pics = []; for (let i = 0; i < 30; i += 5) pics.push(...await Promise.all([0, 1, 2, 3, 4].map(j => put(bot, rid, `picture ${i + j}.png`, 'image/png', samples.png(500, 380, i + j)))));
+    const big = await put(bot, rid, 'big file.bin', 'application/octet-stream', require('crypto').randomBytes(3_000_000));
+    const fake = await put(bot, rid, 'not really.png', 'text/plain', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'));
+    const hidden = await put(admin, secret, 'hidden.png', 'image/png', samples.png(600, 400, 7));
+    const thumbs = pics.map(p => p.thumb ?? p.path), id = p => p.split('/')[2];
+    const asked = (s, p, since = 0) => s.p.count(since, e => e.path === p), fileAsks = (s, since = 0) => s.p.log.filter(e => e.t >= since && e.path.startsWith('/file-upload/'));
+    const stored = (s, p) => path.join(s.data, 'pictures', id(p)), atOnce = list => Math.max(0, ...list.map(e => list.filter(x => x.t <= e.t && !(x.done <= e.t)).length));
+    const pictured = (s, p, since = 0, ms = 10_000) => s.wait(e => e.e === 'picture' && e.id === id(p), ms, since);
+    const download = (s, folder, p, name, since = Date.now()) => { s.send(`download ${folder}|${p}|${name}`); return s.wait(e => (e.e === 'downloaded' || e.e === 'download-failed') && e.path === p, 20_000, since); };
+    const folder = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-downloads-'));
+    const done = async s => { const log = fs.readFileSync(path.join(s.data, 'requests.log'), 'utf8'); s.check('the log names no file', /Z file 200 \d+ms [1-9]\d*B/.test(log) && !/file-upload|hidden|\.png|\.bin|big file/.test(log)); await s.end(); };
+
+    // ---- first run: pictures, the limits, two downloads and logging out
+    let s = await start('files', 3231); s.send('login'); await s.wait('online');
+    let t = Date.now(); s.send('pictures ' + thumbs.slice(0, 12).join(' ')); s.send('pictures ' + thumbs.slice(12, 16).join(' '));
+    for (const p of thumbs.slice(12, 16)) await pictured(s, p, t);
+    await sleep(700); const dropped = thumbs.slice(0, 12).filter(p => asked(s, p)).length;
+    s.check('a list replaced at once drops what was not asked for', dropped <= 2 && thumbs.slice(12, 16).every(p => asked(s, p) === 1), `${dropped} of the 12 dropped ones were already on their way`);
+    const same = async p => Buffer.from(await (await fetch('http://127.0.0.1:3000' + p, { headers: { 'X-Auth-Token': me.t, 'X-User-Id': me.u } })).arrayBuffer()).equals(fs.readFileSync(stored(s, p)));
+    const me = await login(env.TESTER_USERNAME, env.TESTER_PASS);
+    s.check('pictures arrive as the thumbnails on the server', pics[0].thumb && (await Promise.all(thumbs.slice(12, 16).map(same))).every(Boolean));
+    const before = fileAsks(s).length; t = Date.now(); s.send('pictures ' + thumbs.slice(12, 16).join(' ')); await sleep(1000); s.check('a stored picture is not asked for again', fileAsks(s).length === before && !s.events.some(e => e.e === 'picture' && e.t >= t));
+    s.send('pictures ' + thumbs.join(' ')); await until(() => fileAsks(s).length >= 18, 20_000); await sleep(3000);
+    s.check('pictures stop at 18 in a minute', fileAsks(s).length === 18, `${fileAsks(s).length} asked for`);
+    const out = folder(); t = Date.now(); const first = await download(s, out, big.path, 'big file.bin'), pause = await sleep(20), second = await download(s, out, big.path, 'big file.bin', Date.now());
+    s.check('and leave room for a download', first?.e === 'downloaded' && second?.e === 'downloaded', first && `after ${first.t - t} ms`);
+    s.check('a download equals the original', first?.file && fs.readFileSync(first.file).equals(big.bytes));
+    s.check('and is marked as from the internet', first?.file && fs.readFileSync(first.file + ':Zone.Identifier', 'utf8') === '[ZoneTransfer]\r\nZoneId=3\r\n');
+    s.check('the second one gets (2)', path.basename(second?.file ?? '') === 'big file (2).bin' && fs.readdirSync(out).length === 2, fs.readdirSync(out).join(', '));
+    await sleep(500); const all = fileAsks(s); s.check('never more than 2 files at once or 20 a minute', atOnce(all) === 2 && all.length === 20, `${atOnce(all)} at once, ${all.length} in the minute`);
+    t = Date.now(); s.send('logout'); await s.wait('logged-out', 10_000, t); s.check('logging out deletes the pictures', fs.readdirSync(path.join(s.data, 'pictures')).length === 0);
+    await done(s); fs.rmSync(out, { recursive: true, force: true });
+
+    // ---- second run: refusals, a slow and a cut download, server errors
+    s = await start('files', 3231); s.send('login'); await s.wait('online');
+    const twice = async (p, why) => { const t = Date.now(); s.send('pictures ' + p); const e = await pictured(s, p, t); s.send('pictures'); s.send('pictures ' + p); await sleep(600); return { ok: why.test(e?.error) && asked(s, p) === 1 && !fs.existsSync(stored(s, p)), detail: e?.error }; };
+    let r = await twice(hidden.path, /does not let you/); s.check('a file of a chat I am not in is refused, and not asked for again', r.ok, r.detail);
+    r = await twice(fake.path, /not a picture/); s.check('what is not a picture is not kept', r.ok, r.detail);
+    s.p.shape = ({ a }) => { a.writeHead(302, { location: 'http://other.invalid/x' }); a.end(); return true; };
+    r = await twice(thumbs[0], /another address/); s.check('a redirect is not followed', r.ok, r.detail);
+    s.p.shape = ({ a, body }) => { a.writeHead(200, { 'content-length': 11_000_000 }); a.write(body); return true; };
+    r = await twice(thumbs[1], /too large/); s.check('a too large picture is given up on', r.ok, r.detail);
+    s.p.shape = null; const to = folder();
+    let n = fileAsks(s).length, e = await download(s, to, '/file-upload/../api/v1/me', 'x'); s.check('an address outside the files is never asked for', e?.e === 'download-failed' && fileAsks(s).length === n && !asked(s, 'me'), e?.why);
+    // 400 KB a second, so a little over 7 seconds.
+    s.p.shape = ({ a, body, headers }) => { a.writeHead(200, headers); let at = 0; const k = setInterval(() => { a.write(body.subarray(at, at += 40_000)); if (at >= body.length) { clearInterval(k); a.end(); } }, 100); a.on('close', () => clearInterval(k)); return true; };
+    t = Date.now(); const slow = download(s, to, big.path, 'CON', t); await s.wait(x => x.e === 'download' && x.received > 0, 10_000, t);
+    const o = Date.now(); s.send('open support-help'); const opened = await until(async () => (await s.ask('last support-help', 'last')).n > 1, 8000);
+    s.check('opening a chat stays quick during a slow download', opened && !s.events.some(x => x.e === 'downloaded'), `${Date.now() - o} ms`);
+    e = await slow; const told = s.events.filter(x => x.e === 'download' && x.t >= t && x.received > 0);
+    s.check('progress is told at most 5 times a second', told.length > 5 && told.length <= (e.t - t) / 200 + 1 && told.at(-1).total === big.bytes.length, `${told.length} times in ${((e.t - t) / 1000).toFixed(1)} s`);
+    s.check('a reserved name is changed', path.basename(e?.file ?? '') === '_CON' && fs.readFileSync(e.file).equals(big.bytes), path.basename(e?.file ?? e?.why));
+    s.p.shape = ({ a, body, headers }) => { a.writeHead(200, headers); a.write(body.subarray(0, body.length >> 1)); setTimeout(() => a.socket.destroy(), 500); return true; };
+    const cut = folder(); e = await download(s, cut, big.path, 'cut.bin'); s.check('a cut connection reports a failure and leaves nothing', e?.e === 'download-failed' && /connection was lost/.test(e.why) && fs.readdirSync(cut).length === 0, e?.why);
+    s.p.shape = null; await sleep(300);
+    s.p.set('error'); t = Date.now(); s.send('pictures ' + thumbs.slice(2, 8).join(' ')); const stop = await s.wait('stopped', 20_000, t); await sleep(500);
+    n = s.p.count(t, x => x.status === 503); s.check('server errors stop the files', stop && n <= 4, `after ${n} requests`);
+    const q = Date.now(); e = await download(s, to, big.path, 'later.bin'); await sleep(2000); s.check('and then nothing is asked, downloads included', e?.e === 'download-failed' && s.p.count(q, x => x.path !== 'websocket') === 0, e?.why);
+    s.p.set('ok'); await done(s); for (const d of [to, cut]) fs.rmSync(d, { recursive: true, force: true });
+  } finally {
+    for (const [a, roomId] of made) await api(a, 'channels.delete', { roomId }).catch(() => {});
+  }
+};
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

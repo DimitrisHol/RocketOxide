@@ -2,6 +2,7 @@
 
 mod format;
 mod rows;
+mod settings;
 mod window;
 
 use gpui_kit::component::Theme;
@@ -18,12 +19,14 @@ fn data_folder() -> PathBuf {
 }
 
 fn main() {
+    let settings = settings::Settings::load(&data_folder());
     let config = Config { data: data_folder(), remember: std::env::var_os("RO_FORGET_LOGIN").is_none() };
     let database = config.database();
     let started = engine::start(config).and_then(|(handle, events)| Ok((handle, events, Store::open(&database)?, Store::open(&database)?)));
 
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
+        cx.set_global(settings);
         window::bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);

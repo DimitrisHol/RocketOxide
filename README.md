@@ -1,29 +1,79 @@
 # RocketOxide
 
-A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in SQLite on your PC, so opening a chat and searching don't wait for the server.
+A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in SQLite on your PC, so opening a stored chat and searching don't wait for the server.
 
-**Status:** in development. The background engine is written. There is no usable window yet. For now it refuses to connect to anything except the test server on this PC.
+**Status:** version 1 works against the test server on this PC. It is read-only, and it refuses every other address.
 
 | Folder | What it is |
 |---|---|
 | `app/core` | Storage, search, the limits on requests, and the live connection |
 | `app/ui` | The window |
-| `testserver` | A local Rocket.Chat 8.5.5 with made-up data |
+| `testserver` | A local Rocket.Chat 8.5.5 with made-up data, and the test scripts |
 
 See [PLAN.md](PLAN.md) for the design and the server safety rules.
 
+## Build and run
+
+Needs Rust and Microsoft's C++ build tools.
+
+```
+cd app
+cargo build --release -p rocketoxide
+target/release/rocketoxide.exe
+```
+
+The database and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
+
+| Keys | What they do |
+|---|---|
+| Ctrl+K or Ctrl+F | Search |
+| Up, Down, Enter | Pick a search result and open it |
+| Esc | Close search |
+| Alt+Up, Alt+Down | Previous or next chat |
+
 ## Test server
 
-Needs Docker, and a `testserver/.env` file with the logins. That file is not in the repo.
+Needs Docker, and a `testserver/.env` file with the logins. That file is not in the repo. The scripts need Node.
 
 ```
 cd testserver
 docker compose up -d
 ```
 
+| Script | What it does |
+|---|---|
+| `seed.js` | Fills the server with made-up users, chats and messages |
+| `delay-proxy.js` | Adds a round trip of 135 ms, on port 3100 |
+| `fault-proxy.js` | Used by the tests: adds the delay, misbehaves on command, counts requests, and gives each test its own address |
+| `engine-test.js` | Tests the engine, normally and with each kind of trouble |
+| `window-test.js` | Clicks and types through the real window |
+| `window.js` | Used by `window-test.js` to drive the window |
+| `dump.js` | Prints `tester`'s chats and messages, for the `fill` example |
+| `read-check.js` | Checks that reading history doesn't mark a chat as read |
+| `privacy-test.js` | Checks that `tester` can't see other people's private chats |
+| `probe.js` | Times server calls and checks what arrives live |
+| `search-test.js` | Copies the made-up messages into SQLite and times searches |
+
 ## Tests
 
 ```
 cd app
-cargo test -p rocketoxide-core
+cargo test --workspace
 ```
+
+Engine, against the test server:
+
+```
+cargo build --release -p rocketoxide-core --example engine
+node ../testserver/engine-test.js target/release/examples/engine.exe
+```
+
+Window, against the test server. It also needs `delay-proxy.js` running. In Git Bash:
+
+```
+node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>
+cargo build --release -p rocketoxide --features driver
+node ../testserver/window-test.js target/release/rocketoxide.exe <data folder> <screenshot folder>
+```
+
+Build again without `--features driver` before normal use. Wait a minute between window tests, because of the server's limit.

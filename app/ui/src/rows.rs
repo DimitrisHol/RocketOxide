@@ -1,0 +1,133 @@
+//! Turns stored messages into the lines shown on screen, and draws them.
+
+use crate::format::{clock, day, hue, initials, same_day};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use rocketoxide_core::model::Message;
+use rocketoxide_core::store::Coverage;
+
+#[derive(Clone, PartialEq)]
+pub enum Row {
+    Day(SharedString),
+    /// Messages in between are not stored yet.
+    Gap,
+    Notice { id: SharedString, text: SharedString, time: SharedString },
+    Message { id: SharedString, sender: SharedString, time: SharedString, body: SharedString, first: bool, edited: bool, in_thread: bool },
+}
+
+/// Messages by one person this close together share one name line.
+const TOGETHER: i64 = 5 * 60 * 1000;
+
+pub fn build(messages: &[Message], coverage: Option<Coverage>) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(messages.len() + 16);
+    let mut last: Option<&Message> = None;
+    for m in messages {
+        let new_day = last.is_none_or(|l| !same_day(l.ts, m.ts));
+        let gap = last.is_some_and(|l| coverage.is_some_and(|c| c.has_older && l.ts < c.from && m.ts >= c.from));
+        if gap {
+            rows.push(Row::Gap);
+        }
+        if new_day {
+            rows.push(Row::Day(day(m.ts).into()));
+        }
+        let (id, time) = (SharedString::from(m.id.clone()), SharedString::from(clock(m.ts)));
+        rows.push(match m.notice() {
+            Some(text) => Row::Notice { id, text: text.into(), time },
+            None => Row::Message {
+                id, time, sender: m.sender.clone().into(), body: m.body.clone().into(), edited: m.edited, in_thread: m.in_thread,
+                first: new_day || gap || last.is_none_or(|l| l.system.is_some() || l.username != m.username || m.ts - l.ts > TOGETHER),
+            },
+        });
+        last = Some(m);
+    }
+    rows
+}
+
+/// The part that differs: which old rows to replace, and with how many new ones.
+pub fn difference(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, usize)> {
+    let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| a == b).count();
+    (start + end < old.len() || start + end < new.len()).then(|| (start..old.len() - end, new.len() - end - start))
+}
+
+pub fn draw(row: &Row, marked: bool, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let muted = t.muted_foreground;
+    match row {
+        Row::Day(d) => h_flex().px_5().pt_4().pb_1().gap_3().text_xs().font_semibold().text_color(muted)
+            .child(div().flex_1().h(px(1.)).bg(t.border)).child(d.clone()).child(div().flex_1().h(px(1.)).bg(t.border)).into_any_element(),
+        Row::Gap => div().px_5().py_2().text_xs().text_color(muted).child("Some messages here are not stored on this PC yet.").into_any_element(),
+        Row::Notice { text, time, .. } => h_flex().px_5().py_0p5().gap_2().text_xs().text_color(muted)
+            .child(div().w(px(36.)).flex_none().text_right().child(time.clone())).child(div().italic().child(text.clone())).into_any_element(),
+        Row::Message { id, sender, time, body, first, edited, in_thread } => {
+            let hue = hue(sender);
+            let side = div().w(px(36.)).flex_none();
+            let copied = body.clone();
+            h_flex().id(id.clone()).group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
+                .when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
+                .child(if *first {
+                    side.child(div().size(px(32.)).rounded_md().flex().items_center().justify_center().text_xs().font_semibold()
+                        .text_color(white()).bg(hsla(hue, 0.45, 0.42, 1.)).child(initials(sender)))
+                } else {
+                    side.pt(px(3.)).text_right().text_size(px(10.)).text_color(muted).invisible().group_hover("message", |d| d.visible()).child(time.clone())
+                })
+                .child(v_flex().flex_1().min_w_0()
+                    .when(*first, |d| d.child(h_flex().gap_2().child(div().font_semibold().text_sm().child(sender.clone())).child(div().text_xs().text_color(muted).child(time.clone()))))
+                    .child(div().text_sm().child(body.clone()))
+                    .when(*edited || *in_thread, |d| d.child(div().text_xs().text_color(muted).child(match (edited, in_thread) {
+                        (true, true) => "reply in a thread, edited",
+                        (true, false) => "edited",
+                        _ => "reply in a thread",
+                    }))))
+                .child(div().absolute().top_0().right_4().invisible().group_hover("message", |d| d.visible())
+                    .child(Button::new("copy").ghost().xsmall().icon(IconName::Copy).tooltip("Copy text")
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string())))))
+                .into_any_element()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test; // not the toolkit's own #[test]
+
+    fn msg(id: &str, ts: i64, who: &str) -> Message {
+        Message { id: id.into(), rid: "r".into(), ts, username: who.into(), sender: who.into(), body: id.into(), system: None, edited: false, in_thread: false, updated_at: ts }
+    }
+
+    fn firsts(rows: &[Row]) -> Vec<bool> {
+        rows.iter().filter_map(|r| match r { Row::Message { first, .. } => Some(*first), _ => None }).collect()
+    }
+
+    #[test]
+    fn messages_group_by_person_and_time() {
+        let t = 1_700_000_000_000;
+        let rows = build(&[msg("a", t, "bo"), msg("b", t + 1000, "bo"), msg("c", t + 2000, "al"), msg("d", t + 2000 + TOGETHER + 1, "al")], None);
+        assert_eq!(firsts(&rows), [true, false, true, true]);
+        assert!(matches!(rows[0], Row::Day(_)));
+    }
+
+    #[test]
+    fn a_gap_is_shown_where_history_is_missing() {
+        let t = 1_700_000_000_000;
+        let c = Some(Coverage { from: t + 500, to: t + 9000, has_older: true });
+        let rows = build(&[msg("a", t, "bo"), msg("b", t + 1000, "bo")], c);
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Gap)).count(), 1);
+        assert_eq!(firsts(&rows), [true, true]);
+    }
+
+    #[test]
+    fn only_the_part_that_changed_is_replaced() {
+        let r = |ids: &[&str]| ids.iter().map(|i| Row::Day(SharedString::from(i.to_string()))).collect::<Vec<_>>();
+        let old = r(&["a", "b", "c"]);
+        assert_eq!(difference(&old, &old), None);
+        assert_eq!(difference(&old, &r(&["a", "b", "c", "d"])), Some((3..3, 1)));
+        assert_eq!(difference(&old, &r(&["z", "a", "b", "c"])), Some((0..0, 1)));
+        assert_eq!(difference(&old, &r(&["a", "x", "c"])), Some((1..2, 1)));
+        assert_eq!(difference(&old, &r(&["a", "c"])), Some((1..2, 0)));
+        assert_eq!(difference(&r(&["a", "a"]), &r(&["a"])), Some((1..2, 0)));
+        assert_eq!(difference(&[], &old), Some((0..0, 3)));
+    }
+}

@@ -13,7 +13,7 @@ const start = async (who, port) => {
   const s = { p, events, send: x => c.stdin.write(x + '\n'), check: (...a) => check(who, ...a),
     wait: (f, ms = 10_000, since = 0) => new Promise(r => { const test = typeof f === 'string' ? e => e.e === f : f, old = events.find(e => e.t >= since && test(e)); if (old) return r(old); const w = e => test(e) && done(e), done = e => { clearTimeout(k); waiting.delete(w); r(e); }, k = setTimeout(() => done(null), ms); waiting.add(w); }),
     ask: async (x, e) => { const t = Date.now(); c.stdin.write(x + '\n'); return (await s.wait(e, 5000, t)) || {}; },
-    end: async () => { c.stdin.end(); await sleep(300); c.kill(); p.close(); const log = fs.readFileSync(path.join(data, 'requests.log'), 'utf8'); s.check('request log holds no password or token', !log.includes(env.TESTER_PASS) && !/token/i.test(log)); fs.rmSync(data, { recursive: true, force: true }); } };
+    end: async () => { c.stdin.end(); await sleep(300); c.kill(); p.close(); const log = fs.readFileSync(path.join(data, 'requests.log'), 'utf8'); const many = s.p.log.filter(e => e.status === 429 && e.mode === 'ok').map(e => e.path); s.check('server never said "too many"', !many.length, many.join(', ')); s.check('request log holds no password or token', !log.includes(env.TESTER_PASS) && !/token/i.test(log)); fs.rmSync(data, { recursive: true, force: true }); } };
   return s;
 };
 const until = async (f, ms = 6000) => { const t = Date.now(); while (Date.now() - t < ms) { const v = await f(); if (v) return v; await sleep(150); } return null; };
@@ -41,7 +41,7 @@ const normal = async (bot, admin) => {
   // Jumping through chats fast must not queue a request for each.
   const h = Date.now(); for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help']) { s.send('open ' + n); await sleep(40); }
   await sleep(Math.max(0, 62_000 - (Date.now() - t))); const per = {}; for (const e of s.p.log.filter(e => e.path !== 'websocket')) { const n = s.p.log.filter(x => x.path === e.path && x.t >= e.t && x.t < e.t + 59_500).length; per[e.path] = Math.max(per[e.path] || 0, n); }
-  s.check('never more than 5 a minute per call', Object.values(per).every(n => n <= 5), JSON.stringify(per)); const many = s.p.log.filter(e => e.status === 429).map(e => e.path); s.check('server never said "too many"', !many.length, many.length ? many.join(', ') + '. The limit is per address, so wait a minute between runs' : ''); s.check('one live connection', s.p.count(0, e => e.path === 'websocket') === 1);
+  s.check('never more than 5 a minute per call', Object.values(per).every(n => n <= 5), JSON.stringify(per)); s.check('one live connection', s.p.count(0, e => e.path === 'websocket') === 1);
   const end = await s.ask('state', 'state'); s.check('history fills in by itself', end.covered >= 6, `${end.covered} chats after a minute`); await s.end();
 };
 const trouble = async (mode, port) => {
@@ -58,7 +58,8 @@ const outage = async bot => {
   const s = await start('down', 3214), stamp = Date.now(); s.send('login'); await s.wait('online'); s.send('open billing-help'); await until(async () => (await s.ask('last billing-help', 'last')).n >= 100); const doomed = await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `doomed otter${stamp}` });
   s.check('message before the outage is there', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 1)); const t = Date.now(); s.p.set('down'); s.check('notices at once', await s.wait('offline', 3000, t)); await api(bot, 'chat.postMessage', { channel: '#billing-help', text: `missed heron${stamp}` }); await api(bot, 'chat.delete', { roomId: doomed.message.rid, msgId: doomed.message._id });
   s.check('stored chats still open while offline', (await s.ask('last billing-help', 'last')).n >= 100); await sleep(25_000); const tries = s.p.log.filter(e => e.t > t && e.path === 'refused').map(e => ((e.t - t) / 1000).toFixed(1)); s.check('tries less and less often', tries.length >= 2 && tries.length <= 5, `at ${tries.join(', ')} s`);
-  s.p.set('ok'); s.check('reconnects alone', await s.wait('online', 40_000, Date.now())); s.check('fetches what was missed', await until(async () => (await s.ask(`search heron${stamp}`, 'found')).n === 1, 10_000)); s.check('removes what was deleted meanwhile', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 0, 10_000)); await s.end();
+  s.p.set('ok'); s.check('reconnects alone', await s.wait('online', 40_000, Date.now())); s.check('fetches what was missed', await until(async () => (await s.ask(`search heron${stamp}`, 'found')).n === 1, 10_000)); s.check('removes what was deleted meanwhile', await until(async () => (await s.ask(`search otter${stamp}`, 'found')).n === 0, 10_000));
+  s.p.set('down'); const l = Date.now(); s.send('logout'); s.check('logging out while offline says the server was not told', await s.wait(e => e.e === 'logged-out' && /could not be told/.test(e.reason), 20_000, l)); s.check('and still deletes the messages', (await s.ask(`search heron${stamp}`, 'found')).n === 0); await s.end();
 };
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();

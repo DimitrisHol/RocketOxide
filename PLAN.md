@@ -2,6 +2,8 @@
 
 Updated 2026-12-22.
 
+The app is called RocketOxide. Work happens on the branch `feature/version-1`.
+
 ## Decision
 
 We write our own small app. No fork: Rustket is 540,000 lines, and version 1 needs only a handful of server calls. Rustket stays useful as a reference ([AUDIT.md](AUDIT.md)).
@@ -23,9 +25,11 @@ We write our own small app. No fork: Rustket is 540,000 lines, and version 1 nee
 5. Search every stored message as you type.
 6. New messages arrive live.
 
+Shortcuts: Ctrl+K or Ctrl+F to search, Up, Down and Enter in the results, Esc to close search, Alt+Up and Alt+Down for the previous and next chat.
+
 Version 1 only reads. It can't send messages or mark chats as read, which also makes it the safest version to try on a real server first.
 
-**After that:** sending, marking as read, notifications, SSO, threads, reactions, files, shortcuts.
+**After that:** sending, marking as read, notifications, SSO, threads, reactions, files, more shortcuts, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 
 ## How it works
 
@@ -33,10 +37,15 @@ Version 1 only reads. It can't send messages or mark chats as read, which also m
 - **Every message goes into SQLite first.** If that chat is open, it is also drawn on screen.
 - **Opening a chat** reads from SQLite. The server is asked only if something is missing.
 - **After being offline,** the app asks which chats changed and fetches only those.
+- **Edits and deletions** that were missed: once the chat on screen has been open for 2 seconds, it is compared with the server.
+- **Reading marks nothing as read.** Checked on 8.5.5 for the three calls the app uses: `channels.history`, `groups.history` and `im.history`.
+- **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
 
 ### Filling in history
 
-All of these share one budget of 5 requests a minute, with up to 100 messages per request (the server's default maximum).
+A request brings up to 100 messages (the server's default maximum). Background downloads make at most 3 calls a minute per endpoint and 5 a minute in total. Your own clicks and scrolling can use what is left, up to 5 a minute per endpoint.
+
+So on the first day, clicking quickly through many chats that aren't stored yet can mean waiting up to about a minute. The window shows a countdown. Stored chats are never affected. Going to another chat cancels the request for the one you left, if it hasn't been sent yet.
 
 - **First run:** the latest messages of every chat, newest chats first. About 110 chats take roughly 22 minutes, once.
 - **Scrolling back:** older messages load as you scroll and are kept. This goes ahead of everything else in the queue.
@@ -47,7 +56,8 @@ Version 1 has the first two. Chosen chats and the overnight window come right af
 
 Limits to know about:
 
-- Local search finds only what has been stored. Older messages need a "search on server" button.
+- Local search finds only what has been stored. Older messages will need the "search on server" button.
+- Message search ignores accents and capitals in any alphabet. It matches words from their beginning, so "rinter" does not find "printer". A single letter is ignored until a second one is typed. Chat names match from the first letter, anywhere in the name.
 - The database holds only chats you can already open. Tested on 8.5.5: a normal user gets nothing from other people's direct messages or from private groups they are not in, live or by asking.
 - It is not encrypted in version 1. Encryption when saving comes later.
 - The server also sends messages from public channels you never joined. The app has to ignore those.
@@ -63,15 +73,27 @@ Test server, with a round trip of 135 ms added:
 | Server search, one chat of 20,000 messages | 262 ms |
 | Live message reaching the client | 137 to 249 ms after sending |
 
-SQLite on this PC, 42,050 messages:
+SQLite alone on this PC:
 
 | What | Result |
 |---|---|
-| Read the last 50 messages of the biggest chat | 0.05 ms |
-| Search all chats at once | 16 to 22 ms |
-| Size on disk | 18 MB |
+| Search all chats at once, 1,009,560 messages | about 0.3 to 0.6 ms |
+| Read the last 200 messages of a chat, 1,009,560 messages | about 0.3 ms |
+| Size on disk, 1,009,560 messages | 498 MB |
+| Size on disk, 42,065 messages | 21 MB |
 
-These are database times. Drawing the screen comes on top and is not measured yet. The target is under 50 ms in total.
+The million messages are the test data repeated 24 times. It uses few different words, which is a hard case for search. The index covers beginnings of words of 2 to 7 letters.
+
+The real window, with 42,065 stored messages and the test server behind the same delay:
+
+| What | Typical | Slowest |
+|---|---|---|
+| Open a stored chat (91 times) | 3.6 ms | 5.6 ms |
+| Update the search results after a letter (18 letters) | 3.4 ms | 5.7 ms |
+
+This is the app's own work, from the key press until the picture is ready to be shown. The wait for the screen's next refresh comes on top: up to 17 ms on a 60 Hz screen. The tests ran over Remote Desktop, which refreshed only every 62 ms, so the time on a normal screen still has to be measured. The target is under 50 ms in total.
+
+Memory: 72 MB after logging in, 89 MB after opening 100 chats and scrolling far back. The official desktop app was measured at about 1,489 MB. While idle, the app uses no measurable processor time.
 
 ## Server safety
 
@@ -81,11 +103,11 @@ Every request goes through one limiter inside the app:
 |---|---|
 | Allowed calls | Short fixed list. Anything else is refused inside the app. |
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
-| Connections | One live connection |
-| Reconnecting | Waits longer after each failure, up to 60 seconds, with random spread |
-| Automatic stop | A "too many requests" reply pauses everything for at least the time the server asks. Three server errors in a row stop the app until restarted by hand. |
+| Connections | One live connection. Only one copy of the app runs per data folder. |
+| Reconnecting | A lost live connection is retried by itself, waiting longer each time, up to 60 seconds, with a random part |
+| Automatic stop | A "too many requests" reply pauses everything for at least the time the server asks. For ordinary requests, three server errors in a row stop the app until you press "Try again". |
 | Login | A failed login is never retried automatically |
-| Log | Every request is recorded locally, without message text or tokens |
+| Log | Every request is recorded in `requests.log`, next to the database, without message text or tokens |
 
 ## Test server (running)
 
@@ -99,12 +121,12 @@ In the `testserver` folder. Rocket.Chat 8.5.5, with rate limits on.
 
 1. ~~Test server~~ done
 2. ~~Install Rust and the C++ build tools~~ done
-3. Build version 1 against the test server
-4. Test the bad cases: server down, slow, refusing requests, connection dropping, left running for hours
+3. Build version 1 against the test server: works, now being tried out
+4. Test the bad cases. Server down, slow, refusing requests and the connection dropping are covered by `testserver/engine-test.js`. Running for hours is still to do.
 5. Try it read-only on a real server for 5 minutes, with the admin's yes, then read the request log together
 6. Add sending and the rest, one at a time
 
 ## Open questions
 
 - Does the admin agree to step 5?
-- Status changes should arrive over the same live connection. That is not tested yet.
+- Rocket.Chat's default limit of 10 requests a minute per endpoint is counted per network address. If a server sees a whole network as one address, everyone in it shares that allowance.

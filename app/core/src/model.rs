@@ -129,7 +129,9 @@ impl Message {
     pub fn parse(v: &Value) -> Option<Self> {
         let ts = time(&v["ts"])?;
         let username = text(&v["u"], "username")?;
-        let mut body = text(v, "msg").unwrap_or_default();
+        let kind = text(v, "t");
+        // We can't decrypt these yet, and what they hold instead is unreadable.
+        let mut body = if kind.as_deref() == Some("e2e") { "[encrypted message]".to_owned() } else { text(v, "msg").unwrap_or_default() };
         for name in attachment_names(v) {
             if !body.is_empty() {
                 body.push('\n');
@@ -143,7 +145,7 @@ impl Message {
             sender: text(&v["u"], "name").filter(|s| !s.is_empty()).unwrap_or_else(|| username.clone()),
             username,
             body,
-            system: text(v, "t").filter(|t| t != "e2e" && t != "discussion-created"),
+            system: kind.filter(|t| t != "e2e"),
             edited: !v["editedAt"].is_null(),
             in_thread: v["tmid"].is_string(),
             updated_at: time(&v["_updatedAt"]).unwrap_or(ts),
@@ -153,15 +155,61 @@ impl Message {
     /// What to show for notices, which carry a name or nothing in their text.
     pub fn notice(&self) -> Option<String> {
         let who = &self.sender;
+        let empty = self.body.is_empty();
+        // The text, which is usually a username or a room name, or a stand-in when there is none.
+        let or = |fallback: &'static str| if empty { fallback } else { self.body.as_str() };
         Some(match self.system.as_deref()? {
-            "uj" | "ujt" => format!("{who} joined"),
+            "uj" | "ujt" | "ut" => format!("{who} joined"),
             "ul" | "ult" => format!("{who} left"),
-            "au" | "added-user-to-team" => format!("{who} added {}", self.body),
-            "ru" | "removed-user-from-team" => format!("{who} removed {}", self.body),
+            "au" | "added-user-to-team" => format!("{who} added {}", or("someone")),
+            "ru" | "removed-user-from-team" => format!("{who} removed {}", or("someone")),
+            "ui" => format!("{who} invited {}", or("someone")),
+            "uir" => format!("{who} declined the invitation"),
+            "abac-removed-user-from-room" => format!("{who} was removed by the access rules"),
+            "wm" => format!("{who} was welcomed"),
             "rm" => "Message removed".to_owned(),
+            // The role's name is in a field of its own, which is not kept.
+            "subscription-role-added" => format!("{who} gave {} a role", or("someone")),
+            "subscription-role-removed" => format!("{who} removed a role from {}", or("someone")),
+            "new-owner" => format!("{who} made {} an owner", or("someone")),
+            "owner-removed" => format!("{who} removed {} as owner", or("someone")),
+            "new-moderator" => format!("{who} made {} a moderator", or("someone")),
+            "moderator-removed" => format!("{who} removed {} as moderator", or("someone")),
+            "new-leader" => format!("{who} made {} a leader", or("someone")),
+            "leader-removed" => format!("{who} removed {} as leader", or("someone")),
+            "user-muted" => format!("{who} muted {}", or("someone")),
+            "user-unmuted" => format!("{who} unmuted {}", or("someone")),
+            "user-banned" => format!("{who} banned {}", or("someone")),
+            "user-unbanned" => format!("{who} unbanned {}", or("someone")),
+            "r" if empty => format!("{who} renamed the chat"),
             "r" => format!("{who} renamed the chat to {}", self.body),
+            "room_changed_topic" if empty => format!("{who} removed the topic"),
             "room_changed_topic" => format!("{who} changed the topic to {}", self.body),
-            "message_pinned" => format!("{who} pinned a message"),
+            "room_changed_description" if empty => format!("{who} removed the description"),
+            "room_changed_description" => format!("{who} changed the description to {}", self.body),
+            "room_changed_announcement" if empty => format!("{who} removed the announcement"),
+            "room_changed_announcement" => format!("{who} changed the announcement to {}", self.body),
+            "room_changed_avatar" => format!("{who} changed the picture"),
+            // The server sends "public" or "private", in the language of whoever changed it.
+            "room_changed_privacy" if empty => format!("{who} changed who can join"),
+            "room_changed_privacy" => format!("{who} made the chat {}", self.body.to_lowercase()),
+            "room-set-read-only" => format!("{who} made the chat read-only"),
+            "room-removed-read-only" => format!("{who} turned off read-only"),
+            "room-allowed-reacting" => format!("{who} allowed reactions"),
+            "room-disallowed-reacting" => format!("{who} turned off reactions"),
+            "room-archived" => format!("{who} archived the chat"),
+            "room-unarchived" => format!("{who} unarchived the chat"),
+            "room_e2e_enabled" => format!("{who} turned on encryption"),
+            "room_e2e_disabled" => format!("{who} turned off encryption"),
+            "message_pinned" | "message_pinned_e2e" => format!("{who} pinned a message"),
+            "videoconf" => format!("{who} started a call"),
+            "discussion-created" if empty => format!("{who} started a discussion"),
+            "discussion-created" => format!("{who} started a discussion: {}", self.body),
+            "user-converted-to-team" => format!("{who} converted {} to a team", or("the channel")),
+            "user-converted-to-channel" => format!("{who} converted {} to a channel", or("the team")),
+            "user-added-room-to-team" => format!("{who} added {} to the team", or("a room")),
+            "user-removed-room-from-team" => format!("{who} removed {} from the team", or("a room")),
+            "user-deleted-room-from-team" => format!("{who} deleted {} from the team", or("a room")),
             other => format!("{who}: {}", other.replace(['_', '-'], " ")),
         })
     }
@@ -256,5 +304,26 @@ mod tests {
         assert!(Subscription::parse(&json!({"rid":"r","t":"l","name":"livechat"})).is_none());
         let s = Subscription::parse(&json!({"rid":"r","t":"d","name":"bo","fname":"Bo B","unread":2})).unwrap();
         assert_eq!((s.display.as_str(), s.unread, s.open), ("Bo B", 2, true));
+    }
+
+    fn notice(kind: &str, msg: &str) -> String {
+        Message::parse(&json!({"_id":"a","rid":"r","ts":{"$date":5},"t":kind,"msg":msg,"u":{"username":"bo","name":"Bo B"}}))
+            .and_then(|m| m.notice()).unwrap()
+    }
+
+    #[test]
+    fn words_system_messages() {
+        assert_eq!(notice("au", "alex"), "Bo B added alex");
+        assert_eq!(notice("room_changed_privacy", "Private"), "Bo B made the chat private");
+        assert_eq!(notice("room_changed_topic", ""), "Bo B removed the topic");
+        assert_eq!(notice("user-added-room-to-team", ""), "Bo B added a room to the team");
+        assert_eq!(notice("discussion-created", "Plans"), "Bo B started a discussion: Plans");
+        assert_eq!(notice("brand_new-type", ""), "Bo B: brand new type");
+        let secret = Message::parse(&json!({"_id":"a","rid":"r","ts":{"$date":5},"t":"e2e","msg":"x9f/2k","u":{"username":"bo"}})).unwrap();
+        assert_eq!((secret.body.as_str(), secret.notice()), ("[encrypted message]", None));
+        for kind in ["au", "ru", "ui", "r", "subscription-role-added", "user-muted", "room_changed_announcement", "user-converted-to-team"] {
+            let line = notice(kind, "");
+            assert!(!line.ends_with(' ') && !line.ends_with(" to"), "{line}");
+        }
     }
 }

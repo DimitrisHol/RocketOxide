@@ -1,16 +1,47 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod format;
+mod rows;
+mod window;
+
+use gpui_kit::component::Theme;
 use gpui_kit::*;
+use rocketoxide_core::engine::{self, Config};
+use rocketoxide_core::store::Store;
+use std::path::PathBuf;
 
-struct Hello;
-
-impl Render for Hello {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().p_4().child("The window opens.")
-    }
+/// Tests point this at a folder of their own.
+fn data_folder() -> PathBuf {
+    std::env::var_os("RO_DATA").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("RocketOxide")
+    })
 }
 
 fn main() {
-    gpui_kit::application().run(|cx| {
+    let config = Config { data: data_folder(), remember: std::env::var_os("RO_FORGET_LOGIN").is_none() };
+    let database = config.database();
+    let started = engine::start(config).and_then(|(handle, events)| Ok((handle, events, Store::open(&database)?, Store::open(&database)?)));
+
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Hello)).detach_and_log_err(cx);
+        window::bind_keys(cx);
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(640.), px(400.))),
+            titlebar: Some(TitlebarOptions { title: Some("RocketOxide".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        match started {
+            Ok((engine, events, store, search)) => gpui_kit::open_window(options, cx, move |window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+                cx.new(|cx| window::ChatWindow::new(engine, events, store, search, window, cx))
+            }).detach_and_log_err(cx),
+            Err(e) => {
+                let why = SharedString::from(e.to_string());
+                gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| window::Problem(why))).detach_and_log_err(cx)
+            }
+        }
     });
 }

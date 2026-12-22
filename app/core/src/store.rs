@@ -12,6 +12,9 @@ pub type Result<T> = rusqlite::Result<T>;
 
 const SLOTS: i64 = 1024;
 
+/// Raise this when the tables change. Older files are emptied, since everything in them can be fetched again.
+const VERSION: i64 = 1;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Room {
     pub rid: String,
@@ -46,6 +49,8 @@ pub struct Store {
     db: Connection,
 }
 
+// Beginnings of words have their own index, so that unfinished words are as quick to find as whole ones.
+// Word positions are left out (detail=none): we never search for phrases, and the index is much smaller.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS room(
@@ -58,7 +63,7 @@ CREATE TABLE IF NOT EXISTS message(
   body TEXT NOT NULL, system TEXT, edited INTEGER NOT NULL, in_thread INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
 CREATE VIRTUAL TABLE IF NOT EXISTS message_text USING fts5(
-  body, content='', contentless_delete=1, prefix='2 3', tokenize='unicode61');
+  body, content='', contentless_delete=1, detail=none, prefix='2 3 4 5 6 7', tokenize='unicode61');
 ";
 
 const MESSAGE: &str = "m.n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.in_thread, m.updated_at";
@@ -83,6 +88,10 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
+        if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? != VERSION {
+            db.execute_batch("DROP TABLE IF EXISTS message_text; DROP TABLE IF EXISTS message; DROP TABLE IF EXISTS room; DROP TABLE IF EXISTS meta;")?;
+            db.pragma_update(None, "user_version", VERSION)?;
+        }
         db.execute_batch(SCHEMA)?;
         db.set_prepared_statement_cache_capacity(64);
         Ok(Self { db })
@@ -243,7 +252,7 @@ impl Store {
         self.db.query_row("SELECT count(*) FROM message", [], |r| r.get(0))
     }
 
-    /// Newest matches first. Every word must appear; the last one may be unfinished.
+    /// Newest matches first. Every word must appear; the last one may be unfinished. A single letter finds nothing.
     pub fn search(&self, typed: &str, limit: usize) -> Result<Vec<Hit>> {
         let Some(query) = fts_query(typed) else { return Ok(Vec::new()) };
         self.db.prepare_cached(&format!("SELECT {MESSAGE}, r.display, r.kind FROM message_text t JOIN message m ON m.n = t.rowid JOIN room r ON r.rid = m.rid
@@ -303,11 +312,17 @@ pub fn fold(s: &str) -> String {
 
 fn fts_query(typed: &str) -> Option<String> {
     let folded = fold(typed);
-    let words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut words: Vec<&str> = folded.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut unfinished = typed.ends_with(|c: char| c.is_alphanumeric());
+    // One letter could begin almost any word, so it waits for the next one.
+    if unfinished && words.last().is_some_and(|w| w.chars().count() == 1) {
+        words.pop();
+        unfinished = false;
+    }
     let (last, rest) = words.split_last()?;
     let mut q: String = rest.iter().map(|w| format!("\"{w}\" ")).collect();
     q.push_str(&format!("\"{last}\""));
-    if typed.ends_with(|c: char| c.is_alphanumeric()) {
+    if unfinished {
         q.push('*');
     }
     Some(q)
@@ -350,6 +365,9 @@ mod tests {
         assert_eq!(found(&s, "ΟΛΟΥΣ"), ["c"]);
         assert!(found(&s, "\" OR * (").is_empty());
         assert!(found(&s, "  ").is_empty());
+        assert!(found(&s, "p").is_empty(), "one letter is not a search");
+        assert_eq!(found(&s, "screen p"), ["b"]);
+        assert!(found(&s, "rinter").is_empty(), "words match from their beginning");
     }
 
     #[test]
@@ -394,16 +412,16 @@ mod tests {
     fn pages_join_and_gaps_hide_what_lies_behind_them() {
         let mut s = store();
         s.save_page("r", &[msg("c", 30, "c"), msg("d", 40, "d")], None, 2).unwrap();
-        s.save_page("r", &[msg("a", 10, "a"), msg("b", 20, "b")], Some(30), 3).unwrap();
+        s.save_page("r", &[msg("a", 10, "old"), msg("b", 20, "b")], Some(30), 3).unwrap();
         let c = s.room("r").unwrap().unwrap().coverage.unwrap();
         assert_eq!((c.from, c.to, c.has_older), (0, 40, false));
         assert_eq!(ids(s.latest("r", 10).unwrap()), ["a", "b", "c", "d"]);
         // Offline for a long time: the newest page does not reach what we had.
         s.save_page("r", &[msg("x", 90, "x"), msg("y", 95, "y")], None, 2).unwrap();
         assert_eq!(ids(s.latest("r", 10).unwrap()), ["x", "y"]);
-        assert_eq!(found(&s, "a"), ["a"], "older messages stay searchable");
+        assert_eq!(found(&s, "old"), ["a"], "older messages stay searchable");
         // Scrolling back closes the gap again.
-        s.save_page("r", &[msg("a", 10, "a"), msg("b", 20, "b"), msg("c", 30, "c"), msg("d", 40, "d")], Some(90), 100).unwrap();
+        s.save_page("r", &[msg("a", 10, "old"), msg("b", 20, "b"), msg("c", 30, "c"), msg("d", 40, "d")], Some(90), 100).unwrap();
         assert_eq!(s.latest("r", 10).unwrap().len(), 6);
     }
 

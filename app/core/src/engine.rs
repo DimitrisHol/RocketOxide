@@ -69,11 +69,15 @@ impl Handle {
 
 pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&config.data)?;
+    // Held until the program ends, so there is never a second live connection from this PC.
+    let lock = std::fs::File::create(config.data.join("running.lock"))?;
+    lock.try_lock().map_err(|_| "RocketOxide is already running.")?;
     let store = Store::open(&config.database())?;
     let (tx, commands) = unbounded_channel();
     let (events, rx) = unbounded_channel();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::thread::Builder::new().name("engine".into()).spawn(move || {
+        let _lock = lock;
         let gate = Arc::new(Gate::new(Some(config.data.join("requests.log"))));
         let engine = Engine {
             store, api: Api::new(gate.clone()), gate, events, remember: config.remember, session: None, live: None, connected: false, synced: false,
@@ -90,6 +94,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
 
 enum Done {
     Login(Result<Session, Error>),
+    Logout(Result<(), Error>),
     Lists(Result<Lists, Error>, bool),
     Presence(Result<Vec<(String, Status)>, Error>),
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
@@ -273,15 +278,15 @@ impl Engine {
             }
             Command::Resume => {
                 self.gate.resume();
-                self.tell(if self.connected { Event::Online } else { Event::Connecting });
+                self.tell(if self.synced { Event::Online } else { Event::Connecting });
             }
             Command::Logout => {
                 if let Some(s) = self.session.clone() {
                     self.end(None, true)?;
                     let api = self.api.clone();
                     self.job(async move {
-                        let _ = api.logout(&s).await;
-                        Done::Nothing
+                        // The window can be closed any moment now, so don't sit out a long pause.
+                        Done::Logout(tokio::time::timeout(Duration::from_secs(10), api.logout(&s)).await.unwrap_or(Err(Error::Unreachable)))
                     });
                 }
             }
@@ -293,7 +298,11 @@ impl Engine {
 
     fn finished(&mut self, done: Done) -> Stored {
         match done {
-            Done::Nothing => {}
+            Done::Nothing | Done::Logout(Ok(()) | Err(Error::LoggedOut)) => {}
+            Done::Logout(Err(_)) => if self.session.is_none() {
+                let reason = "Logged out on this PC. The server could not be told, so that login stays valid there until it expires.";
+                self.tell(Event::LoggedOut { reason: Some(reason.into()), code_needed: false });
+            },
             Done::Login(Ok(s)) => {
                 let same = self.store.meta("server")?.as_ref() == Some(&s.server) && self.store.meta("uid")?.as_ref() == Some(&s.uid);
                 if !same {
@@ -461,12 +470,15 @@ impl Engine {
             self.progress = progress;
             self.tell(Event::Progress { done: progress.0, total: progress.1 });
         }
-        if self.pages.iter().any(|p| p.who == Who::Background) {
-            return Ok(());
-        }
         // Then the open chat's edits and deletions, once it has been open for a moment. Then everything else, newest first.
         let recheck = self.open.as_ref().filter(|rid| self.current.contains(*rid) && !self.checked.contains(*rid) && !self.refused.contains(*rid)
             && self.opened_at.elapsed() > Duration::from_secs(2)).cloned();
+        if let Some(rid) = &recheck {
+            self.cancel(|p| p.who == Who::Background && &p.rid != rid);
+        }
+        if self.pages.iter().any(|p| p.who == Who::Background) {
+            return Ok(());
+        }
         let next = recheck.or_else(|| rooms.into_iter().map(|r| r.rid)
             .find(|rid| !self.current.contains(rid) && !self.refused.contains(rid) && !self.pages.iter().any(|p| &p.rid == rid)));
         match next {

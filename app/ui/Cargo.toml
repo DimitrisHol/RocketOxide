@@ -11,3 +11,5 @@ driver = ["gpui-kit/driver-in-release"]
 [dependencies]
 rocketoxide-core = { path = "../core" }
 gpui-kit = "1"
+jiff = "1"
+tokio = { version = "1", features = ["sync"] }

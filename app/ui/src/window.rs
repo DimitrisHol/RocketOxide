@@ -1,0 +1,683 @@
+//! The one window: login, chat list, messages and search.
+
+use crate::format::{short, snippet};
+use crate::rows::{self, Row};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use rocketoxide_core::engine::{Command, Event, Handle};
+use rocketoxide_core::model::{Message, RoomKind, Status};
+use rocketoxide_core::store::{Hit, Room, Store, fold};
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-k", FocusSearch, None),
+        KeyBinding::new("ctrl-f", FocusSearch, None),
+        KeyBinding::new("alt-down", NextChat, None),
+        KeyBinding::new("alt-up", PreviousChat, None),
+        KeyBinding::new("escape", CloseSearch, Some("ChatSearch > Input")),
+        KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
+        KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
+    ]);
+}
+
+/// Messages put on screen when a chat opens. More are added while scrolling back.
+const SCREEN: usize = 200;
+/// Around a search result, at most this many newer messages are loaded with it.
+const AROUND: usize = 2000;
+const EVERYTHING: usize = 1_000_000;
+
+pub struct Problem(pub SharedString);
+
+impl Render for Problem {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().items_center().justify_center().child(self.0.clone())
+    }
+}
+
+enum Connection {
+    Connecting,
+    Online,
+    Offline { until: Instant },
+    Stopped(SharedString),
+}
+
+enum Item {
+    Title(&'static str),
+    Chat(usize),
+}
+
+enum Found {
+    Title(SharedString),
+    Chat(Room),
+    Message { hit: Box<Hit>, line: SharedString, marks: Vec<Range<usize>>, about: SharedString, time: SharedString },
+}
+
+struct Login {
+    server: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    code: Entity<InputState>,
+    code_needed: bool,
+    busy: bool,
+    error: Option<SharedString>,
+}
+
+/// How long something took from the click to the finished picture. Written only when RO_TIMING names a file.
+/// `work` leaves out the wait for the screen's next refresh, which depends on the screen and not on us.
+struct Timing {
+    what: &'static str,
+    started: Instant,
+    database: Duration,
+    work: Duration,
+}
+
+impl Timing {
+    fn write(self) {
+        let Some(file) = std::env::var_os("RO_TIMING") else { return };
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.;
+            let _ = writeln!(f, "{} {:.2} {:.2} {:.2}", self.what, ms(self.started.elapsed()), ms(self.work), ms(self.database));
+        }
+    }
+}
+
+pub struct ChatWindow {
+    engine: Handle,
+    store: Store,
+    session: Option<SharedString>,
+    connection: Connection,
+    login: Login,
+    rooms: Vec<Room>,
+    items: Vec<Item>,
+    statuses: HashMap<String, Status>,
+    progress: (usize, usize),
+    list_scroll: UniformListScrollHandle,
+
+    open: Option<String>,
+    messages: Vec<Message>,
+    rows: Rc<Vec<Row>>,
+    marked: Option<SharedString>,
+    scroller: Entity<MessageScrollerState>,
+    /// False when showing the surroundings of an old search result that don't reach the present.
+    at_latest: bool,
+    around: bool,
+    asked_older: bool,
+    no_older: bool,
+    loading: Option<Instant>,
+    error: Option<SharedString>,
+
+    search: Entity<InputState>,
+    search_store: Arc<Mutex<Store>>,
+    search_serial: Arc<AtomicU64>,
+    found: Option<Vec<Found>>,
+    chosen: usize,
+    found_scroll: UniformListScrollHandle,
+
+    leaving: bool,
+    focus: FocusHandle,
+    timing: Option<Timing>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ChatWindow {
+    pub fn new(engine: Handle, events: UnboundedReceiver<Event>, store: Store, search_store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let server = store.meta("server").ok().flatten().unwrap_or_else(|| "http://localhost:3000".into());
+        let user = store.meta("username").ok().flatten().unwrap_or_default();
+        let login = Login {
+            server: cx.new(|cx| InputState::new(window, cx).default_value(server)),
+            user: cx.new(|cx| InputState::new(window, cx).default_value(user)),
+            password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            code: cx.new(|cx| InputState::new(window, cx)),
+            code_needed: false, busy: false, error: None,
+        };
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats and messages (Ctrl+K)"));
+        let mut subscriptions = vec![
+            cx.subscribe_in(&search, window, |this, _, e: &InputEvent, window, cx| match e {
+                InputEvent::Change => this.run_search(cx),
+                InputEvent::PressEnter { .. } => this.open_chosen(window, cx),
+                _ => {}
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| Theme::sync_system_appearance(Some(window), cx)),
+        ];
+        for field in [&login.server, &login.user, &login.password, &login.code] {
+            subscriptions.push(cx.subscribe_in(field, window, |this, _, e: &InputEvent, window, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    this.log_in(window, cx);
+                }
+            }));
+        }
+        Self::listen(events, cx);
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
+        Self {
+            engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
+            list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
+            at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
+            search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
+            found_scroll: UniformListScrollHandle::new(), leaving: false, focus: cx.focus_handle(), timing: None, _subscriptions: subscriptions,
+        }
+    }
+
+    fn listen(mut events: UnboundedReceiver<Event>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = events.recv().await {
+                // Everything that has already arrived is handled in one go, and drawn once.
+                let mut batch = vec![first];
+                while let Ok(e) = events.try_recv() {
+                    if !batch.contains(&e) {
+                        batch.push(e);
+                    }
+                }
+                if this.update(cx, |this, cx| batch.into_iter().for_each(|e| this.event(e, cx))).is_err() {
+                    return;
+                }
+            }
+        }).detach();
+        // Countdowns need a redraw every second, but only while one is on screen.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.loading.is_some() || matches!(this.connection, Connection::Offline { .. }) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        }).detach();
+    }
+
+    fn event(&mut self, e: Event, cx: &mut Context<Self>) {
+        match e {
+            Event::LoggedIn { username, .. } => {
+                self.session = Some(username.into());
+                (self.login.busy, self.login.error, self.login.code_needed) = (false, None, false);
+            }
+            Event::LoggedOut { reason, code_needed } => {
+                self.session = None;
+                self.login.busy = false;
+                self.login.code_needed = code_needed;
+                self.login.error = reason.map(Into::into);
+                self.close_chat(cx);
+                self.found = None;
+                self.statuses.clear();
+            }
+            Event::Connecting => self.connection = Connection::Connecting,
+            Event::Online => self.connection = Connection::Online,
+            Event::Offline { retry_in } => {
+                self.connection = Connection::Offline { until: Instant::now() + retry_in };
+                self.loading = None;
+            }
+            Event::Stopped(why) => {
+                self.connection = Connection::Stopped(why.into());
+                self.loading = None;
+            }
+            Event::Rooms => self.load_rooms(cx),
+            Event::Messages(rid) => if self.open.as_ref() == Some(&rid) {
+                self.asked_older = false;
+                self.reload(cx);
+            },
+            Event::Statuses(list) => self.statuses.extend(list),
+            Event::Loading { rid, wait } => if self.open.as_ref() == Some(&rid) {
+                self.loading = Some(Instant::now() + wait);
+            },
+            Event::Loaded { rid, error } => if self.open.as_ref() == Some(&rid) {
+                self.loading = None;
+                self.no_older |= error.is_some();
+                self.error = error.map(Into::into);
+            },
+            Event::Progress { done, total } => self.progress = (done, total),
+        }
+        cx.notify();
+    }
+
+    // ---- login
+
+    fn log_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let read = |f: &Entity<InputState>, cx: &App| f.read(cx).value().to_string();
+        let (server, user, password, code) = (read(&self.login.server, cx), read(&self.login.user, cx), read(&self.login.password, cx), read(&self.login.code, cx));
+        if self.login.busy || self.session.is_some() {
+            return;
+        }
+        if user.trim().is_empty() || password.is_empty() {
+            self.login.error = Some("Enter your username and password.".into());
+            return cx.notify();
+        }
+        self.login.busy = true;
+        self.login.error = None;
+        let code = Some(code.trim().to_owned()).filter(|c| !c.is_empty());
+        if !self.login.code_needed || code.is_some() {
+            self.login.code.update(cx, |f, cx| f.set_value("", window, cx));
+        }
+        self.engine.send(Command::Login { server, user: user.trim().to_owned(), password, code });
+        cx.notify();
+    }
+
+    fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leaving {
+            self.leaving = true; // asks once more, and forgets the question after a few seconds
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                this.update(cx, |this, cx| { this.leaving = false; cx.notify(); }).ok();
+            }).detach();
+            return cx.notify();
+        }
+        self.leaving = false;
+        self.login.password.update(cx, |f, cx| f.set_value("", window, cx));
+        self.search.update(cx, |f, cx| f.set_value("", window, cx));
+        self.engine.send(Command::Logout);
+    }
+
+    // ---- chats
+
+    fn load_rooms(&mut self, cx: &mut Context<Self>) {
+        self.rooms = self.store.rooms().unwrap_or_default();
+        self.items.clear();
+        let unread = |r: &Room| r.unread > 0 || r.alert;
+        let groups: [(&'static str, &dyn Fn(&Room) -> bool); 3] = [
+            ("Unread", &unread),
+            ("Channels", &|r| !unread(r) && r.kind != RoomKind::Direct),
+            ("Direct messages", &|r| !unread(r) && r.kind == RoomKind::Direct),
+        ];
+        for (title, belongs) in groups {
+            let start = self.items.len();
+            self.items.push(Item::Title(title));
+            self.items.extend(self.rooms.iter().enumerate().filter(|(_, r)| belongs(r)).map(|(i, _)| Item::Chat(i)));
+            if self.items.len() == start + 1 {
+                self.items.pop();
+            }
+        }
+        if self.open.as_ref().is_some_and(|rid| !self.rooms.iter().any(|r| &r.rid == rid)) {
+            self.close_chat(cx);
+        }
+    }
+
+    fn close_chat(&mut self, cx: &mut Context<Self>) {
+        self.open = None;
+        self.messages.clear();
+        self.rows = Rc::default();
+        self.scroller.update(cx, |s, cx| s.reset(0, cx));
+        self.engine.send(Command::Open(None));
+    }
+
+    fn open_chat(&mut self, rid: String, hit: Option<&Message>, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        self.messages = match hit {
+            Some(m) => {
+                let mut v = self.store.before(&rid, m.ts, 50).unwrap_or_default();
+                v.extend(self.store.since(&rid, m.ts, AROUND).unwrap_or_default());
+                v
+            }
+            None => self.store.latest(&rid, SCREEN).unwrap_or_default(),
+        };
+        self.around = hit.is_some();
+        self.at_latest = hit.is_none_or(|m| self.messages.iter().filter(|x| x.ts >= m.ts).count() < AROUND);
+        self.marked = hit.map(|m| m.id.clone().into());
+        (self.asked_older, self.no_older, self.loading, self.error) = (false, false, None, None);
+        let coverage = self.store.room(&rid).ok().flatten().and_then(|r| r.coverage);
+        let database = started.elapsed();
+        self.rows = Rc::new(rows::build(&self.messages, coverage));
+        let target = self.marked.as_ref().and_then(|id| self.rows.iter().position(|r| matches!(r, Row::Message { id: i, .. } if i == id)));
+        let count = self.rows.len();
+        self.scroller.update(cx, |s, cx| {
+            s.reset(count, cx);
+            if let Some(ix) = target {
+                s.scroll_to_item(ix.saturating_sub(3), cx); // a few lines above it, for context
+            }
+        });
+        if self.open.as_ref() != Some(&rid) {
+            self.engine.send(Command::Open(Some(rid.clone())));
+        }
+        self.open = Some(rid);
+        self.timing = Some(Timing { what: if hit.is_some() { "open-result" } else { "open-chat" }, started, database, work: started.elapsed() });
+        cx.notify();
+    }
+
+    /// Reads the open chat again after a change, and replaces only the lines that differ.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(rid) = self.open.clone() else { return };
+        self.messages = match self.messages.first() {
+            Some(first) if self.around || self.messages.len() >= SCREEN => {
+                self.store.since(&rid, first.ts, if self.at_latest { EVERYTHING } else { self.messages.len() })
+            }
+            _ => self.store.latest(&rid, SCREEN),
+        }.unwrap_or_default();
+        self.show(&rid, cx);
+    }
+
+    fn show(&mut self, rid: &str, cx: &mut Context<Self>) {
+        let coverage = self.store.room(rid).ok().flatten().and_then(|r| r.coverage);
+        let new = rows::build(&self.messages, coverage);
+        if let Some((old, count)) = rows::difference(&self.rows, &new) {
+            self.rows = Rc::new(new);
+            self.scroller.update(cx, |s, cx| { s.splice(old, count, cx); });
+            cx.notify();
+        }
+    }
+
+    /// Adds older messages from the database, or asks the server when it holds more than we do.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let (Some(rid), Some(first)) = (self.open.clone(), self.messages.first()) else { return };
+        let mut older = self.store.before(&rid, first.ts + 1, SCREEN).unwrap_or_default();
+        older.retain(|m| m.ts < first.ts || !self.messages.iter().take_while(|x| x.ts == m.ts).any(|x| x.id == m.id));
+        if !older.is_empty() {
+            older.append(&mut self.messages);
+            self.messages = older;
+            return self.show(&rid, cx);
+        }
+        let more = self.store.room(&rid).ok().flatten().and_then(|r| r.coverage).is_none_or(|c| c.has_older);
+        if !more {
+            self.no_older = true;
+        } else if matches!(self.connection, Connection::Online) && !self.asked_older {
+            self.asked_older = true;
+            self.engine.send(Command::Older(rid));
+        }
+    }
+
+    fn step_chat(&mut self, by: isize, cx: &mut Context<Self>) {
+        let order: Vec<usize> = self.items.iter().filter_map(|i| match i { Item::Chat(r) => Some(*r), _ => None }).collect();
+        if order.is_empty() {
+            return;
+        }
+        let at = order.iter().position(|r| Some(&self.rooms[*r].rid) == self.open.as_ref());
+        let next = at.map_or(0, |i| (i as isize + by).clamp(0, order.len() as isize - 1) as usize);
+        self.open_chat(self.rooms[order[next]].rid.clone(), None, cx);
+        self.show_in_list();
+    }
+
+    /// Scrolls the chat list to the open chat.
+    fn show_in_list(&self) {
+        if let Some(line) = self.items.iter().position(|i| matches!(i, Item::Chat(r) if Some(&self.rooms[*r].rid) == self.open.as_ref())) {
+            self.list_scroll.scroll_to_item(line, ScrollStrategy::Center);
+        }
+    }
+
+    // ---- search
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let typed = self.search.read(cx).value().to_string();
+        let serial = self.search_serial.fetch_add(1, Ordering::Relaxed) + 1;
+        let wanted = fold(typed.trim());
+        if wanted.is_empty() {
+            self.found = None;
+            return cx.notify();
+        }
+        let started = Instant::now();
+        let chats: Vec<Room> = self.rooms.iter().filter(|r| {
+            let name = fold(&format!("{} {}", r.display, r.name));
+            wanted.split_whitespace().all(|w| name.contains(w))
+        }).take(8).cloned().collect();
+        let (store, current) = (self.search_store.clone(), self.search_serial.clone());
+        cx.spawn(async move |this, cx| {
+            let query = typed.clone();
+            let result = cx.background_executor().spawn(async move {
+                let store = store.lock().unwrap();
+                // Another letter was typed while this one waited.
+                (current.load(Ordering::Relaxed) == serial).then(|| {
+                    let t = Instant::now();
+                    let hits = store.search(&query, 100).unwrap_or_default();
+                    (hits, t.elapsed())
+                })
+            }).await;
+            let Some((hits, database)) = result else { return };
+            this.update(cx, |this, cx| {
+                if this.search_serial.load(Ordering::Relaxed) != serial {
+                    return;
+                }
+                let mut found = Vec::new();
+                if !chats.is_empty() {
+                    found.push(Found::Title("Chats".into()));
+                    found.extend(chats.into_iter().map(Found::Chat));
+                }
+                found.push(Found::Title(match hits.len() {
+                    0 => "No stored messages match".into(),
+                    100.. => "Messages (newest 100)".into(),
+                    _ => "Messages".into(),
+                }));
+                found.extend(hits.into_iter().map(|h| {
+                    let (line, marks) = snippet(&h.message.body, &typed);
+                    let place = match h.kind { RoomKind::Direct => h.room.clone(), _ => format!("#{}", h.room) };
+                    Found::Message { line: line.into(), marks, about: format!("{} in {place}", h.message.sender).into(), time: short(h.message.ts).into(), hit: Box::new(h) }
+                }));
+                this.chosen = found.iter().position(|f| !matches!(f, Found::Title(_))).unwrap_or(0);
+                this.found = Some(found);
+                this.found_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.timing = Some(Timing { what: "search", started, database, work: started.elapsed() });
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_serial.fetch_add(1, Ordering::Relaxed);
+        self.search.update(cx, |f, cx| f.set_value("", window, cx));
+        self.found = None;
+        self.show_in_list();
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn step_result(&mut self, by: isize, cx: &mut Context<Self>) {
+        let Some(found) = &self.found else { return };
+        let mut i = self.chosen as isize + by;
+        while found.get(i.max(0) as usize).is_some_and(|f| matches!(f, Found::Title(_))) && i > 0 {
+            i += by;
+        }
+        if i > 0 && (i as usize) < found.len() {
+            self.chosen = i as usize;
+            self.found_scroll.scroll_to_item(self.chosen, ScrollStrategy::Center);
+            cx.notify();
+        }
+    }
+
+    fn open_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(found) = self.found.as_ref().and_then(|f| f.get(self.chosen)) else { return };
+        match found {
+            Found::Title(_) => {}
+            Found::Chat(r) => {
+                let rid = r.rid.clone();
+                self.open_chat(rid, None, cx);
+                self.close_search(window, cx);
+            }
+            // The results stay, so the next one is one key away.
+            Found::Message { hit, .. } => {
+                let m = hit.message.clone();
+                self.open_chat(m.rid.clone(), Some(&m), cx);
+            }
+        }
+    }
+
+    // ---- drawing
+
+    fn dot(&self, r: &Room, cx: &App) -> AnyElement {
+        let t = cx.theme();
+        if r.kind != RoomKind::Direct {
+            return div().w(px(14.)).flex_none().text_center().text_color(t.muted_foreground).child(if r.kind == RoomKind::Channel { "#" } else { "◆" }).into_any_element();
+        }
+        let status = r.other_uid.as_ref().and_then(|u| self.statuses.get(u)).copied().unwrap_or_default();
+        let dot = div().size(px(9.)).rounded_full();
+        div().w(px(14.)).flex_none().flex().justify_center().child(match status {
+            Status::Online => dot.bg(t.success),
+            Status::Away => dot.bg(t.warning),
+            Status::Busy => dot.bg(t.danger),
+            Status::Offline => dot.border_1().border_color(t.muted_foreground),
+        }).into_any_element()
+    }
+
+    fn draw_item(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        match &self.items[i] {
+            Item::Title(title) => div().h(px(30.)).px_3().pt_2().text_xs().font_semibold().text_color(t.muted_foreground).child(*title).into_any_element(),
+            Item::Chat(r) => {
+                let r = &self.rooms[*r];
+                let (selected, unread) = (self.open.as_ref() == Some(&r.rid), r.unread > 0 || r.alert);
+                let rid = r.rid.clone();
+                let row = h_flex().id(SharedString::from(format!("chat-{}", r.name))).role(Role::Button).aria_label(r.display.clone())
+                    .h(px(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+                    .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.hover(|d| d.bg(t.list_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        this.open_chat(rid.clone(), None, cx);
+                    }))
+                    .child(self.dot(r, cx))
+                    .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
+                    .when(r.unread > 0, |d| d.child(div().flex_none().px_1p5().rounded_full().text_xs().text_color(t.primary_foreground)
+                        .bg(if r.mentions > 0 { t.danger } else { t.primary }).child(r.unread.to_string())));
+                div().w_full().px_2().child(row.test_support()).into_any_element()
+            }
+        }
+    }
+
+    fn draw_found(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let Some(f) = self.found.as_ref().and_then(|f| f.get(i)) else { return div().into_any_element() };
+        if let Found::Title(title) = f {
+            return div().h(px(48.)).px_3().pt(px(26.)).text_xs().font_semibold().text_color(t.muted_foreground).child(title.clone()).into_any_element();
+        }
+        let row = h_flex().id(("found", i)).h(px(48.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+            .when(i == self.chosen, |d| d.bg(t.list_active)).when(i != self.chosen, |d| d.hover(|d| d.bg(t.list_hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.chosen = i;
+                this.open_chosen(window, cx);
+            }));
+        let row = match f {
+            Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
+            Found::Message { line, marks, about, time, .. } => {
+                let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(0.35)), ..Default::default() };
+                row.child(v_flex().flex_1().min_w_0()
+                    .child(h_flex().gap_2().text_xs().text_color(t.muted_foreground).child(div().flex_1().min_w_0().truncate().child(about.clone())).child(time.clone()))
+                    .child(div().truncate().child(StyledText::new(line.clone()).with_highlights(marks.iter().map(|r| (r.clone(), mark))))))
+            }
+            Found::Title(_) => row,
+        };
+        div().w_full().px_2().child(row.test_support()).into_any_element()
+    }
+
+    fn draw_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let (muted, border, side) = (t.muted_foreground, t.sidebar_border, t.sidebar);
+        let list = match &self.found {
+            Some(f) => uniform_list("found", f.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_found(i, cx)).collect::<Vec<_>>()))
+                .track_scroll(&self.found_scroll),
+            None => uniform_list("chats", self.items.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_item(i, cx)).collect::<Vec<_>>()))
+                .track_scroll(&self.list_scroll),
+        };
+        let (done, total) = self.progress;
+        v_flex().w(px(300.)).flex_none().h_full().border_r_1().border_color(border).bg(side)
+            .child(div().key_context("ChatSearch").p_2().child(Input::new(&self.search).id("search").small().cleanable(true).aria_label("Search").prefix(Icon::new(IconName::Search).small().text_color(muted))))
+            .children(self.draw_connection(cx))
+            .child(list.flex_1().min_h_0().pb_2())
+            .child(h_flex().flex_none().px_3().py_1().gap_2().border_t_1().border_color(border).text_xs().text_color(muted)
+                .child(div().flex_1().min_w_0().truncate().child(if done < total { format!("Storing recent history: {done} of {total} chats") } else { self.session.clone().unwrap_or_default().to_string() }))
+                .child(Button::new("log-out").ghost().xsmall().label(if self.leaving { "Delete stored messages and log out?" } else { "Log out" })
+                    .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)))))
+    }
+
+    fn draw_connection(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let t = cx.theme();
+        let (text, stopped): (SharedString, bool) = match &self.connection {
+            Connection::Online => return None,
+            Connection::Connecting => ("Connecting…".into(), false),
+            Connection::Offline { until } => (match until.saturating_duration_since(Instant::now()).as_secs() {
+                0 => "Offline. Connecting…".to_owned(),
+                s => format!("Offline. Trying again in {s} s."),
+            }.into(), false),
+            Connection::Stopped(why) => (why.clone(), true),
+        };
+        Some(h_flex().mx_2().mb_1().px_2().py_1().gap_2().rounded_md().text_xs().bg(t.warning.opacity(0.18)).child(div().flex_1().min_w_0().child(text))
+            .when(stopped, |d| d.child(Button::new("resume").xsmall().label("Try again").on_click(cx.listener(|this, _, _, cx| {
+                this.engine.send(Command::Resume);
+                cx.notify();
+            })))))
+    }
+
+    fn draw_chat(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (muted, border) = (t.muted_foreground, t.border);
+        let Some(room) = self.open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid)) else {
+            return div().size_full().flex().items_center().justify_center().text_color(muted).child("Pick a chat on the left, or press Ctrl+K to search.").into_any_element();
+        };
+        let note: Option<SharedString> = match (&self.error, self.loading) {
+            (Some(e), _) => Some(e.clone()),
+            (None, Some(until)) => Some(match until.saturating_duration_since(Instant::now()).as_secs() {
+                0 => "Loading…".into(),
+                s => format!("Loading in {s} s, to go easy on the server").into(),
+            }),
+            _ => None,
+        };
+        let (rows, marked) = (self.rows.clone(), self.marked.clone());
+        v_flex().size_full().min_w_0()
+            .child(h_flex().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(border)
+                .child(self.dot(room, cx)).child(div().font_semibold().truncate().child(room.display.clone()))
+                .child(div().flex_1()).children(note.map(|n| div().text_xs().text_color(muted).child(n))))
+            .child(div().flex_1().min_h_0().child(
+                MessageScroller::new("messages", self.scroller.clone(), move |i, _, cx| match rows.get(i) {
+                    Some(row) => rows::draw(row, matches!((row, &marked), (Row::Message { id, .. }, Some(m)) if id == m), cx),
+                    None => div().into_any_element(),
+                }).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
+            .when(!self.at_latest, |d| d.child(h_flex().flex_none().justify_center().py_1().child(Button::new("newest").small().label("Show newest messages")
+                .on_click(cx.listener(|this, _, _, cx| if let Some(rid) = this.open.clone() { this.open_chat(rid, None, cx) })))))
+            .child(div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only for now. Sending messages comes next."))
+            .into_any_element()
+    }
+
+    fn draw_login(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let field = |name: &'static str, state: &Entity<InputState>| v_flex().gap_1().child(div().text_sm().child(name)).child(Input::new(state).id(name).aria_label(name));
+        div().size_full().flex().items_center().justify_center().bg(t.background).text_color(t.foreground).child(
+            v_flex().w(px(340.)).gap_3()
+                .child(div().text_xl().font_semibold().child("RocketOxide"))
+                .child(field("Server", &self.login.server)).child(field("Username", &self.login.user)).child(field("Password", &self.login.password))
+                .when(self.login.code_needed, |d| d.child(field("Code", &self.login.code)))
+                .children(self.login.error.clone().map(|e| div().text_sm().text_color(t.danger).child(e)))
+                .child(Button::new("log-in").primary().label(if self.login.busy { "Logging in…" } else { "Log in" }).disabled(self.login.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx))))
+                .child(div().text_xs().text_color(t.muted_foreground).child("This version only connects to the test server on this PC.")),
+        ).into_any_element()
+    }
+}
+
+impl Render for ChatWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let drawing = Instant::now();
+        if self.session.is_none() {
+            return self.draw_login(cx);
+        }
+        if !self.no_older && !self.asked_older && !self.messages.is_empty() && self.scroller.read(cx).logical_scroll_top().item_ix < 10 {
+            let this = cx.weak_entity();
+            window.defer(cx, move |_, cx| { this.update(cx, |this, cx| this.load_older(cx)).ok(); });
+        }
+        let t = cx.theme();
+        h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |f, cx| f.focus(window, cx))))
+            .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
+            .on_action(cx.listener(|this, _: &NextResult, _, cx| this.step_result(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousResult, _, cx| this.step_result(-1, cx)))
+            .on_action(cx.listener(|this, _: &NextChat, _, cx| this.step_chat(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousChat, _, cx| this.step_chat(-1, cx)))
+            .child(self.draw_side(cx))
+            .child(div().flex_1().h_full().min_w_0().child(self.draw_chat(cx)))
+            // Painted last, so everything else is done by then.
+            .children(self.timing.take().map(|mut t| canvas(|_, _, _| (), move |_, _, _, _| {
+                t.work += drawing.elapsed();
+                t.write();
+            }).absolute().size_0()))
+            .into_any_element()
+    }
+}

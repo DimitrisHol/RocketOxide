@@ -1,8 +1,9 @@
 // Sits between the app and the local test server. Adds the 135 ms round trip and can misbehave on command.
 // It counts every request, so tests can check from the server's side what the app really sent.
+// Each proxy gets a made-up address, as if its app ran on a PC of its own, because the server's limit counts per address.
 const http = require('http'), net = require('net');
 module.exports = ({ port, oneWay = 67 }) => {
-  const sockets = new Set(), p = { mode: 'ok', log: [], started: Date.now() };
+  const sockets = new Set(), p = { mode: 'ok', log: [], started: Date.now() }, address = `10.${Math.random() * 250 | 0}.${Math.random() * 250 | 0}.${port % 250}`;
   const later = f => setTimeout(f, oneWay);
   const server = http.createServer((q, a) => {
     const body = [], entry = { t: Date.now(), path: q.url.split('?')[0].replace('/api/v1/', ''), mode: p.mode };
@@ -13,7 +14,7 @@ module.exports = ({ port, oneWay = 67 }) => {
       if (entry.mode === 'limit') return answer(429, { success: false, error: 'Error, too many requests. [error-too-many-requests]' }, { 'x-ratelimit-reset': String(Date.now() + 10_000) });
       if (entry.mode === 'hang') return;
       later(() => {
-        const r = http.request({ host: '127.0.0.1', port: 3000, path: q.url, method: q.method, headers: q.headers, agent: false }, s => { const out = []; s.on('data', d => out.push(d)); s.on('end', () => later(() => { entry.status = s.statusCode; a.writeHead(s.statusCode, s.headers); a.end(Buffer.concat(out)); })); });
+        const r = http.request({ host: '127.0.0.1', port: 3000, path: q.url, method: q.method, headers: { ...q.headers, 'x-real-ip': address }, agent: false }, s => { const out = []; s.on('data', d => out.push(d)); s.on('end', () => later(() => { entry.status = s.statusCode; a.writeHead(s.statusCode, s.headers); a.end(Buffer.concat(out)); })); });
         r.on('error', () => a.destroy()); r.end(Buffer.concat(body));
       });
     });

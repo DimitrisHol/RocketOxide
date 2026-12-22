@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
 use rocketoxide_core::engine::{Command, Event, Handle};
-use rocketoxide_core::files::{Progress, Wanted};
+use rocketoxide_core::files::{Attachment, Progress, Wanted};
 use rocketoxide_core::markup::Target;
 use rocketoxide_core::model::{File, Message, Notification, Person, RoomKind, Status};
 use rocketoxide_core::store::{Hit, Room, Store, fold};
@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 mod picker;
+mod sending;
 mod thread;
 mod writing;
 
@@ -154,6 +155,10 @@ pub struct ChatWindow {
     /// The user is asked whether to really delete it.
     deleting: Option<Message>,
     names: Option<writing::Names>,
+    /// Files that go with the next message, under the id of its chat or thread.
+    attached: HashMap<String, Vec<Attachment>>,
+    uploads: Vec<sending::Upload>,
+    last_upload: u32,
     /// The short wait before the server is asked for people.
     finding: Option<Task<()>>,
     /// A direct chat that was just started, and opens as soon as it is stored.
@@ -260,7 +265,7 @@ impl ChatWindow {
             engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
-            thread: None, picker: None, quoting: None, editing: None, deleting: None, names: None, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            thread: None, picker: None, quoting: None, editing: None, deleting: None, names: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
             active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -341,6 +346,8 @@ impl ChatWindow {
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.thread, self.picker, self.quoting) = (None, None, None, None);
                 (self.editing, self.deleting, self.names, self.finding, self.expected) = (None, None, None, None, None);
+                self.attached.clear();
+                self.uploads.clear();
                 clear_pop_ups(cx);
                 self.take_keyboard(cx);
                 self.statuses.clear();
@@ -364,7 +371,7 @@ impl ChatWindow {
                 self.open_expected(cx);
             }
             Event::People => self.more_people(cx),
-            Event::Upload { .. } => {}
+            Event::Upload { key, state, .. } => self.upload_changed(key, state),
             Event::Direct(rid) => {
                 self.expected = Some(rid);
                 self.open_expected(cx);
@@ -659,10 +666,22 @@ impl ChatWindow {
         }
         let Some(rid) = self.open.clone().filter(|_| !self.read_only) else { return };
         let body = self.composer.read(cx).value().to_string();
-        if body.trim().is_empty() || self.refuse_command(&body, cx) {
+        let (empty, files) = (body.trim().is_empty(), self.has_files(&rid));
+        if empty && files && self.quoting.is_some() {
+            self.say("Write something to go with the quote.".into());
+            return cx.notify();
+        }
+        if empty && !files || self.refuse_command(&body, cx) {
             return;
         }
-        self.engine.send(Command::Send { rid: rid.clone(), body, thread: None, quote: self.quoting.take().map(|m| m.id) });
+        // A file can carry text but no quote, so that goes first as a message of its own.
+        let quote = self.quoting.take().map(|m| m.id);
+        if files && quote.is_none() {
+            self.send_files(&rid, None, body);
+        } else {
+            self.engine.send(Command::Send { rid: rid.clone(), body, thread: None, quote });
+            self.send_files(&rid, None, String::new());
+        }
         self.composer.update(cx, |c, cx| c.set_value("", window, cx));
         self.keep_draft(cx);
         if self.at_latest {
@@ -841,7 +860,6 @@ impl ChatWindow {
             let name = fold(&format!("{} {}", r.display, r.name));
             wanted.split_whitespace().all(|w| name.contains(w))
         }).take(8).cloned().collect();
-        let people: Vec<Person> = self.known(&typed, 20).into_iter().filter(|p| !self.rooms.iter().any(|r| r.kind == RoomKind::Direct && r.name == p.username)).take(5).collect();
         self.ask_for_people(typed.clone(), cx);
         let (store, current) = (self.search_store.clone(), self.search_serial.clone());
         cx.spawn(async move |this, cx| {
@@ -865,10 +883,7 @@ impl ChatWindow {
                     found.push(Found::Title("Chats".into()));
                     found.extend(chats.into_iter().map(Found::Chat));
                 }
-                if !people.is_empty() {
-                    found.push(Found::Title("Start a new chat".into()));
-                    found.extend(people.into_iter().map(Found::Person));
-                }
+                found.extend(this.strangers(&typed));
                 found.push(Found::Title(match hits.len() {
                     0 => "No stored messages match".into(),
                     100.. => "Messages (newest 100)".into(),
@@ -1076,7 +1091,7 @@ impl ChatWindow {
     fn draw_chat(&self, cx: &mut Context<Self>) -> AnyElement {
         let tools = self.tools(Place::Chat, cx);
         let t = cx.theme();
-        let (muted, border) = (t.muted_foreground, t.border);
+        let (muted, border, over) = (t.muted_foreground, t.border, t.link.opacity(0.08));
         let Some(room) = self.open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid)) else {
             return div().size_full().flex().items_center().justify_center().text_color(muted).child("Pick a chat on the left, or press Ctrl+K to search.").into_any_element();
         };
@@ -1090,7 +1105,8 @@ impl ChatWindow {
             _ => None,
         };
         let (rows, marked) = (self.rows.clone(), self.marked.clone());
-        v_flex().size_full().min_w_0()
+        v_flex().size_full().min_w_0().drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| this.drop_files(Place::Chat, files, window, cx)))
             .child(h_flex().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(border)
                 .child(self.dot(room, cx)).child(div().font_semibold().truncate().child(room.display.clone()))
                 .child(div().flex_1()).children(note.map(|n| div().text_xs().text_color(muted).child(n))))
@@ -1102,9 +1118,9 @@ impl ChatWindow {
             .when(!self.at_latest, |d| d.child(h_flex().flex_none().justify_center().py_1().child(Button::new("newest").small().label("Show newest messages")
                 .on_click(cx.listener(|this, _, window, cx| if let Some(rid) = this.open.clone() { this.open_chat(rid, None, window, cx) })))))
             .child(if self.read_only {
-                div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only. Nothing is sent, and no chat is marked as read.")
+                div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only. Nothing is sent, and no chat is marked as read.").into_any_element()
             } else {
-                self.draw_compose(Place::Chat, Textarea::new(&self.composer).accessibility_id("compose").aria_label("Message"), cx)
+                self.draw_compose(Place::Chat, Textarea::new(&self.composer).accessibility_id("compose").aria_label("Message"), cx).into_any_element()
             })
             .into_any_element()
     }

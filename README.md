@@ -41,7 +41,7 @@ With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder
 
 The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read. Most icons come with the toolkit, and the others are from [Lucide](https://lucide.dev), under its [licence](app/ui/icons/LICENSE).
 
-Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. To start a direct chat with someone new, search for their name.
+Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
 
 ## Test server
 
@@ -90,7 +90,7 @@ cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures` and `themes`. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending` and `themes`. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

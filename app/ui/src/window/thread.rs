@@ -97,10 +97,15 @@ impl ChatWindow {
         let Some(t) = self.thread.as_ref().filter(|_| !self.read_only) else { return };
         let (rid, id, composer, scroller) = (t.rid.clone(), t.id.clone(), t.composer.clone(), t.scroller.clone());
         let body = composer.read(cx).value().to_string();
-        if body.trim().is_empty() || self.refuse_command(&body, cx) {
+        let files = self.has_files(&id);
+        if body.trim().is_empty() && !files || self.refuse_command(&body, cx) {
             return;
         }
-        self.engine.send(Command::Send { rid, body, thread: Some(id.clone()), quote: None });
+        if files {
+            self.send_files(&rid, Some(&id), body);
+        } else {
+            self.engine.send(Command::Send { rid, body, thread: Some(id.clone()), quote: None });
+        }
         composer.update(cx, |c, cx| c.set_value("", window, cx));
         self.keep_text(id, String::new());
         scroller.update(cx, |s, cx| s.scroll_to_end(cx));
@@ -114,7 +119,10 @@ impl ChatWindow {
     pub(super) fn draw_thread(&self, t: &Thread, window: &Window, cx: &mut Context<Self>) -> Div {
         let (rows, marked, tools) = (t.rows.clone(), self.marked.clone(), self.tools(Place::Thread, cx));
         let theme = cx.theme();
-        v_flex().h_full().min_w_0().map(|d| if Self::beside(window) { d.flex_none().w(px(WIDTH)).border_l_1().border_color(theme.border) } else { d.flex_1() })
+        let over = theme.link.opacity(0.08);
+        v_flex().h_full().min_w_0().drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| this.drop_files(Place::Thread, files, window, cx)))
+           .map(|d| if Self::beside(window) { d.flex_none().w(px(WIDTH)).border_l_1().border_color(theme.border) } else { d.flex_1() })
             .child(h_flex().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(theme.border)
                 .child(div().font_semibold().child("Thread")).child(div().flex_1())
                 .child(Button::new("close-thread").ghost().small().icon(IconName::Close).tooltip("Close the thread (Esc)")

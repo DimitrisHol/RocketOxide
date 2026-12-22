@@ -41,8 +41,9 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 7. **Threads, quotes and reactions.** A thread opens beside the chat, or instead of it in a narrow window. The chat shows each answer as one line.
 8. **Editing and deleting** your own messages. Deleting asks first.
 9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing.
+10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
 
-**After that:** sending files, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
+**After that:** commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 
 ## How it works
 
@@ -124,6 +125,7 @@ Every request goes through one limiter inside the app:
 | Allowed calls | Short fixed list. Anything else is refused inside the app. |
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
 | Pictures and files | A lane of their own, so they never hold up a chat: 2 at a time and at most 20 a minute, of which 18 for pictures |
+| Sending files | One at a time, in a lane of its own, at most 5 a minute. The size is checked against the server's limit first, and nothing is sent again by itself. |
 | Pop-ups | When many chats write at once, one summary instead of a pile, so Windows stays usable |
 | Changes | Sending, editing, marking as read or unread, looking for people and starting a chat: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |
 | Connections | One live connection. Only one copy of the app runs per data folder. |

@@ -1,5 +1,5 @@
 // Clicks and types through the real window against the LOCAL test server.
-// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures themes]
+// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes]
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, shots] = process.argv, results = [];
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
@@ -82,8 +82,8 @@ const talking = async () => {
   const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3234' WHERE key = 'server'"); db.close(); fs.writeFileSync(front, '');
   const w = open(exe, { data, extra: { RO_ACTIVE: front } }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), written = async (box = 'Message') => (await w.do('find label:' + box)).elements?.[0]?.value;
   const get = async id => (await ask(casey, 'chat.getMessage?msgId=' + id)).message, find = async (msg, more = '') => (await ask(casey, `channels.messages?roomId=${rid}&count=50${more}`)).messages.find(m => m.msg.includes(msg));
-  // The buttons of a message show while the mouse is over it.
-  const press = async (id, button) => { const { x, y, width, height } = (await w.do('find id:' + id)).elements[0].bounds; await w.do(`move ${x + width / 2} ${y + height / 2}`, 'wait 100', `click id:${button} within=${id}`, 'wait 200'); };
+  // The buttons of a message show while the mouse is over it. A message that just arrived may still move the others.
+  const press = async (id, button) => { for (let i = 0; ; i++) try { const { x, y, width, height } = (await w.do('find id:' + id)).elements[0].bounds; await w.do(`move ${x + width / 2} ${y + height / 2}`, 'wait 150', `click id:${button} within=${id}`, 'wait 200'); return; } catch (e) { if (i === 4) throw e; await sleep(300); } };
   try {
     await sleep(1000); await w.login('http://127.0.0.1:3234'); await w.until('id:chat-' + name, 15_000); await w.do('click id:chat-' + name); await w.until('id:' + first);
     await press(first, 'answer'); check('threads: the panel opens', await w.has('label:Reply')); await w.do('type An answer', 'key enter', 'wait 300'); await shot('thread');
@@ -114,7 +114,7 @@ const pictures = async () => {
   await upload(casey, rid, 'wide.png', 'image/png', bytes, 'A picture'); await upload(casey, rid, 'σημειώσεις.txt', 'text/plain', text, '');
   const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3235' WHERE key = 'server'"); db.close();
   const w = open(exe, { data, extra: { RO_DOWNLOADS: folder } }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), until = async f => { for (let i = 0; i < 80; i++) { if (await f()) return true; await sleep(100); } return false; };
-  const here = n => { try { return fs.readFileSync(path.join(folder, n)); } catch { return null; } }, fetched = () => p.log.filter(e => e.path.includes('file-upload') && e.status === 200).length;
+  const here = n => { try { return fs.readFileSync(path.join(folder, n)); } catch { return null; } }, fetched = () => p.log.filter(e => e.path.includes('file-upload') && e.path.includes('wide.png') && e.status === 200).length;
   try {
     await sleep(1000); await w.login('http://127.0.0.1:3235'); await w.until('id:chat-' + name, 15_000); await w.do('click id:chat-' + name); check('pictures: the picture has its place', await w.until('id:picture-0') !== null); await until(() => fetched() > 0); await sleep(400); await shot('pictures');
     const before = fetched(); await w.do('click id:picture-0', 'wait 200'); check('pictures: a click shows it large', await w.has('id:picture-large')); check('pictures: and fetches the full one', await until(() => fetched() > before)); await sleep(500); await shot('picture-large');
@@ -122,6 +122,28 @@ const pictures = async () => {
     await w.do('click label:Download'); check('files: a file with a Greek name is saved byte for byte', await until(() => here('σημειώσεις.txt')?.equals(text))); check('files: then it can be shown in its folder', await until(() => w.has('label:"Show in folder"'))); await shot('downloaded');
     const asked = fetched(); await w.do('key alt-down', 'wait 300', 'click id:chat-' + name, 'wait 800'); check('pictures: coming back fetches nothing again', fetched() === asked, `${fetched() - asked} fetched`); check('files: nothing unfinished is left', fs.readdirSync(folder).length === 2, fs.readdirSync(folder).join(', '));
   } catch (e) { check('pictures: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-pictures').catch(() => {}); }
+  await w.close(); p.close(); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
+};
+// Sending files. The dialog of Windows can't be driven, so RO_CHOOSE stands in for it. Never touches the clipboard, which is the user's.
+const sending = async () => {
+  const { png, login, call } = require('./samples.js'), p = await proxy({ port: 3236 }), data = copy(), name = 'sending-' + Date.now(), list = ['Σχέδιο.png', 'notes.txt', 'folder'].map(n => path.join(data, 'mine', n));
+  fs.mkdirSync(list[2], { recursive: true }); fs.writeFileSync(list[0], png(600, 300)); fs.writeFileSync(list[1], 'some notes\n'.repeat(500));
+  const casey = await login('casey.ashford'), rid = (await call(casey, 'channels.create', { name, members: [env.TESTER_USERNAME] })).channel._id, first = (await call(casey, 'chat.postMessage', { roomId: rid, text: 'Send me the files' })).message._id;
+  const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3236' WHERE key = 'server'"); db.close();
+  const w = open(exe, { data, extra: { RO_CHOOSE: list.join('|') } }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), until = async (f, ms = 10_000) => { const t = Date.now(); while (Date.now() - t < ms) { const v = await f(); if (v) return v; await sleep(150); } return null; };
+  const all = async () => (await call(casey, `channels.messages?roomId=${rid}&count=50`)).messages, withFile = async n => (await all()).find(m => m.file?.name === n), none = async () => !(await w.has('id:attached-0')) && !(await w.has('label:Cancel'));
+  try {
+    await sleep(1000); await w.login('http://127.0.0.1:3236'); await w.until('id:chat-' + name, 15_000); await w.do('click id:chat-' + name); await w.until('id:' + first);
+    await w.do('click id:choose-files', 'wait 200'); check('sending: chosen files wait above the message box', await w.has('id:attached-2')); await w.do('click id:detach-2', 'click label:Message', 'type Here they are'); await shot('attached'); check('sending: one can be taken out again', !(await w.has('id:attached-2')) && await w.has('id:attached-1')); check('sending: nothing is sent before Enter', !(await all()).some(m => m.file));
+    await w.do('key enter', 'frame 1'); await shot('uploading'); const picture = await until(() => withFile('Σχέδιο.png')), notes = await until(() => withFile('notes.txt')); check('sending: the text goes with the first file', picture?.msg === 'Here they are', picture?.msg); check('sending: the second one follows without it', notes && !notes.msg); check('sending: and both show in the chat', await until(() => w.has('id:picture-0')) && await until(() => w.has('label:Download')) && await until(none)); await sleep(500); await shot('sent-files');
+    const shape = async () => { const [a] = (await w.do('find id:picture-0')).elements, [b] = (await w.do('find id:download-0')).elements; return { wide: a.bounds.width, ratio: a.bounds.width / a.bounds.height, gap: b.bounds.y - a.bounds.y - a.bounds.height }; }, fits = s => Math.abs(s.ratio - 2) < 0.05 && s.gap < 25, roomy = await shape();
+    await w.do('click label:Message', 'type in the thread later'); const { x, y, width, height } = (await w.do('find id:' + first)).elements[0].bounds; await w.do(`move ${x + width / 2} ${y + height / 2}`, 'wait 100', 'click id:answer within=' + first, 'wait 200', 'click id:choose-files within=write-thread', 'wait 200'); await shot('thread-files');
+    const tight = await shape(); check('sending: a picture shrinks in a narrow chat, and keeps its shape', fits(roomy) && fits(tight) && tight.wide < roomy.wide, JSON.stringify([roomy, tight]));
+    await w.do('click id:detach-0', 'wait 100', 'click label:Reply', 'type For the thread', 'key enter'); const answer = await until(async () => (await call(casey, 'chat.getThreadMessages?tmid=' + first)).messages.find(m => m.file?.name === 'notes.txt')); check('sending: a file goes into a thread, with its text', answer?.msg === 'For the thread', answer?.msg);
+    check('sending: a folder is refused, with a way out', await until(() => w.has('label:Remove'))); await shot('refused'); await w.do('click label:Remove', 'wait 200'); check('sending: and can be removed', !(await w.has('label:Remove'))); await w.do('key escape', 'wait 200'); check('sending: unsent text of the chat is still there', (await w.do('find label:Message')).elements?.[0]?.value === 'in the thread later'); check('sending: three files arrived in all', (await all()).filter(m => m.file).length + (answer && !(await all()).some(m => m._id === answer._id) ? 1 : 0) === 3);
+    p.set('down'); await sleep(1500); await w.do('click id:choose-files', 'wait 100', 'click id:detach-2', 'click id:detach-0', 'click label:Message', 'key enter', 'wait 500'); check('sending: offline it says so, and can be tried again', await until(() => w.has('label:"Try again"'))); await shot('offline-file');
+    check('sending: server never said "too many"', !p.log.some(e => e.status === 429));
+  } catch (e) { check('sending: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-sending').catch(() => {}); }
   await w.close(); p.close(); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
 };
 // The list of themes: sections, favourites, and the keys. Sends nothing.
@@ -140,6 +162,7 @@ const themes = async () => {
   } catch (e) { check('themes: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-themes').catch(() => {}); }
   await w.close(); p.close();
 };
+// All parts use the same account. The second group posts messages, which would move the chat list under the first one's mouse.
 // The stored history has to be this user's, or the app rightly throws it away.
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = { using, remembering, writing, talking, pictures, themes }; fs.mkdirSync(shots, { recursive: true }); await Promise.all(Object.keys(all).filter(n => !only.length || only.includes(n)).map(n => all[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes }, { talking, pictures, sending }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

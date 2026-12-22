@@ -26,6 +26,8 @@ fn main() {
                 Event::Rooms => json!({"e": "rooms"}),
                 Event::Messages(rid) => json!({"e": "messages", "rid": rid}),
                 Event::Notification(n) => json!({"e": "notification", "rid": n.rid, "title": n.title, "text": n.text}),
+                Event::People => json!({"e": "people"}),
+                Event::Direct(rid) => json!({"e": "direct", "rid": rid}),
                 Event::Refused(why) => json!({"e": "refused", "why": why}),
                 Event::Statuses(l) => json!({"e": "statuses", "n": l.len(), "first": format!("{:?}", l.first())}),
                 Event::Loading { rid, wait } => json!({"e": "loading", "rid": rid, "wait": wait.as_millis() as u64}),
@@ -83,6 +85,9 @@ fn main() {
                 let part: Vec<&str> = rest.split(' ').collect();
                 engine.send(Command::React { id: part[0].into(), emoji: part[1].into(), on: part[2] == "on" });
             }
+            "find-people" => engine.send(Command::FindPeople(rest.into())),
+            "people" => say(json!({"e": "known", "list": store.people(rest, 8).unwrap().iter().map(|p| &p.username).collect::<Vec<_>>()})),
+            "direct" => engine.send(Command::Direct(rest.into())),
             "thread" => engine.send(Command::Thread(Some(rest.into()).filter(|r: &String| !r.is_empty()))),
             "message" => {
                 let m = store.message(rest).unwrap();

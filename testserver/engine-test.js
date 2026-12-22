@@ -97,7 +97,7 @@ const readonly = async (bot, me) => {
   const s = await start('readonly', 3220, { RO_READ_ONLY: '1' }), stamp = Date.now(), dm = (await api(bot, 'im.create', { username: env.TESTER_USERNAME })).room; s.send('login'); await s.wait('online'); await sleep(500); s.send('open general-chat-team'); s.send(`say general-chat-team never ${stamp}`); s.send('read bree.ashford'); await sleep(3000);
   const l = (await get(bot, 'channels.history?roomName=general-chat-team&count=20')).messages; s.check('read-only sends nothing and marks nothing', !l.some(m => m.msg.includes('never ' + stamp)) && (await s.ask('marks bree.ashford', 'marks')).unread > 0 && !(await s.ask('outbox general-chat-team', 'outbox')).list.length); await s.end();
 };
-const threads = async (bot, me) => {
+const threads = async (bot, me, admin) => {
   const room = await quiet(bot, 'threads'), post = async (text, extra = {}) => (await api(bot, 'chat.postMessage', { roomId: room.id, text, ...extra })).message._id;
   const s = await start('threads', 3232);
   try {
@@ -129,6 +129,14 @@ const threads = async (bot, me) => {
     t = Date.now(); s.send(`edit ${first} not mine`); const e = await refused(t); s.check('an edit of someone else\'s message is undone', e && (await local(first)).body === 'a new question' && (await remote(first)).msg === 'a new question', e?.why);
     s.send('delete ' + quoting); s.check('deleting works here at once and on the server', await soon(async () => !(await local(quoting)).body) && await until(async () => !(await remote(quoting))) && !(await local(quoting)).body);
     t = Date.now(); s.send('delete ' + first); const d = await refused(t); s.check('and is undone when it is not allowed', d && (await local(first)).body === 'a new question', d?.why);
+
+    const stranger = 'stranger' + Date.now(), { user } = await api(admin, 'users.create', { username: stranger, name: 'Xanthippe Example', email: stranger + '@example.com', password: 'x' + Math.random(), verified: true });
+    try {
+      s.check('someone new is not known here', !(await s.ask('people xanth', 'known')).list.includes(stranger)); s.send('find-people xanth'); await s.wait('people');
+      s.check('but found on the server', (await s.ask('people xanth', 'known')).list.includes(stranger)); s.send('direct ' + stranger); const chat = await s.wait('direct');
+      s.check('and a direct chat with them can be started', chat && await until(async () => { const m = await s.ask('marks ' + stranger, 'marks').catch(() => null); return m; }));
+      t = Date.now(); s.send('direct nobody-at-all' + Date.now()); const none = await refused(t); s.check('a chat with nobody is refused', none, none?.why);
+    } finally { await api(admin, 'users.delete', { userId: user._id }); }
 
     await post('one more answer', { tmid: first }); const sub = async () => (await get(me, 'subscriptions.getOne?roomId=' + room.id)).subscription; await until(async () => (await sub()).tunread?.length);
     s.send('read ' + room.name); s.check('reading a chat also reads its threads', await until(async () => { const x = await sub(); return !x.alert && !x.tunread?.length; }));
@@ -208,7 +216,7 @@ const files = async (bot, admin) => {
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me, admin) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

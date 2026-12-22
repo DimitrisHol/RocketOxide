@@ -5,7 +5,7 @@ use crate::api::{Api, Error, Lists, Miss, Session, file_url, history_call};
 use crate::files::{self, Progress, Wanted, picture_file};
 use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
-use crate::model::{Message, Notification, RoomInfo, RoomKind, Rules, Status};
+use crate::model::{Message, Notification, Person, RoomInfo, RoomKind, Rules, Status};
 use crate::store::{Marks, Outgoing, Room, Store};
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -46,6 +46,10 @@ pub enum Command {
     Edit { id: String, body: String },
     Delete(String),
     React { id: String, emoji: String, on: bool },
+    /// Looks for people on the server, for names that are not known here. Answered with `Event::People`.
+    FindPeople(String),
+    /// Opens the direct chat with someone, and starts it if there is none. Answered with `Event::Direct`.
+    Direct(String),
     /// The thread on screen, which is compared with the server once per connection.
     Thread(Option<String>),
     /// Send a failed message once more. It keeps its id, so the server can't store it twice.
@@ -79,6 +83,10 @@ pub enum Event {
     Messages(String),
     Statuses(Vec<(String, Status)>),
     Notification(Notification),
+    /// The server's answer to `FindPeople` is stored.
+    People,
+    /// The id of the chat. It may take a moment longer until the chat is in the list.
+    Direct(String),
     /// Something the user asked for did not work.
     Refused(String),
     /// A page is on its way. `wait` is how long the app holds back first, to go easy on the server.
@@ -121,7 +129,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
             refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
-            rules: None, thread: None, threads: HashSet::new(),
+            rules: None, people: HashSet::new(), thread: None, threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None,
         };
         let local = tokio::task::LocalSet::new();
@@ -136,7 +144,7 @@ enum Done {
     Login(Result<Session, Error>),
     Logout(Result<(), Error>),
     Lists(Result<Lists, Error>, bool),
-    Presence(Result<Vec<(String, Status)>, Error>),
+    Presence(Result<Vec<(Person, Status)>, Error>),
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
     Picture { id: String, epoch: u32, result: Result<Vec<u8>, Miss> },
     Download { path: String, result: Result<PathBuf, String> },
@@ -171,6 +179,8 @@ struct Download {
 enum Change {
     Send { id: String },
     Edit { before: Box<Message> },
+    People,
+    Direct { with: String },
     Mark { rid: String, before: Marks, what: Write },
 }
 
@@ -231,6 +241,8 @@ struct Engine {
     not_now: HashMap<String, String>,
     /// The server's settings, once they are asked for in this login.
     rules: Option<Rules>,
+    /// What was typed when the server was asked for people in this login.
+    people: HashSet<String>,
     thread: Option<String>,
     /// Threads compared with the server on this connection, or being compared.
     threads: HashSet<String>,
@@ -308,6 +320,7 @@ impl Engine {
         self.wanted.clear();
         self.no_picture.clear();
         (self.rules, self.thread) = (None, None);
+        self.people.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
         self.pages.clear();
@@ -412,13 +425,27 @@ impl Engine {
                 self.tell(Event::Messages(m.rid));
             },
             Command::Thread(id) => self.thread = id,
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
                     self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send(), thread, quote })?;
                     self.tell(Event::Messages(rid));
                 }
+            }
+            Command::FindPeople(typed) => if self.cannot_change().is_none() && !self.people.contains(&typed) && self.gate.may_write(Write::People) {
+                self.ask(Change::People, Write::People, json!([typed, [], {"users": true, "rooms": false}]));
+                self.people.insert(typed);
+            },
+            Command::Direct(username) => {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                if !self.gate.may_write(Write::Direct) {
+                    return self.unchanged("That was too fast. Try again in a few seconds.");
+                }
+                let params = json!([username]);
+                self.ask(Change::Direct { with: username }, Write::Direct, params);
             }
             Command::Edit { id, body } => {
                 let body = body.trim();
@@ -610,6 +637,18 @@ impl Engine {
                 }
                 self.tell(Event::Messages(m.rid));
             }
+            // Without an answer the people we know have to do.
+            Change::People => if let Ok(v) = result {
+                let found: Vec<Person> = v["users"].as_array().into_iter().flatten().filter_map(Person::parse).collect();
+                self.store.save_people(&found)?;
+                self.tell(Event::People);
+            },
+            // For a name it doesn't know, the server opens a chat of the user with themself.
+            Change::Direct { with } => match result.map(|v| v["rid"].as_str().filter(|_| v["usernames"].as_array().is_some_and(|all| all.iter().any(|u| *u == *with))).map(str::to_owned)) {
+                Ok(Some(rid)) => self.tell(Event::Direct(rid)),
+                Ok(None) => self.unchanged("There is nobody with this name on the server.")?,
+                Err(why) => self.unchanged(&format!("The chat was not opened. {why}"))?,
+            },
             Change::Edit { before } => if let Err(why) = result {
                 self.change_back(&before, &format!("Your change was not saved. {why}"))?;
             },
@@ -712,7 +751,11 @@ impl Engine {
                 self.syncing = false;
                 self.trouble(e)?;
             }
-            Done::Presence(Ok(list)) => self.tell(Event::Statuses(list)),
+            Done::Presence(Ok(list)) => {
+                let (people, statuses): (Vec<Person>, Vec<Status>) = list.into_iter().unzip();
+                self.store.save_people(&people)?;
+                self.tell(Event::Statuses(people.into_iter().map(|p| p.uid).zip(statuses).collect()));
+            }
             Done::Presence(Err(e)) => self.trouble(e)?,
             Done::Picture { id, epoch, result } => {
                 self.pictures.retain(|p| p.id != id);

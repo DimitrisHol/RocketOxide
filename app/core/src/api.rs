@@ -1,7 +1,7 @@
 //! The REST calls version 1 needs, and fetching files. Nothing here writes to the server except logging in and out.
 
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
-use crate::model::{Message, RoomInfo, RoomKind, Rules, Status, Subscription, time, to_iso};
+use crate::model::{Message, Person, RoomInfo, RoomKind, Rules, Status, Subscription, time, to_iso};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -325,10 +325,10 @@ impl Api {
     }
 
     /// Everyone who is not offline.
-    pub async fn presence(&self, s: &Session) -> Result<Vec<(String, Status)>, Error> {
+    pub async fn presence(&self, s: &Session) -> Result<Vec<(Person, Status)>, Error> {
         let r = self.send(&s.server, Some(s), Call::Presence, Who::User, &[], None, || ()).await?;
         Ok(r["users"].as_array().into_iter().flatten()
-            .filter_map(|u| Some((u["_id"].as_str()?.to_owned(), Status::from_name(u["status"].as_str()?)))).collect())
+            .filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str()?)))).collect())
     }
 
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.

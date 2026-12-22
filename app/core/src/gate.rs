@@ -65,6 +65,10 @@ pub enum Write {
     Edit,
     Read,
     Unread,
+    /// Looks for people by name.
+    People,
+    /// Starts a direct chat, or finds the one there is.
+    Direct,
 }
 
 impl Write {
@@ -74,6 +78,8 @@ impl Write {
             Self::Edit => "updateMessage",
             Self::Read => "readMessages",
             Self::Unread => "unreadMessages",
+            Self::People => "spotlight",
+            Self::Direct => "createDirectMessage",
         }
     }
 }

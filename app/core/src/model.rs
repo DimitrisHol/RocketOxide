@@ -59,6 +59,21 @@ impl Status {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub username: String,
+    pub name: String,
+    /// Empty when we only know them from a message.
+    pub uid: String,
+}
+
+impl Person {
+    pub fn parse(v: &Value) -> Option<Self> {
+        let username = text(v, "username").filter(|u| !u.is_empty())?;
+        Some(Self { name: text(v, "name").filter(|n| !n.is_empty()).unwrap_or_else(|| username.clone()), uid: text(v, "_id").unwrap_or_default(), username })
+    }
+}
+
 /// One line of the chat list, from the user's own subscription.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Subscription {

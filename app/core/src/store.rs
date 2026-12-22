@@ -3,7 +3,7 @@
 //! A message's row number is made from its time, so "newest first" is simply the order of the
 //! row numbers. That lets search stop after the first page instead of sorting every match.
 
-use crate::model::{Extra, Message, RoomInfo, RoomKind, Subscription};
+use crate::model::{Extra, Message, Person, RoomInfo, RoomKind, Subscription};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::Path;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS message(
   extra TEXT);
 CREATE INDEX IF NOT EXISTS message_by_thread ON message(thread, n) WHERE thread IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
+CREATE TABLE IF NOT EXISTS person(username TEXT PRIMARY KEY, name TEXT NOT NULL, uid TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT, thread TEXT, quote TEXT);
 CREATE TABLE IF NOT EXISTS draft(rid TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS message_text USING fts5(
@@ -112,7 +113,7 @@ impl Store {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? != VERSION {
-            db.execute_batch("DROP TABLE IF EXISTS message_text; DROP TABLE IF EXISTS message; DROP TABLE IF EXISTS room; DROP TABLE IF EXISTS meta;")?;
+            db.execute_batch("DROP TABLE IF EXISTS message_text; DROP TABLE IF EXISTS message; DROP TABLE IF EXISTS room; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS person;")?;
             db.pragma_update(None, "user_version", VERSION)?;
         }
         db.execute_batch(SCHEMA)?;
@@ -135,7 +136,7 @@ impl Store {
 
     /// Forgets everything, for logging out or switching to another account.
     pub fn clear(&mut self) -> Result<()> {
-        self.db.execute_batch("BEGIN; DELETE FROM message; DELETE FROM room; DELETE FROM meta; DELETE FROM outbox; DELETE FROM draft;
+        self.db.execute_batch("BEGIN; DELETE FROM message; DELETE FROM room; DELETE FROM meta; DELETE FROM outbox; DELETE FROM draft; DELETE FROM person;
             INSERT INTO message_text(message_text) VALUES('delete-all'); COMMIT; VACUUM;")
     }
 
@@ -204,6 +205,33 @@ impl Store {
         let before = self.room(rid)?.map(|r| (r.unread, r.mentions, r.alert));
         self.db.execute("UPDATE room SET unread = ?2, mentions = ?3, alert = ?4 WHERE rid = ?1", params![rid, unread, mentions, alert])?;
         Ok(before)
+    }
+
+    // ---- people
+
+    pub fn save_people(&mut self, people: &[Person]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for p in people {
+            tx.prepare_cached("INSERT INTO person(username, name, uid) VALUES(?,?,?) ON CONFLICT(username) DO UPDATE SET name = excluded.name, uid = excluded.uid")?
+                .execute(params![p.username, p.name, p.uid])?;
+        }
+        tx.commit()
+    }
+
+    /// People whose username or name fits what was typed: the best match first, then who wrote last.
+    pub fn people(&self, typed: &str, limit: usize) -> Result<Vec<Person>> {
+        let typed = fold(typed.trim());
+        let words: Vec<&str> = typed.split_whitespace().collect();
+        let mut found: Vec<(u8, i64, Person)> = self.db.prepare_cached("SELECT username, name, uid, seen FROM person")?
+            .query_map([], |r| Ok((Person { username: r.get(0)?, name: r.get(1)?, uid: r.get(2)? }, r.get(3)?)))?
+            .filter_map(|r| r.ok()).filter_map(|(p, seen): (Person, i64)| {
+                let (username, name) = (fold(&p.username), fold(&p.name));
+                let begins = |w: &&str| name.split_whitespace().chain(username.split(['.', '-', '_'])).any(|part| part.starts_with(*w));
+                let rank = if username == typed { 0 } else if username.starts_with(&typed) || name.starts_with(&typed) { 1 } else if words.iter().all(begins) { 2 } else { return None };
+                Some((rank, -seen, p))
+            }).collect();
+        found.sort_by(|a, b| (a.0, a.1, &a.2.username).cmp(&(b.0, b.1, &b.2.username)));
+        Ok(found.into_iter().take(limit).map(|(_, _, p)| p).collect())
     }
 
     // ---- our own messages until the server confirms them, and unfinished text
@@ -421,6 +449,8 @@ fn put(db: &Connection, m: &Message) -> Result<()> {
     db.prepare_cached("INSERT INTO message VALUES(?,?,?,?,?,?,?,?,?,?,?)")?
         .execute(params![n, m.id, m.rid, m.username, m.sender, m.body, m.system, m.edited, m.thread, m.updated_at, extra])?;
     if m.system.is_none() {
+        db.prepare_cached("INSERT INTO person(username, name, seen) VALUES(?,?,?) ON CONFLICT(username) DO UPDATE SET name = excluded.name, seen = excluded.seen WHERE excluded.seen > seen")?
+            .execute(params![m.username, m.sender, m.ts])?;
         db.prepare_cached("INSERT INTO message_text(rowid, body) VALUES(?, ?)")?.execute(params![n, fold(&m.all_text())])?;
     }
     Ok(())
@@ -647,6 +677,20 @@ mod tests {
         assert_eq!(s.message("m").unwrap(), Some(before));
         changed.react(":tada:", "me", false);
         assert!(changed.extra.reactions.is_empty());
+    }
+
+    #[test]
+    fn people_are_found_by_any_part_of_their_name() {
+        let mut s = Store::in_memory().unwrap();
+        s.save_subscriptions(&[sub("r")]).unwrap();
+        let person = |username: &str, name: &str| Person { username: username.into(), name: name.into(), uid: "u".into() };
+        s.save_people(&[person("maria.k", "Μαρία Καλή"), person("mark", "Mark Twain"), person("bo", "Bo Markson"), person("zoe", "Zoë Example")]).unwrap();
+        s.save_live(&Message { username: "bo".into(), sender: "Bo Markson".into(), ..msg("1", 10, "hi") }, true).unwrap();
+        let found = |typed: &str| s.people(typed, 8).unwrap().into_iter().map(|p| p.username).collect::<Vec<_>>();
+        assert_eq!(found("mar"), ["maria.k", "mark", "bo"]);
+        assert_eq!((found("μαρια"), found("zoe ex"), found("twain m"), found("ark")), (vec!["maria.k".into()], vec!["zoe".into()], vec!["mark".into()], vec![]));
+        assert_eq!(found("").first().map(String::as_str), Some("bo"), "who wrote last");
+        assert_eq!(s.people("bo", 1).unwrap()[0].uid, "u", "a message does not make us forget the id");
     }
 
     #[test]

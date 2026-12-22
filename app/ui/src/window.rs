@@ -1,7 +1,7 @@
 //! The one window: login, chat list, messages, writing and search.
 
 use crate::format::{short, snippet};
-use crate::popups;
+use crate::popups::{self, Show};
 use crate::rows::{self, Act, OnAct, Row};
 use crate::taskbar;
 use crate::themes;
@@ -153,6 +153,7 @@ pub struct ChatWindow {
     kept: Option<(String, bool)>,
     /// Chats with a pop-up that may still be on screen.
     popped: HashSet<String>,
+    pop_up_limit: popups::Limit,
     count: i64,
     window: AnyWindowHandle,
 
@@ -182,7 +183,7 @@ impl ChatWindow {
             let this = this.clone();
             handle.update(cx, |_, window, cx| {
                 window.activate_window();
-                this.update(cx, |this, cx| if this.session.is_some() { this.open_chat(answer.tag.to_string(), None, window, cx) }).ok();
+                this.update(cx, |this, cx| if this.session.is_some() && answer.tag != popups::MANY { this.open_chat(answer.tag.to_string(), None, window, cx) }).ok();
             }).ok();
         });
         let mut subscriptions = vec![
@@ -194,6 +195,9 @@ impl ChatWindow {
             cx.observe_window_activation(window, |this, window, cx| {
                 if pretend_active().is_none() {
                     this.active = window.is_window_active();
+                    if this.active {
+                        this.remove_pop_up(popups::MANY, cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -219,7 +223,7 @@ impl ChatWindow {
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
-            active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -635,6 +639,11 @@ impl ChatWindow {
         if self.active && self.open.as_ref() == Some(&n.rid) {
             return;
         }
+        let n = match self.pop_up_limit.next(Instant::now()) {
+            Show::This => n,
+            Show::Many => Notification { rid: popups::MANY.into(), title: "More new messages".into(), text: "Several chats have new messages.".into() },
+            Show::Nothing => return,
+        };
         // Tests read this file instead of filling the screen with pop-ups.
         if let Some(file) = std::env::var_os("RO_POPUPS") {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {

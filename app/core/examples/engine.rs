@@ -1,0 +1,59 @@
+//! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
+use rocketoxide_core::{engine::{self, Command, Config, Event}, store::Store};
+use serde_json::{Value, json};
+use std::io::BufRead;
+use std::time::Instant;
+
+fn main() {
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+    let config = Config { data: var("RO_DATA").into(), remember: false };
+    let database = config.database();
+    let started = Instant::now();
+    let say = move |mut v: Value| {
+        v["at"] = json!(started.elapsed().as_millis() as u64);
+        println!("{v}");
+    };
+    let (engine, mut events) = engine::start(config).expect("engine starts");
+    std::thread::spawn(move || {
+        while let Some(e) = events.blocking_recv() {
+            say(match e {
+                Event::LoggedOut { reason, code_needed } => json!({"e": "logged-out", "reason": reason, "code": code_needed}),
+                Event::LoggedIn { username, .. } => json!({"e": "logged-in", "username": username}),
+                Event::Connecting => json!({"e": "connecting"}),
+                Event::Online => json!({"e": "online"}),
+                Event::Offline { retry_in } => json!({"e": "offline", "retry": retry_in.as_millis() as u64}),
+                Event::Stopped(why) => json!({"e": "stopped", "why": why}),
+                Event::Rooms => json!({"e": "rooms"}),
+                Event::Messages(rid) => json!({"e": "messages", "rid": rid}),
+                Event::Statuses(l) => json!({"e": "statuses", "n": l.len(), "first": format!("{:?}", l.first())}),
+                Event::Loading { rid, wait } => json!({"e": "loading", "rid": rid, "wait": wait.as_millis() as u64}),
+                Event::Loaded { rid, error } => json!({"e": "loaded", "rid": rid, "error": error}),
+                Event::Progress { done, total } => json!({"e": "progress", "done": done, "total": total}),
+            });
+        }
+    });
+    let store = Store::open(&database).expect("database opens");
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        let rid = || store.rooms().unwrap().into_iter().find(|r| r.name == rest).map(|r| r.rid);
+        match word {
+            "login" => engine.send(Command::Login { server: var("RO_SERVER"), user: var("RO_USER"), password: if rest.is_empty() { var("RO_PASS") } else { rest.into() }, code: None }),
+            "open" => engine.send(Command::Open(rid())),
+            "older" => if let Some(rid) = rid() { engine.send(Command::Older(rid)) },
+            "resume" => engine.send(Command::Resume),
+            "logout" => engine.send(Command::Logout),
+            "state" => {
+                let rooms = store.rooms().unwrap();
+                say(json!({"e": "state", "rooms": rooms.len(), "unread": rooms.iter().map(|r| r.unread).sum::<i64>(),
+                    "covered": rooms.iter().filter(|r| r.coverage.is_some()).count(), "messages": store.message_count().unwrap()}));
+            }
+            "last" => {
+                let l = rid().map(|r| store.latest(&r, 1000).unwrap()).unwrap_or_default();
+                say(json!({"e": "last", "n": l.len(), "sorted": l.is_sorted_by_key(|m| m.ts), "bodies": l.iter().rev().take(5).map(|m| &m.body).collect::<Vec<_>>()}));
+            }
+            "search" => say(json!({"e": "found", "n": store.search(rest, 50).unwrap().len()})),
+            _ => break,
+        }
+    }
+}

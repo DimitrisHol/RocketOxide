@@ -257,9 +257,9 @@ impl Gate {
         free
     }
 
-    /// How long the user would have to wait for this call right now.
-    pub fn delay(&self, call: Call) -> Duration {
-        self.state.lock().unwrap().wait(call, Who::User, Instant::now())
+    /// How long this call would have to wait right now.
+    pub fn delay(&self, call: Call, who: Who) -> Duration {
+        self.state.lock().unwrap().wait(call, who, Instant::now())
     }
 
     pub fn report(&self, outcome: Outcome) {
@@ -342,15 +342,15 @@ mod tests {
     async fn never_more_than_five_a_minute_per_call() {
         let gate = Gate::new(None);
         assert_eq!(count_within(&gate, Call::ChannelHistory, Who::User, Duration::from_secs(59)).await, 5);
-        assert!(gate.delay(Call::ChannelHistory) > Duration::ZERO);
-        assert_eq!(gate.delay(Call::DirectHistory), Duration::ZERO, "other calls have their own allowance");
+        assert!(gate.delay(Call::ChannelHistory, Who::User) > Duration::ZERO);
+        assert_eq!(gate.delay(Call::DirectHistory, Who::User), Duration::ZERO, "other calls have their own allowance");
     }
 
     #[tokio::test(start_paused = true)]
     async fn background_leaves_room_for_the_user() {
         let gate = Gate::new(None);
         assert_eq!(count_within(&gate, Call::ChannelHistory, Who::Background, Duration::from_secs(59)).await, 3);
-        assert_eq!(gate.delay(Call::ChannelHistory), Duration::ZERO);
+        assert_eq!(gate.delay(Call::ChannelHistory, Who::User), Duration::ZERO);
         assert_eq!(count_within(&gate, Call::ChannelHistory, Who::User, Duration::from_millis(500)).await, 2);
     }
 

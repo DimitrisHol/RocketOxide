@@ -1067,19 +1067,25 @@ impl Engine {
         }
         // Then the open chat's edits and deletions, once it has been open for a moment. Then everything else, newest first.
         let recheck = self.open.as_ref().filter(|rid| self.current.contains(*rid) && !self.checked.contains(*rid) && !self.refused.contains(*rid)
-            && self.opened_at.elapsed() > Duration::from_secs(2)).cloned();
+            && self.opened_at.elapsed() > Duration::from_secs(2)).and_then(|rid| rooms.iter().find(|r| &r.rid == rid)).filter(|r| self.may_fill(r)).map(|r| r.rid.clone());
         if let Some(rid) = &recheck {
             self.cancel(|p| p.who == Who::Background && &p.rid != rid);
         }
         if self.pages.iter().any(|p| p.who == Who::Background) {
             return Ok(());
         }
-        let next = recheck.or_else(|| rooms.into_iter().map(|r| r.rid)
-            .find(|rid| !self.current.contains(rid) && !self.refused.contains(rid) && !self.pages.iter().any(|p| &p.rid == rid)));
+        let next = recheck.or_else(|| rooms.iter()
+            .filter(|r| !self.current.contains(&r.rid) && !self.refused.contains(&r.rid) && !self.pages.iter().any(|p| p.rid == r.rid))
+            .find(|r| self.may_fill(r)).map(|r| r.rid.clone()));
         match next {
             Some(rid) => self.fetch(&rid, None, Who::Background),
             None => Ok(()),
         }
+    }
+
+    /// Background work starts only if it may go out right now. Each kind of chat has a limit of its own, and one that waits would hold up the rest.
+    fn may_fill(&self, r: &Room) -> bool {
+        self.gate.delay(history_call(r.kind), Who::Background).is_zero()
     }
 
     fn next_pictures(&mut self, s: &Session) {
@@ -1138,7 +1144,7 @@ impl Engine {
             self.cancel(|p| p.rid == rid && p.before == before);
         }
         if who == Who::User {
-            self.tell(Event::Loading { rid: rid.to_owned(), wait: self.gate.delay(history_call(room.kind)) });
+            self.tell(Event::Loading { rid: rid.to_owned(), wait: self.gate.delay(history_call(room.kind), Who::User) });
         }
         let sent = Rc::new(Cell::new(false));
         let (api, rid, kind, mark, epoch) = (self.api.clone(), rid.to_owned(), room.kind, sent.clone(), self.epoch);

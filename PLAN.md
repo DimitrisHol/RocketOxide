@@ -2,7 +2,7 @@
 
 Updated 2026-12-22.
 
-The app is called RocketOxide. Version 1 is on `master`. Work goes on in `feature/daily-use`.
+The app is called RocketOxide. Finished work is on `master`. Each new piece gets its own branch.
 
 ## Decision
 

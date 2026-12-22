@@ -1119,7 +1119,7 @@ impl ChatWindow {
         // The small one stands in for it until then.
         let shown = large.or_else(|| match file.picture.as_ref().map(|p| files.look(&p.path)) { Some(Look::Here(p)) => Some(p), _ => None });
         let (saved, close) = (file.clone(), cx.listener(|this, _: &ClickEvent, _, cx| { this.viewing = None; cx.notify(); }));
-        v_flex().id("picture-large").absolute().inset_0().occlude().bg(hsla(0., 0., 0., 0.88)).text_color(light).on_click(close)
+        v_flex().id("picture-large").test_support().absolute().inset_0().occlude().bg(hsla(0., 0., 0., 0.88)).text_color(light).on_click(close)
             .child(h_flex().flex_none().h(px(44.)).px_5().gap_3().child(div().font_semibold().truncate().child(file.name.clone()))
                 .children(note.map(|n: SharedString| div().text_xs().child(n))).child(div().flex_1())
                 .child(Button::new("save-picture").small().label("Save to Downloads").on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.act(Act::Download(saved.clone()), window, cx) })))

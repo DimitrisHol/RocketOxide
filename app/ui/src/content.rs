@@ -228,7 +228,7 @@ fn picture(i: usize, f: &File, p: &Picture, tools: &Tools, cx: &App) -> AnyEleme
     let (w, h) = fit(p);
     let (act, view) = (tools.act.clone(), f.clone());
     let name = SharedString::from(f.name.clone());
-    div().id(("picture", i)).flex_none().w(px(w)).h(px(h)).max_w_full().rounded_md().overflow_hidden().cursor_pointer()
+    div().id(("picture", i)).test_support().flex_none().w(px(w)).h(px(h)).max_w_full().rounded_md().overflow_hidden().cursor_pointer()
         .map(|d| match tools.files.borrow_mut().look(&p.path) {
             Look::Here(file) => d.child(img(file).image_cache(&tools.pictures).object_fit(ObjectFit::Contain).size_full()),
             // Too small a box for words gets none.

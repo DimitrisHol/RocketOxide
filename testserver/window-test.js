@@ -1,5 +1,5 @@
 // Clicks and types through the real window against the LOCAL test server.
-// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking themes]
+// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures themes]
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, shots] = process.argv, results = [];
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
@@ -107,6 +107,23 @@ const talking = async () => {
   } catch (e) { check('talking: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-talking').catch(() => {}); }
   await w.close(); p.close(); await ask(casey, 'channels.delete', { roomId: rid }).catch(() => {}); await ask(admin, 'users.delete', { userId: user._id }).catch(() => {});
 };
+// Pictures and files in a chat: shown, enlarged and downloaded, into a folder of this test's own.
+const pictures = async () => {
+  const { png, upload, login, call } = require('./samples.js'), p = await proxy({ port: 3235 }), data = copy(), name = 'pictures-' + Date.now(), folder = path.join(data, 'downloads'), bytes = png(1200, 500), text = Buffer.from('Καλημέρα\n'.repeat(3000));
+  const casey = await login('casey.ashford'), rid = (await call(casey, 'channels.create', { name, members: [env.TESTER_USERNAME] })).channel._id; fs.mkdirSync(folder);
+  await upload(casey, rid, 'wide.png', 'image/png', bytes, 'A picture'); await upload(casey, rid, 'σημειώσεις.txt', 'text/plain', text, '');
+  const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3235' WHERE key = 'server'"); db.close();
+  const w = open(exe, { data, extra: { RO_DOWNLOADS: folder } }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), until = async f => { for (let i = 0; i < 80; i++) { if (await f()) return true; await sleep(100); } return false; };
+  const here = n => { try { return fs.readFileSync(path.join(folder, n)); } catch { return null; } }, fetched = () => p.log.filter(e => e.path.includes('file-upload') && e.status === 200).length;
+  try {
+    await sleep(1000); await w.login('http://127.0.0.1:3235'); await w.until('id:chat-' + name, 15_000); await w.do('click id:chat-' + name); check('pictures: the picture has its place', await w.until('id:picture-0') !== null); await until(() => fetched() > 0); await sleep(400); await shot('pictures');
+    const before = fetched(); await w.do('click id:picture-0', 'wait 200'); check('pictures: a click shows it large', await w.has('id:picture-large')); check('pictures: and fetches the full one', await until(() => fetched() > before)); await sleep(500); await shot('picture-large');
+    await w.do('click id:save-picture'); check('files: the picture is saved as it was sent', await until(() => here('wide.png')?.equals(bytes))); await w.do('key escape', 'wait 200'); check('pictures: Esc closes it', !(await w.has('id:picture-large')));
+    await w.do('click label:Download'); check('files: a file with a Greek name is saved byte for byte', await until(() => here('σημειώσεις.txt')?.equals(text))); check('files: then it can be shown in its folder', await until(() => w.has('label:"Show in folder"'))); await shot('downloaded');
+    const asked = fetched(); await w.do('key alt-down', 'wait 300', 'click id:chat-' + name, 'wait 800'); check('pictures: coming back fetches nothing again', fetched() === asked, `${fetched() - asked} fetched`); check('files: nothing unfinished is left', fs.readdirSync(folder).length === 2, fs.readdirSync(folder).join(', '));
+  } catch (e) { check('pictures: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-pictures').catch(() => {}); }
+  await w.close(); p.close(); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
+};
 // The list of themes: sections, favourites, and the keys. Sends nothing.
 const themes = async () => {
   const w = open(exe, { size: '1100x860' }), p = await proxy({ port: 3227 }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`);
@@ -125,4 +142,4 @@ const themes = async () => {
 };
 // The stored history has to be this user's, or the app rightly throws it away.
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = { using, remembering, writing, talking, themes }; fs.mkdirSync(shots, { recursive: true }); await Promise.all(Object.keys(all).filter(n => !only.length || only.includes(n)).map(n => all[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = { using, remembering, writing, talking, pictures, themes }; fs.mkdirSync(shots, { recursive: true }); await Promise.all(Object.keys(all).filter(n => !only.length || only.includes(n)).map(n => all[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

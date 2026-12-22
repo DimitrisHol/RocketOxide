@@ -1,6 +1,7 @@
 //! The one window: login, chat list, messages, writing and search.
 
 use crate::format::{short, snippet};
+use crate::popups;
 use crate::rows::{self, Act, OnAct, Row};
 use crate::taskbar;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme};
@@ -33,7 +34,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
         KeyBinding::new("alt-u", MarkUnread, None),
-        KeyBinding::new("escape", CloseSearch, Some("ChatSearch > Input")),
+        KeyBinding::new("escape", CloseSearch, Some("Chats")),
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
         KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
     ]);
@@ -220,6 +221,21 @@ impl ChatWindow {
         }
     }
 
+    /// The page changed, and what had the keyboard is gone. Without this, no key works until the first click.
+    fn take_keyboard(&self, cx: &mut Context<Self>) {
+        let (window, this) = (self.window, cx.weak_entity());
+        cx.defer(move |cx| {
+            window.update(cx, |_, window, cx| this.update(cx, |this, cx| {
+                if this.session.is_some() {
+                    return this.focus_chat(window, cx);
+                }
+                let l = &this.login;
+                let field = if l.code_needed { &l.code } else if l.user.read(cx).value().is_empty() { &l.user } else { &l.password };
+                field.clone().update(cx, |f, cx| f.focus(window, cx));
+            }).ok()).ok();
+        });
+    }
+
     fn listen(mut events: UnboundedReceiver<Event>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             while let Some(first) = events.recv().await {
@@ -263,6 +279,7 @@ impl ChatWindow {
                 self.session = Some(username.into());
                 self.drafts = self.store.drafts().unwrap_or_default().into_iter().collect();
                 (self.login.busy, self.login.error, self.login.code_needed) = (false, None, false);
+                self.take_keyboard(cx);
             }
             Event::LoggedOut { reason, code_needed } => {
                 self.session = None;
@@ -273,9 +290,9 @@ impl ChatWindow {
                 self.found = None;
                 self.drafts.clear();
                 self.unsaved.clear();
-                for rid in self.popped.drain() {
-                    cx.dismiss_system_notification(&rid).detach();
-                }
+                self.popped.clear();
+                clear_pop_ups(cx);
+                self.take_keyboard(cx);
                 self.statuses.clear();
             }
             Event::Connecting => self.connection = Connection::Connecting,
@@ -452,15 +469,9 @@ impl ChatWindow {
             }
             self.group();
         }
-        if self.popped.remove(&rid) {
-            cx.dismiss_system_notification(&rid).detach();
-        }
+        self.remove_pop_up(&rid, cx);
         self.open = Some(rid);
-        if self.read_only {
-            self.focus.focus(window, cx);
-        } else {
-            self.composer.update(cx, |c, cx| c.focus(window, cx));
-        }
+        self.focus_chat(window, cx);
         self.timing = Some(Timing { what: if hit.is_some() { "open-result" } else { "open-chat" }, started, database, work: started.elapsed() });
         cx.notify();
     }
@@ -603,11 +614,19 @@ impl ChatWindow {
             cx.background_executor().timer(LOOKED_AT).await;
             this.update(cx, |this, cx| {
                 if let Some(rid) = this.looking(cx) {
+                    this.remove_pop_up(&rid, cx);
                     this.engine.send(Command::Read(rid));
                 }
                 this.reading = None;
             }).ok();
         })));
+    }
+
+    /// Takes away the chat's pop-up, on screen and in Windows' list.
+    fn remove_pop_up(&mut self, rid: &str, cx: &mut Context<Self>) {
+        if self.popped.remove(rid) {
+            cx.dismiss_system_notification(rid).detach();
+        }
     }
 
     fn pop_up(&mut self, n: Notification, cx: &mut Context<Self>) {
@@ -683,12 +702,21 @@ impl ChatWindow {
         }).detach();
     }
 
+    /// Typing goes to the message box from here on, if there is one.
+    fn focus_chat(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || self.open.is_none() {
+            self.focus.focus(window, cx);
+        } else {
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+    }
+
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_serial.fetch_add(1, Ordering::Relaxed);
         self.search.update(cx, |f, cx| f.set_value("", window, cx));
         self.found = None;
         self.show_in_list();
-        self.focus.focus(window, cx);
+        self.focus_chat(window, cx);
         cx.notify();
     }
 
@@ -896,7 +924,7 @@ impl Render for ChatWindow {
         }
         self.notice_reading(cx);
         let t = cx.theme();
-        h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).track_focus(&self.focus)
+        h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |f, cx| f.focus(window, cx))))
             .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
             .on_action(cx.listener(|this, _: &NextResult, _, cx| this.step_result(1, cx)))
@@ -913,6 +941,16 @@ impl Render for ChatWindow {
             }).absolute().size_0()))
             .into_any_element()
     }
+}
+
+pub fn clear_pop_ups(cx: &mut App) {
+    if std::env::var_os("RO_POPUPS").is_some() {
+        return; // a test, which shows none
+    }
+    // Outside of any update, like everything that asks Windows.
+    cx.spawn(async move |_| if let Err(e) = popups::clear() {
+        eprintln!("old pop-ups were not removed: {e}");
+    }).detach();
 }
 
 /// Lets a test say whether the window is in front: it is while the file RO_ACTIVE names exists.

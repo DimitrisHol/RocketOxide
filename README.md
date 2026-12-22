@@ -2,7 +2,7 @@
 
 A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in SQLite on your PC, so opening a stored chat and searching don't wait for the server.
 
-**Status:** version 1 works against the test server on this PC. It is read-only, and it refuses every other address.
+**Status:** works against the test server on this PC: reading, searching, sending, read and unread marks, and pop-ups. It refuses every other address.
 
 | Folder | What it is |
 |---|---|
@@ -24,12 +24,16 @@ target/release/rocketoxide.exe
 
 The database and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
 
+With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder, the app sends nothing and marks nothing as read.
+
 | Keys | What they do |
 |---|---|
 | Ctrl+K or Ctrl+F | Search |
 | Up, Down, Enter | Pick a search result and open it |
 | Esc | Close search |
 | Alt+Up, Alt+Down | Previous or next chat |
+| Enter, Shift+Enter | Send, or start a new line |
+| Alt+U | Mark the open chat as unread |
 
 ## Test server
 
@@ -43,12 +47,14 @@ docker compose up -d
 | Script | What it does |
 |---|---|
 | `seed.js` | Fills the server with made-up users, chats and messages |
+| `add-tester.js` | Adds users with the same chats as `tester`, so that tests can run side by side |
 | `delay-proxy.js` | Adds a round trip of 135 ms, on port 3100 |
 | `fault-proxy.js` | Used by the tests: adds the delay, misbehaves on command, counts requests, and gives each test its own address |
 | `engine-test.js` | Tests the engine, normally and with each kind of trouble |
 | `window-test.js` | Clicks and types through the real window |
+| `long-run.js` | Leaves the window open for hours and writes down memory use and lost messages |
 | `window.js` | Used by `window-test.js` to drive the window |
-| `dump.js` | Prints `tester`'s chats and messages, for the `fill` example |
+| `dump.js` | Prints one user's chats and messages, for the `fill` example |
 | `read-check.js` | Checks that reading history doesn't mark a chat as read |
 | `privacy-test.js` | Checks that `tester` can't see other people's private chats |
 | `probe.js` | Times server calls and checks what arrives live |
@@ -56,19 +62,25 @@ docker compose up -d
 
 ## Tests
 
+`tester` is for trying the app by hand. The tests use their own users, or they would change each other's unread marks. Run this once in every checkout and worktree, with new names each time:
+
+```
+node testserver/add-tester.js engine1 window1
+```
+
 ```
 cd app
 cargo test --workspace
 ```
 
-Engine, against the test server:
+Engine, against the test server. Names at the end run only those parts, such as `writing readonly`:
 
 ```
 cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering` and `writing`. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

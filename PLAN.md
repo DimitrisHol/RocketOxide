@@ -2,7 +2,7 @@
 
 Updated 2026-12-22.
 
-The app is called RocketOxide. Work happens on the branch `feature/version-1`.
+The app is called RocketOxide. Version 1 is on `master`. Work goes on in `feature/daily-use`.
 
 ## Decision
 
@@ -27,9 +27,17 @@ We write our own small app. No fork: Rustket is 540,000 lines, and version 1 nee
 
 Shortcuts: Ctrl+K or Ctrl+F to search, Up, Down and Enter in the results, Esc to close search, Alt+Up and Alt+Down for the previous and next chat.
 
-Version 1 only reads. It can't send messages or mark chats as read, which also makes it the safest version to try on a real server first.
+Version 1 only reads. The app can still be started that way, with `--read-only` or with `read_only = yes` in `settings.txt`. Then it sends nothing and marks nothing, which is the safest way to try it on a real server first.
 
-**After that:** sending, marking as read, notifications, SSO, threads, reactions, files, more shortcuts, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
+## Enough to use it all day
+
+1. **Send messages.** Enter sends, Shift+Enter starts a new line. Unsent text stays with its chat, also after a restart.
+2. **Mark as read.** A chat counts as read after one second in view: newest messages on screen, in the window in front. Passing by with Alt+Down marks nothing.
+3. **Mark as unread.** Alt+U, a right click on the chat, or "Mark as unread from here" on a message. It stays unread until you open the chat again.
+4. **Pop-ups and a count.** The server decides what pops up, from your own notification settings there. The unread count is in the window's title and on the taskbar button.
+5. **Themes.** Omarchy's, on their own branch `feature/themes`.
+
+**After that:** formatting, pictures and files, threads, reactions, editing and deleting, completing @names, starting new direct chats, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 
 ## How it works
 
@@ -38,7 +46,10 @@ Version 1 only reads. It can't send messages or mark chats as read, which also m
 - **Opening a chat** reads from SQLite. The server is asked only if something is missing.
 - **After being offline,** the app asks which chats changed and fetches only those.
 - **Edits and deletions** that were missed: once the chat on screen has been open for 2 seconds, it is compared with the server.
-- **Reading marks nothing as read.** Checked on 8.5.5 for the three calls the app uses: `channels.history`, `groups.history` and `im.history`.
+- **Fetching history marks nothing as read.** Checked on 8.5.5 for the three calls the app uses: `channels.history`, `groups.history` and `im.history`. Only the rule above does.
+- **Sending** goes over the live connection, one message at a time, so the order holds. A message shows at once in grey, and counts as sent only when the server returns it or it comes back live.
+- **A message that fails** stays, with the reason, "Try again" and "Delete". Nothing is sent again by itself. If the connection dropped halfway, the app can't know whether it arrived. "Try again" keeps the message's id, so the server can't store it twice.
+- **Text that looks like a command,** such as `/invite`, is not sent, because the server would post it as plain text.
 - **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
 
 ### Filling in history
@@ -93,6 +104,8 @@ The real window, with 42,065 stored messages and the test server behind the same
 
 This is the app's own work, from the key press until the picture is ready to be shown. The wait for the screen's next refresh comes on top: up to 17 ms on a 60 Hz screen. The tests ran over Remote Desktop, which refreshed only every 62 ms, so the time on a normal screen still has to be measured. The target is under 50 ms in total.
 
+A sent message is confirmed about 310 ms after pressing Enter, with the delay added. It is on screen before that.
+
 Memory: 72 MB after logging in, 89 MB after opening 100 chats and scrolling far back. The official desktop app was measured at about 1,489 MB. While idle, the app uses no measurable processor time.
 
 ## Server safety
@@ -103,6 +116,7 @@ Every request goes through one limiter inside the app:
 |---|---|
 | Allowed calls | Short fixed list. Anything else is refused inside the app. |
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
+| Changes | Sending, marking as read and marking as unread: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |
 | Connections | One live connection. Only one copy of the app runs per data folder. |
 | Reconnecting | A lost live connection is retried by itself, waiting longer each time, up to 60 seconds, with a random part |
 | Automatic stop | A "too many requests" reply pauses everything for at least the time the server asks. For ordinary requests, three server errors in a row stop the app until you press "Try again". |
@@ -115,18 +129,18 @@ In the `testserver` folder. Rocket.Chat 8.5.5, with rate limits on.
 
 - 61 made-up users, 40 channels, 25 private groups, 45 direct chats and 42,050 messages. One channel has 20,000.
 - Reachable only from this PC: `http://localhost:3000`, or `http://localhost:3100` with the 135 ms delay added.
-- Log in as `tester`. The password is in `testserver/.env`.
+- Log in as `tester`. The password is in `testserver/.env`. The tests have their own users with the same chats, made by `add-tester.js`.
 
 ## Steps
 
 1. ~~Test server~~ done
 2. ~~Install Rust and the C++ build tools~~ done
-3. Build version 1 against the test server: works, now being tried out
-4. Test the bad cases. Server down, slow, refusing requests and the connection dropping are covered by `testserver/engine-test.js`. Running for hours is still to do.
+3. ~~Build version 1 against the test server~~ done
+4. Test the bad cases. Server down, slow, refusing requests and the connection dropping are covered by `testserver/engine-test.js`. Running for hours is `testserver/long-run.js`.
 5. Try it read-only on a real server for 5 minutes, with the admin's yes, then read the request log together
-6. Add sending and the rest, one at a time
+6. Sending, read marks and pop-ups: work against the test server. On a real server only after step 5.
 
 ## Open questions
 
 - Does the admin agree to step 5?
-- Rocket.Chat's default limit of 10 requests a minute per endpoint is counted per network address. If a server sees a whole network as one address, everyone in it shares that allowance.
+- Rocket.Chat's default limit of 10 requests a minute per endpoint is counted per network address. If a server sees a whole network as one address, everyone in it shares that allowance. The app stays under the defaults either way.

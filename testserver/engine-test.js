@@ -2,6 +2,7 @@
 // Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
 const exe = process.argv[2], sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
 // The checks look at the server often, so each look comes from a made-up address. Only the app itself must stay within the limit.
 const elsewhere = () => ({ 'x-real-ip': `10.${[0, 0, 0].map(() => Math.random() * 250 | 0).join('.')}` });
@@ -18,6 +19,8 @@ const start = async (who, port, extra = {}) => {
     end: async () => { c.stdin.end(); await sleep(300); c.kill(); p.close(); const log = fs.readFileSync(path.join(data, 'requests.log'), 'utf8'); const many = s.p.log.filter(e => e.status === 429 && e.mode === 'ok').map(e => e.path); s.check('server never said "too many"', !many.length, many.join(', ')); s.check('request log holds no password or token', !log.includes(env.TESTER_PASS) && !/token/i.test(log)); fs.rmSync(data, { recursive: true, force: true }); } };
   return s;
 };
+// Other tests may be adding and removing channels meanwhile, so the server is asked.
+let tester; const chats = async () => (await get(tester ??= await login(env.TESTER_USERNAME, env.TESTER_PASS), 'subscriptions.get')).update.length;
 const until = async (f, ms = 6000) => { const t = Date.now(); while (Date.now() - t < ms) { const v = await f(); if (v) return v; await sleep(150); } return null; };
 
 const normal = async (bot, admin) => {
@@ -25,7 +28,7 @@ const normal = async (bot, admin) => {
   s.send('login not-the-password'); const bad = await s.wait('logged-out', 8000, t0 + 1) && await s.wait(e => e.e === 'logged-out' && e.reason);
   await sleep(2500); s.check('wrong password is refused and not retried', /Wrong username or password/.test(bad?.reason) && s.p.count(0, e => e.path === 'login') === 1, bad?.reason);
   const t = Date.now(); s.send('login'); const on = await s.wait('online'); const st = await s.ask('state', 'state');
-  s.check('login and chat list', on && st.rooms === 110, `${st.rooms} chats, ${on && on.t - t} ms after pressing login`);
+  s.check('login and chat list', on && st.rooms >= 110 && await until(async () => (await s.ask('state', 'state')).rooms === await chats()), `${st.rooms} chats, ${on && on.t - t} ms after pressing login`);
   const pres = await s.wait('statuses'); s.check('statuses arrive', pres?.n > 30, `${pres?.n} people not offline`);
   const open = async n => { const a = Date.now(); s.send('open ' + n); await until(async () => (await s.ask('last ' + n, 'last')).n > 1, 65_000); return Date.now() - a; };
   const ms = await open('general-chat-team'), big = await s.ask('last general-chat-team', 'last'); s.check('open a chat that is not stored yet', big.n === 100 && big.sorted, `${big.n} messages in ${ms} ms`);
@@ -39,7 +42,7 @@ const normal = async (bot, admin) => {
   const lone = await api(admin, 'channels.create', { name: 'not-joined-' + stamp }); await api(admin, 'chat.postMessage', { roomId: lone.channel._id, text: `walrus${stamp}` }); await sleep(800);
   s.check('channels I never joined are ignored', (await s.ask(`search walrus${stamp}`, 'found')).n === 0); await api(admin, 'channels.delete', { roomId: lone.channel._id });
   const b = Date.now(); await api(bot, 'users.setStatus', { status: 'busy', message: '' }); s.check('status change arrives live', await s.wait(e => e.e === 'statuses' && /Busy/.test(e.first) && e.n === 1, 5000, b)); await api(bot, 'users.setStatus', { status: 'online', message: '' });
-  const before = (await s.ask('state', 'state')).unread; await open('bree.brook'); await sleep(1500); const after = (await s.ask('state', 'state')).unread; s.check('opening a chat does not mark it as read', before === after && after > 0, `${after} unread before and after`);
+  const marks = async () => (await s.ask('marks bree.brook', 'marks')).unread, bree = await login('bree.brook', env.BOT_PASS); await api(bree, 'chat.postMessage', { channel: '@' + env.TESTER_USERNAME, text: 'not read yet' }); await until(async () => await marks() > 0); const before = await marks(); await open('bree.brook'); await sleep(1500); const after = await marks(); s.check('fetching a chat does not mark it as read', before === after && after > 0, `${before} unread before, ${after} after`);
   // Jumping through chats fast must not queue a request for each.
   const h = Date.now(); for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help']) { s.send('open ' + n); await sleep(40); }
   await sleep(Math.max(0, 62_000 - (Date.now() - t))); const per = {}; for (const e of s.p.log.filter(e => e.path !== 'websocket')) { const n = s.p.log.filter(x => x.path === e.path && x.t >= e.t && x.t < e.t + 59_500).length; per[e.path] = Math.max(per[e.path] || 0, n); }
@@ -49,7 +52,7 @@ const normal = async (bot, admin) => {
 const trouble = async (mode, port) => {
   const s = await start(mode, port); s.send('login'); await s.wait('logged-in'); s.p.set(mode); const t = Date.now(); const stop = await s.wait('stopped', 60_000);
   const n = s.p.count(t, e => e.path !== 'websocket'); s.check('stops by itself', stop, `after ${n} requests and ${stop && ((stop.t - t) / 1000).toFixed(1)} s`); s.check('few requests before stopping', n <= 5, n);
-  const q = Date.now(); await sleep(8000); s.check('then stays silent', s.p.count(q, e => e.path !== 'websocket') === 0); s.p.set('ok'); const r = Date.now(); s.send('resume'); s.check('recovers when the user says so', await s.wait('online', 15_000, r) && await until(async () => (await s.ask('state', 'state')).rooms === 110, 15_000)); await s.end();
+  const q = Date.now(); await sleep(8000); s.check('then stays silent', s.p.count(q, e => e.path !== 'websocket') === 0); s.p.set('ok'); const r = Date.now(); s.send('resume'); s.check('recovers when the user says so', await s.wait('online', 15_000, r) && await until(async () => (await s.ask('state', 'state')).rooms === await chats(), 15_000)); await s.end();
 };
 const limited = async () => {
   const s = await start('limit', 3213); s.send('login'); await s.wait('online'); await sleep(1000); s.p.set('limit'); const t = Date.now(); s.send('open incidents-team');

@@ -2,10 +2,11 @@
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+env.TESTER_USERNAME = process.env.TESTER ?? env.WINDOW_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
 exports.env = env; exports.sleep = sleep;
 exports.open = (exe, { data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-window-')), size = '1100x760', extra = {} } = {}) => {
   const timing = path.join(data, 'timing.txt');
-  const app = spawn(exe, [], { env: { ...process.env, RO_DATA: data, RO_FORGET_LOGIN: '1', RO_TIMING: timing, GPUI_KIT_DRIVER: 'stdin', GPUI_KIT_DRIVER_SIZE: size, ...extra }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const app = spawn(exe, [], { env: { ...process.env, RO_DATA: data, RO_FORGET_LOGIN: '1', RO_TIMING: timing, RO_POPUPS: path.join(data, 'popups.txt'), GPUI_KIT_DRIVER: 'stdin', GPUI_KIT_DRIVER_SIZE: size, ...extra }, stdio: ['pipe', 'pipe', 'pipe'] });
   const waiting = []; let rest = '', errors = ''; app.stderr.on('data', d => errors += d);
   app.stdout.on('data', d => { rest += d; const l = rest.split('\n'); rest = l.pop(); l.filter(x => x.startsWith('{')).forEach(x => waiting.shift()?.(JSON.parse(x))); });
   app.on('exit', () => waiting.splice(0).forEach(w => w({ ok: false, error: 'the window closed' })));

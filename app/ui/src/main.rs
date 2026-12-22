@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod format;
+mod popups;
 mod rows;
 mod settings;
 mod taskbar;
@@ -30,7 +31,8 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(settings);
-        cx.set_app_identity("RocketOxide", "RocketOxide");
+        cx.set_app_identity(popups::APP, "RocketOxide");
+        window::clear_pop_ups(cx);
         window::bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);

@@ -1,5 +1,5 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files threads]
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files threads uploads]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
@@ -205,10 +205,89 @@ const files = async (bot, admin) => {
     for (const [a, roomId] of made) await api(a, 'channels.delete', { roomId }).catch(() => {});
   }
 };
+// Sending files. One app after another, because one minute allows only 5 per app.
+const uploads = async (bot, admin) => {
+  const crypto = require('crypto'), room = await quiet(bot, 'uploads'), made = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-uploads-')), me = await login(env.TESTER_USERNAME, env.TESTER_PASS);
+  const write = (name, bytes) => { const file = path.join(made, name); fs.writeFileSync(file, bytes); return file; };
+  const small = write('small.bin', crypto.randomBytes(200_000)), large = write('large.bin', crypto.randomBytes(16_000_000)), greek = write('greek.txt', 'Καλημέρα'), picture = write('picture.png', samples.png(900, 600, 3));
+  const onServer = async () => (await get(bot, `channels.history?roomId=${room.id}&count=100&showThreadMessages=true`)).messages.filter(m => !m.t).reverse();
+  const posted = async text => (await onServer()).find(m => m.msg === text);
+  const bytes = async m => Buffer.from(await (await fetch('http://127.0.0.1:3000' + encodeURI(m.attachments[0].title_link), { headers: { 'X-Auth-Token': me.t, 'X-User-Id': me.u, ...elsewhere() } })).arrayBuffer());
+  let key = 0, names = [];
+  const send = (s, file, { text = '', thread = '', name = path.basename(file) } = {}) => { const k = ++key; names.push(name, path.basename(file)); s.send(`upload ${k}|${room.name}|${thread}|${name}|${file}|${text}`); return k; };
+  const end = (s, k, ms = 20_000) => s.wait(e => (e.e === 'uploaded' || e.e === 'upload-failed') && e.key === k, ms);
+  const started = (s, k) => s.wait(e => e.e === 'upload' && e.key === k && e.sent > 0, 10_000);
+  const asked = (s, since = 0) => s.p.count(since, e => e.path.startsWith('rooms.media'));
+  const ready = async (who, extra) => { const s = await start(who, 3233, extra); s.send('login'); await s.wait('online'); s.send('open ' + room.name); await until(async () => (await s.ask('last ' + room.name, 'last')).n > 0); await until(() => s.p.log.some(x => x.path === 'settings.public' && x.done)); await sleep(200); return s; };
+  const done = async s => {
+    const log = fs.readFileSync(path.join(s.data, 'requests.log'), 'utf8'); s.check('the log names no file, text or id', !names.some(n => log.includes(n)) && !/Καλημέρα|with its text|rooms\.media\S*\//.test(log) && !log.includes(room.id));
+    s.check('every upload ends exactly once', [...new Set(s.events.filter(e => e.key).map(e => e.key))].every(k => s.events.filter(e => e.key === k && (e.e === 'uploaded' || e.e === 'upload-failed')).length === 1));
+    await s.end();
+  };
+  let s;
+  try {
+    // ---- what arrives
+    s = await ready('uploads');
+    let k = send(s, small, { text: 'with its text\\nand a second line' }), e = await end(s, k), m = await posted('with its text\nand a second line');
+    s.check('a file arrives byte for byte, with its text', e?.e === 'uploaded' && m && (await bytes(m)).equals(fs.readFileSync(small)), e?.why);
+    s.check('and shows here without waiting', m && (await s.ask('message ' + m._id, 'message')).body === m.msg);
+    s.check('with its size told in advance', s.p.log.find(x => x.path.startsWith('rooms.media/'))?.length > 200_000);
+    const first = (await onServer())[0]; k = send(s, greek, { thread: first._id, name: 'Τιμοκατάλογος "νέος" 2026.txt' }); e = await end(s, k);
+    m = (await onServer()).find(x => x.tmid === first._id);
+    s.check('a file goes into a thread, without a text', e?.e === 'uploaded' && m?.msg === '', e?.why);
+    s.check('a Greek name arrives intact, without its quotes', m?.file?.name === 'Τιμοκατάλογος _νέος_ 2026.txt' && m.file.type === 'text/plain', m?.file?.name);
+    k = send(s, 'paste:' + picture, { name: 'pasted.png' }); e = await end(s, k); m = (await onServer()).at(-1);
+    s.check('a pasted picture arrives and gets a thumbnail', e?.e === 'uploaded' && m?.attachments?.[0]?.image_url !== m?.attachments?.[0]?.title_link && (await bytes(m)).equals(fs.readFileSync(picture)), m?.attachments?.[0]?.image_url);
+    // 2.5 MB a second, so about 6 seconds.
+    s.p.throttle = 2_500_000; let t = Date.now(); k = send(s, large, { text: 'slowly' }); const next = send(s, small, { text: 'after the slow one' }); await started(s, k);
+    const o = Date.now(); s.send('open support-help'); const opened = await until(async () => (await s.ask('last support-help', 'last')).n > 1, 8000);
+    s.check('opening a chat stays quick during a slow upload', opened && !s.events.some(x => x.e === 'uploaded' && x.key === k), `${Date.now() - o} ms`);
+    e = await end(s, k); const told = s.events.filter(x => x.e === 'upload' && x.key === k);
+    s.check('progress is told at most 5 times a second, up to the total', e?.e === 'uploaded' && told.length >= 3 && told.length <= (e.t - t) / 200 + 1 && told.at(-1).sent === 16_000_000 && told.every((x, i) => !i || x.sent >= told[i - 1].sent), `${told.length} times in ${((e.t - t) / 1000).toFixed(1)} s`);
+    s.p.throttle = 0; const second = await end(s, next); s.check('the next one waits its turn', second?.e === 'uploaded' && s.events.find(x => x.e === 'upload' && x.key === next)?.t >= e.t && (await onServer()).slice(-2).map(x => x.msg).join() === 'slowly,after the slow one');
+    await done(s);
+
+    // ---- what is refused, cancelled or cut off
+    s = await ready('uploads');
+    t = Date.now(); const too = write('too large.bin', ''); fs.truncateSync(too, 104_857_601);
+    for (const [what, file, why] of [['a too large file', too, /larger than the server allows \(100 MB\)/], ['an empty file', write('empty.txt', ''), /empty/], ['a folder', made, /ordinary files/], ['NUL', 'NUL', /ordinary files/], ['a missing file', path.join(made, 'not there'), /could not be opened/]]) {
+      e = await end(s, send(s, file, { name: 'refused.bin' }), 3000); s.check(`${what} is refused`, why.test(e?.why), e?.why);
+    }
+    s.check('all without a request', asked(s) === 0, `${asked(s)} requests`);
+    let n = (await onServer()).length; s.p.throttle = 1_000_000; k = send(s, large, { text: 'cancelled one' }); const waiting = send(s, small, { text: 'never sent' }), after = send(s, small, { text: 'after the cancel' });
+    await started(s, k); s.send('cancel ' + waiting); t = Date.now(); s.send('cancel ' + k); e = await end(s, k, 3000); const w = await end(s, waiting, 3000);
+    s.check('cancel stops a running and a waiting upload', e?.why === 'Cancelled.' && w?.why === 'Cancelled.' && e.t - t < 1000);
+    s.p.throttle = 0; e = await end(s, after); await sleep(500); s.check('and the next one still goes out', e?.e === 'uploaded' && (await onServer()).length === n + 1 && await posted('after the cancel'), e?.why);
+    s.p.cut = 1_000_000; n = (await onServer()).length; e = await end(s, send(s, large, { text: 'cut off' })); await sleep(1500);
+    s.check('a cut connection fails and nothing is posted', e?.e === 'upload-failed' && /was not sent/.test(e.why) && (await onServer()).length === n, e?.why);
+    s.p.cut = 0;
+    // Only the live connection goes. The file has its own.
+    s.p.throttle = 2_000_000; k = send(s, large, { text: 'the live connection dropped' }); const queued = send(s, small, { text: 'was waiting' }); await started(s, k); t = Date.now(); s.p.dropLive();
+    e = await end(s, queued, 3000); s.check('a waiting upload fails when the live connection drops', /connection was lost/.test(e?.why), e?.why);
+    e = await end(s, k); s.check('the running one still arrives', e?.e === 'uploaded' && await posted('the live connection dropped') && !await posted('was waiting'), e?.why);
+    await s.wait('online', 20_000, t); await done(s);
+
+    // ---- logging out, read-only, too many requests and server errors
+    s = await ready('uploads'); s.p.throttle = 1_000_000; n = (await onServer()).length; k = send(s, large, { text: 'logged out' }); const behind = send(s, small); await started(s, k); s.send('logout');
+    e = await end(s, k, 5000); const b = await end(s, behind, 5000); s.check('logging out stops all uploads', /logged out.*was not sent/.test(e?.why) && /logged out/.test(b?.why), e?.why);
+    s.p.throttle = 0; await sleep(1000); s.check('and nothing is posted', (await onServer()).length === n); await done(s);
+    // The second step gets no answer. By then the message may be there, so it can't be called back.
+    s = await ready('uploads'); s.p.hold = '/api/v1/rooms.mediaConfirm/'; k = send(s, small); await until(() => s.p.count(0, x => x.path.startsWith('rooms.mediaConfirm')));
+    s.send('cancel ' + k); await sleep(500); s.check('too late to cancel once the message is asked for', !s.events.some(x => x.key === k && x.e !== 'upload' && x.e !== 'upload-waiting'));
+    s.send('logout'); e = await end(s, k, 5000); s.check('logging out then says it may have been sent', /may or may not have been sent/.test(e?.why), e?.why); s.p.hold = null; await done(s);
+    s = await ready('uploads', { RO_READ_ONLY: '1' }); e = await end(s, send(s, small), 3000); await sleep(500); s.check('read-only sends nothing', /read-only/.test(e?.why) && asked(s) === 0, e?.why); await done(s);
+    s = await ready('uploads'); s.p.set('limit'); e = await end(s, send(s, small)); s.check('"too many requests" is said, and not tried again', /slow down.*was not sent/.test(e?.why) && asked(s) === 1, e?.why); s.p.set('ok'); await done(s);
+    s = await ready('uploads');
+    // An answer to an earlier request would start the count of errors again.
+    await until(() => s.p.log.every(x => x.path === 'websocket' || x.done)); await sleep(1000); s.p.set('error'); t = Date.now(); const all = [1, 2, 3, 4].map(() => send(s, small)), ends = await Promise.all(all.map(x => end(s, x, 30_000)));
+    s.check('server errors stop everything', ends.every(x => x?.e === 'upload-failed') && await s.wait('stopped', 2000, t) && asked(s, t) <= 3, `${asked(s, t)} requests, then: ${ends.at(-1)?.why}`);
+    const q = Date.now(); e = await end(s, send(s, small), 3000); await sleep(1000); s.check('and then nothing more is sent', e?.e === 'upload-failed' && s.p.count(q, x => x.path !== 'websocket') === 0, e?.why); s.p.set('ok'); await done(s);
+  } finally { await room.end(); fs.rmSync(made, { recursive: true, force: true }); }
+};
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me), uploads: () => uploads(bot, admin) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

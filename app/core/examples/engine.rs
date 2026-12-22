@@ -1,5 +1,5 @@
 //! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
-use rocketoxide_core::{engine::{self, Command, Config, Event}, files::{Progress as File, Wanted, file_id}, store::Store};
+use rocketoxide_core::{engine::{self, Command, Config, Event}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
 use serde_json::{Value, json};
 use std::io::BufRead;
 use std::time::Instant;
@@ -37,6 +37,12 @@ fn main() {
                     File::Done(file) => json!({"e": "downloaded", "path": path, "file": file}),
                     File::Failed(why) => json!({"e": "download-failed", "path": path, "why": why}),
                 },
+                Event::Upload { key, rid, state } => match state {
+                    Sending::Waiting => json!({"e": "upload-waiting", "key": key, "rid": rid}),
+                    Sending::Running { sent, total } => json!({"e": "upload", "key": key, "rid": rid, "sent": sent, "total": total}),
+                    Sending::Done => json!({"e": "uploaded", "key": key, "rid": rid}),
+                    Sending::Failed(why) => json!({"e": "upload-failed", "key": key, "rid": rid, "why": why}),
+                },
             });
         }
     });
@@ -58,6 +64,19 @@ fn main() {
                 let (folder, path, name) = (next(), next(), next());
                 engine.send(Command::Download { path, name, folder: folder.into() });
             }
+            // upload <key>|<chat>|<thread>|<name>|<path>|<text>. "paste:" before the path sends its bytes, as from the clipboard.
+            "upload" => {
+                let mut part = rest.splitn(6, '|');
+                let mut next = || part.next().unwrap_or_default().to_owned();
+                let (key, chat, thread, name, path, text) = (next(), next(), next(), next(), next(), next());
+                let rid = store.rooms().unwrap().into_iter().find(|r| r.name == chat).unwrap().rid;
+                let source = match path.strip_prefix("paste:") {
+                    Some(path) => Source::Bytes(std::fs::read(path).unwrap()),
+                    None => Source::Path(path.into()),
+                };
+                engine.send(Command::Upload { key: key.parse().unwrap(), rid, thread: Some(thread).filter(|t| !t.is_empty()), text: text.replace("\\n", "\n"), file: Attachment { name, source } });
+            }
+            "cancel" => engine.send(Command::CancelUpload(rest.parse().unwrap())),
             "resume" => engine.send(Command::Resume),
             "logout" => engine.send(Command::Logout),
             "say" => {

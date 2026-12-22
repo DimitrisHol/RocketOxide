@@ -2,7 +2,7 @@
 //! The window never waits for it. It reads the same database directly.
 
 use crate::api::{Api, Error, Lists, Miss, Session, file_url, history_call};
-use crate::files::{self, Progress, Wanted, picture_file};
+use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage, Wanted, picture_file};
 use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
 use crate::model::{Message, Notification, RoomInfo, RoomKind, Rules, Status};
@@ -62,6 +62,11 @@ pub enum Command {
     Pictures(Vec<Wanted>),
     /// The user clicked a file. A click on one that is already waiting or running for that folder does nothing.
     Download { path: String, name: String, folder: PathBuf },
+    /// Sends a file, with a text, to a chat or a thread in it. One goes at a time, in the order asked. `key` is the
+    /// window's own number for it, and every upload ends with one `Done` or `Failed` in `Event::Upload`.
+    Upload { key: u32, rid: String, thread: Option<String>, text: String, file: Attachment },
+    /// Too late once the message has been asked for: it then ends as it would have.
+    CancelUpload(u32),
     /// The user pressed "try again" after the app stopped itself.
     Resume,
     Logout,
@@ -89,6 +94,7 @@ pub enum Event {
     /// Without an error the picture is stored and can be read now.
     Picture { id: String, error: Option<String> },
     Download { path: String, state: Progress },
+    Upload { key: u32, rid: String, state: Sending },
 }
 
 #[derive(Clone)]
@@ -122,7 +128,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
             rules: None, thread: None, threads: HashSet::new(),
-            downloads: VecDeque::new(), downloading: None,
+            downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
         };
         let local = tokio::task::LocalSet::new();
         if let Err(e) = local.block_on(&runtime, engine.run(commands)) {
@@ -140,6 +146,7 @@ enum Done {
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
     Picture { id: String, epoch: u32, result: Result<Vec<u8>, Miss> },
     Download { path: String, result: Result<PathBuf, String> },
+    Upload(Result<Option<Message>, NotSent>),
     Rules(Result<Rules, Error>),
     Thread { id: String, rid: String, epoch: u32, result: Result<(Vec<Message>, bool), Error> },
     /// A message was changed, or not. `before` is how it was.
@@ -165,6 +172,18 @@ struct Download {
     path: String,
     name: String,
     folder: PathBuf,
+}
+
+struct Upload {
+    key: u32,
+    out: Outbound,
+}
+
+struct UploadJob {
+    key: u32,
+    rid: String,
+    stage: Rc<Cell<Stage>>,
+    abort: AbortHandle,
 }
 
 /// A change we asked for. `before` puts the chat's marks back if the server refuses.
@@ -236,6 +255,8 @@ struct Engine {
     threads: HashSet<String>,
     downloads: VecDeque<Download>,
     downloading: Option<(Download, AbortHandle)>,
+    uploads: VecDeque<Upload>,
+    uploading: Option<UploadJob>,
 }
 
 const SERVICE: &str = "RocketOxide";
@@ -305,6 +326,7 @@ impl Engine {
         self.generation += 1;
         self.disconnect();
         self.stop_files("You were logged out, so this was not downloaded.");
+        self.stop_uploads("You were logged out.");
         self.wanted.clear();
         self.no_picture.clear();
         (self.rules, self.thread) = (None, None);
@@ -369,6 +391,33 @@ impl Engine {
 
     fn failed(&self, path: String, why: &str) {
         self.tell(Event::Download { path, state: Progress::Failed(why.to_owned()) });
+    }
+
+    fn upload(&self, key: u32, rid: String, state: Sending) {
+        self.tell(Event::Upload { key, rid, state });
+    }
+
+    /// Gives up the running upload, and says why. What the server may have by now is said too.
+    fn abort_upload(&mut self, why: &str) {
+        let Some(job) = self.uploading.take() else { return };
+        job.abort.abort();
+        let sent = if job.stage.get() == Stage::Confirming { "may or may not have been sent" } else { "was not sent" };
+        self.upload(job.key, job.rid, Sending::Failed(format!("{why} The file {sent}.")));
+    }
+
+    /// Fails the uploads that have not started.
+    fn fail_waiting_uploads(&mut self, why: &str) {
+        if self.uploading.as_ref().is_some_and(|job| job.stage.get() == Stage::Waiting) {
+            self.abort_upload(why);
+        }
+        for u in std::mem::take(&mut self.uploads) {
+            self.upload(u.key, u.out.rid, Sending::Failed(format!("{why} The file was not sent.")));
+        }
+    }
+
+    fn stop_uploads(&mut self, why: &str) {
+        self.abort_upload(why);
+        self.fail_waiting_uploads(why);
     }
 
     /// Takes back requests that have not been sent yet, and forgets them so they can be asked again.
@@ -495,6 +544,33 @@ impl Engine {
                         self.tell(Event::Download { path: path.clone(), state: Progress::Running { received: 0, total: None } });
                         self.downloads.push_back(Download { path, name, folder });
                     }
+                }
+            }
+            Command::Upload { key, rid, thread, text, file } => {
+                let refusal = if self.read_only {
+                    Some("The app is read-only, so nothing is sent.".to_owned())
+                } else if self.session.is_none() {
+                    Some("You are logged out, so this was not sent.".to_owned())
+                } else {
+                    self.cannot_send()
+                };
+                match refusal {
+                    Some(why) => self.upload(key, rid, Sending::Failed(why)),
+                    None => {
+                        self.upload(key, rid.clone(), Sending::Waiting);
+                        self.uploads.push_back(Upload { key, out: Outbound { rid, thread, text: text.trim_end().to_owned(), file } });
+                    }
+                }
+            }
+            Command::CancelUpload(key) => {
+                const CANCELLED: &str = "Cancelled.";
+                if let Some(at) = self.uploads.iter().position(|u| u.key == key) {
+                    let u = self.uploads.remove(at).expect("just found");
+                    self.upload(key, u.out.rid, Sending::Failed(CANCELLED.into()));
+                } else if self.uploading.as_ref().is_some_and(|job| job.key == key && job.stage.get() != Stage::Confirming) {
+                    let job = self.uploading.take().expect("just found");
+                    job.abort.abort();
+                    self.upload(key, job.rid, Sending::Failed(CANCELLED.into()));
                 }
             }
             Command::Resume => {
@@ -742,6 +818,28 @@ impl Engine {
                 }
                 self.tell(Event::Download { path, state });
             }
+            Done::Upload(result) => {
+                let Some(job) = self.uploading.take() else { return Ok(()) };
+                match result {
+                    Ok(Some(sent)) => {
+                        // It arrives over the live connection too. Stored now, it shows without waiting.
+                        if self.store.room(&sent.rid)?.is_some() {
+                            self.store.save_live(&sent, self.current.contains(&sent.rid))?;
+                            self.tell(Event::Rooms);
+                            self.tell(Event::Messages(sent.rid));
+                        }
+                        self.upload(job.key, job.rid, Sending::Done);
+                    }
+                    // For some refusals the server reports no error and returns nothing.
+                    Ok(None) => self.upload(job.key, job.rid, Sending::Failed("The server did not accept this file.".into())),
+                    Err(NotSent { why, error }) => {
+                        self.upload(job.key, job.rid, Sending::Failed(why));
+                        if let Some(e) = error {
+                            self.trouble(e)?;
+                        }
+                    }
+                }
+            }
             Done::Rules(Ok(r)) => self.rules = Some(r),
             Done::Rules(Err(e)) => self.trouble(e)?, // quotes then use the address the user typed
             Done::Changed { result: Ok(()), .. } => {}
@@ -827,6 +925,8 @@ impl Engine {
             Live::Lost { retry_in } => {
                 self.disconnect();
                 self.fail_waiting("The connection was lost, so this was not downloaded.");
+                // A file that is on its way has its own connection and may well arrive.
+                self.fail_waiting_uploads("The connection was lost.");
                 self.give_up(DROPPED)?;
                 self.tell(Event::Offline { retry_in });
             }
@@ -880,12 +980,14 @@ impl Engine {
         let Some(s) = self.session.clone() else { return Ok(()) };
         if let Some(why) = self.gate.stopped() {
             self.stop_files(&why);
+            self.stop_uploads(&why);
             return self.give_up(&why);
         }
         if !self.connected {
             return Ok(());
         }
         self.next_download(&s);
+        self.next_upload(&s);
         if !self.synced {
             if !self.syncing {
                 self.syncing = true;
@@ -962,6 +1064,23 @@ impl Engine {
         });
         self.downloading = Some((d, abort));
         self.job(async move { file.await.unwrap_or(Done::Nothing) });
+    }
+
+    fn next_upload(&mut self, s: &Session) {
+        if self.uploading.is_some() {
+            return;
+        }
+        let Some(Upload { key, out }) = self.uploads.pop_front() else { return };
+        let (api, s, events, rid) = (self.api.clone(), s.clone(), self.events.clone(), out.rid.clone());
+        let limit = self.rules.as_ref().and_then(|r| r.bytes);
+        let stage = Rc::new(Cell::new(Stage::Waiting));
+        let (mark, chat) = (stage.clone(), rid.clone());
+        let (file, abort) = abortable(async move {
+            let report = |state| { let _ = events.send(Event::Upload { key, rid: chat.clone(), state }); };
+            files::upload(&api, &s, out, limit, &mark, report).await
+        });
+        self.uploading = Some(UploadJob { key, rid, stage, abort });
+        self.job(async move { file.await.map_or(Done::Nothing, Done::Upload) });
     }
 
     fn fetch(&mut self, rid: &str, before: Option<i64>, who: Who) -> Stored {

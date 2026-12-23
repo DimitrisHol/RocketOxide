@@ -108,7 +108,7 @@ impl ChatWindow {
     }
 
     /// The newest message of one's own in this place, for the Up key.
-    fn edit_last(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn edit_last(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let rows = match place { Place::Chat => &self.rows, Place::Thread => match &self.thread { Some(t) => &t.rows, None => return false } };
         let last = rows.iter().rev().find_map(|r| match r { Row::Message { id, mine: true, sending: rows::Sending::Done, .. } => Some(id.clone()), _ => None });
         let empty = self.text_box(place).is_some_and(|c| c.read(cx).value().is_empty());

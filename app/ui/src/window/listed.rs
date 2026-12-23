@@ -1,0 +1,36 @@
+//! What the list of actions asks the window to do.
+
+use super::*;
+use crate::actions::{EditLast, LogOut, SendFile, ShowActions, WriteMessage};
+
+impl ChatWindow {
+    pub(super) fn listed(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        root.on_action(cx.listener(|this, _: &ShowActions, window, cx| {
+                // The theme list goes first: it closes when the keyboard leaves it, so nothing could give it back.
+                this.themes.update(cx, |t, cx| t.cancel(window, cx));
+                this.actions.update(cx, |a, cx| a.toggle(this.read_only, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &EditLast, window, cx| {
+                let place = this.writing_place(window, cx);
+                if !this.edit_last(place, window, cx) {
+                    this.focus_place(place, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &WriteMessage, window, cx| this.focus_place(this.writing_place(window, cx), window, cx)))
+            .on_action(cx.listener(|this, _: &SendFile, window, cx| this.choose_files(this.writing_place(window, cx), window, cx)))
+            .on_action(cx.listener(|this, _: &LogOut, window, cx| this.log_out(window, cx)))
+    }
+
+    /// The message box that has the keyboard, or else the one of the chat.
+    fn writing_place(&self, window: &Window, cx: &App) -> Place {
+        let in_thread = self.thread.as_ref().is_some_and(|t| !Self::beside(window) || t.composer.focus_handle(cx).is_focused(window));
+        if in_thread { Place::Thread } else { Place::Chat }
+    }
+
+    fn focus_place(&self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        match (&self.thread, place) {
+            (Some(t), Place::Thread) if !self.read_only => t.composer.update(cx, |c, cx| c.focus(window, cx)),
+            _ => self.focus_chat(window, cx),
+        }
+    }
+}

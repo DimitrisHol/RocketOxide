@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod actions;
 mod content;
 mod files;
 mod format;
@@ -37,8 +38,7 @@ fn main() {
         cx.set_global(settings);
         cx.set_app_identity(popups::APP, "RocketOxide");
         window::clear_pop_ups(cx);
-        window::bind_keys(cx);
-        themes::bind_keys(cx);
+        actions::bind_keys(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         let options = WindowOptions {

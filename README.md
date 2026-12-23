@@ -37,6 +37,7 @@ With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder
 | @ and some letters, then Enter or Tab | Complete a name |
 | Alt+U | Mark the open chat as unread |
 | Ctrl+T | Pick a colour theme |
+| Ctrl+Shift+P | List everything that can be done, with its shortcuts. Type a name or a shortcut, or press one to see what it does |
 | Ctrl+F in the list of themes | Add a theme to your favourites, or take it out |
 
 The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read. Most icons come with the toolkit, and the others are from [Lucide](https://lucide.dev), under its [licence](app/ui/icons/LICENSE).
@@ -90,7 +91,7 @@ cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending` and `themes`. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes` and `actions`. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

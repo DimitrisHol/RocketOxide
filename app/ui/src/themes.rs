@@ -305,14 +305,14 @@ pub fn apply_saved(window: &mut Window, cx: &mut App) {
 
 actions!(rocketoxide, [PickTheme, NextTheme, PreviousTheme, FavouriteTheme, CancelThemes]);
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+pub fn keys() -> [KeyBinding; 5] {
+    [
         KeyBinding::new("ctrl-t", PickTheme, None),
         KeyBinding::new("escape", CancelThemes, Some("Themes > Input")),
         KeyBinding::new("down", NextTheme, Some("Themes > Input")),
         KeyBinding::new("up", PreviousTheme, Some("Themes > Input")),
         KeyBinding::new("ctrl-f", FavouriteTheme, Some("Themes > Input")),
-    ]);
+    ]
 }
 
 struct Open {
@@ -436,7 +436,7 @@ impl Picker {
         self.close(window, cx);
     }
 
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.open else { return };
         apply(open.was, window, cx);
         self.close(window, cx);

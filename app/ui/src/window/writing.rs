@@ -199,7 +199,8 @@ impl ChatWindow {
         let bar = |id: &'static str| h_flex().id(id).mb_1().px_3().py_1().gap_2().rounded_md().bg(back).text_xs();
         // Both boxes can be on screen, and must not share the state of their buttons.
         let name = match place { Place::Chat => "write-chat", Place::Thread => "write-thread" };
-        div().id(name).relative().flex_none().px_5().pt_1().pb_3().key_context("Compose")
+        let typing = match place { Place::Chat => self.open.as_ref().and_then(|rid| self.typing_line(rid, None)), Place::Thread => self.thread.as_ref().and_then(|t| self.typing_line(&t.rid, Some(&t.id))) };
+        div().id(name).relative().flex_none().px_5().pt_1().pb_1().key_context("Compose")
             .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) && !this.edit_last(place, window, cx) { cx.propagate() }))
             .on_action(cx.listener(|this, _: &Down, _, cx| if !this.step_name(1, cx) { cx.propagate() }))
             .on_action(cx.listener(|this, _: &Take, window, cx| match this.names.as_ref().filter(|n| !n.found.is_empty()).map(|n| n.chosen) {
@@ -220,6 +221,9 @@ impl ChatWindow {
                 .child(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
                     .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx))))
                 .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false)))))
+            // Always there, so that nothing moves when someone starts.
+            .child(div().id("typing").h(px(16.)).pl(px(36.)).text_xs().line_height(px(16.)).truncate().text_color(muted)
+                .when_some(typing, |d, text| d.role(Role::Status).aria_label(text.clone()).child(text)).test_support())
     }
 
     fn draw_names(&self, n: &Names, cx: &mut Context<Self>) -> impl IntoElement {

@@ -25,14 +25,16 @@ pub enum Live {
     ChatGone(String),
     Room(RoomInfo),
     Status(String, Status),
+    /// Someone started writing in a chat that is on screen, or stopped.
+    Typing { rid: String, thread: Option<String>, who: String, on: bool },
     Notification(Notification),
     /// The answer to `Ask::Write` with this key.
     Written { key: u32, result: Result<Value, String> },
 }
 
 pub enum Ask {
-    /// The chat on screen, whose deletions we follow.
-    Open(Option<String>),
+    /// The chats on screen. Only there we hear about deletions and who is writing.
+    Open(Vec<String>),
     Write { key: u32, what: Write, params: Value },
 }
 
@@ -40,6 +42,8 @@ pub const DROPPED: &str = "The connection dropped, so this may not have been sen
 
 /// How long a chat must stay open before we ask for its deletions, so quick switching stays free.
 const SETTLE: Duration = Duration::from_secs(2);
+/// What we subscribe to for each of them.
+const IN_CHAT: [&str; 2] = ["deleteMessage", "user-activity"];
 const QUIET: Duration = Duration::from_secs(40);
 
 enum End {
@@ -50,7 +54,7 @@ enum End {
 
 /// Runs until the session ends or the app closes `asks`.
 pub async fn run(session: Session, gate: Arc<Gate>, mut asks: UnboundedReceiver<Ask>, out: UnboundedSender<Live>) {
-    let mut open: Option<String> = None;
+    let mut open: Vec<String> = vec![];
     let mut attempt = 0;
     loop {
         let started = Instant::now();
@@ -83,7 +87,7 @@ pub async fn run(session: Session, gate: Arc<Gate>, mut asks: UnboundedReceiver<
     }
 }
 
-async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>, open: &mut Option<String>, out: &UnboundedSender<Live>) -> End {
+async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>, open: &mut Vec<String>, out: &UnboundedSender<Live>) -> End {
     let Ok(mut url) = check_server(&s.server) else { return End::LoggedOut };
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
     if url.set_scheme(scheme).is_err() {
@@ -108,8 +112,8 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
     let mut writing: HashMap<u32, (Write, Instant)> = HashMap::new();
     let ready_by = started + Duration::from_secs(30);
     let (mut last_heard, mut pinged) = (Instant::now(), false);
-    // The chat whose deletions we follow, and when to switch to another one.
-    let mut following: Option<String> = None;
+    // The chats we follow, each with the number of its subscriptions, and when to look at them again.
+    let mut following: Vec<(String, u32)> = vec![];
     let mut switch_at = Some(Instant::now());
     let mut serial = 0u32;
     loop {
@@ -130,14 +134,20 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
             },
             _ = sleep_until(switch_at.unwrap_or(started)), if ready && switch_at.is_some() => {
                 switch_at = None;
-                if *open != following {
-                    if following.is_some() {
-                        send!(json!({"msg": "unsub", "id": format!("del{serial}")}));
+                let (stay, leave): (Vec<_>, Vec<_>) = following.into_iter().partition(|(rid, _)| open.contains(rid));
+                following = stay;
+                for (_, n) in leave {
+                    for what in IN_CHAT {
+                        send!(json!({"msg": "unsub", "id": format!("chat{n}/{what}")}));
                     }
-                    following = open.clone();
-                    if let Some(rid) = &following {
+                }
+                for rid in open.iter() {
+                    if !following.iter().any(|(r, _)| r == rid) {
                         serial += 1;
-                        send!(subscribe(&format!("del{serial}"), "stream-notify-room", format!("{rid}/deleteMessage")));
+                        for what in IN_CHAT {
+                            send!(subscribe(&format!("chat{serial}/{what}"), "stream-notify-room", format!("{rid}/{what}")));
+                        }
+                        following.push((rid.clone(), serial));
                     }
                 }
             },
@@ -167,7 +177,7 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
                             return if refused { End::LoggedOut } else { End::Lost };
                         }
                         send!(subscribe("messages", "stream-room-messages", "__my_messages__".into()));
-                        send!(subscribe("chats", "stream-notify-user", format!("{}/subscriptions-changed", s.uid)));
+                        send!(subscribe("list", "stream-notify-user", format!("{}/subscriptions-changed", s.uid)));
                         send!(subscribe("rooms", "stream-notify-user", format!("{}/rooms-changed", s.uid)));
                         send!(subscribe("status", "stream-notify-logged", "user-status".into()));
                         send!(subscribe("notifications", "stream-notify-user", format!("{}/notification", s.uid)));
@@ -179,7 +189,7 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
                         if out.send(Live::Written { key, result }).is_err() { return End::Closed; }
                     },
                     "ready" => {
-                        let ours = v["subs"].as_array().into_iter().flatten().filter(|id| !id.as_str().unwrap_or("").starts_with("del")).count();
+                        let ours = v["subs"].as_array().into_iter().flatten().filter(|id| !id.as_str().unwrap_or("").starts_with("chat")).count();
                         if waiting_for > 0 && ours > 0 {
                             waiting_for = usize::saturating_sub(waiting_for, ours);
                             if waiting_for == 0 {
@@ -188,7 +198,7 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
                             }
                         }
                     }
-                    "nosub" if !v["error"].is_null() && !v["id"].as_str().unwrap_or("").starts_with("del") => {
+                    "nosub" if !v["error"].is_null() && !v["id"].as_str().unwrap_or("").starts_with("chat") => {
                         gate.note("live", "subscription-refused", started.elapsed(), 0);
                         return End::Lost;
                     }
@@ -230,6 +240,10 @@ fn event(v: &Value) -> Option<Live> {
     match v["collection"].as_str()? {
         "stream-room-messages" => Message::parse(&args[0]).map(Live::Message),
         "stream-notify-room" if name.ends_with("/deleteMessage") => Some(Live::Deleted { id: args[0]["_id"].as_str()?.to_owned() }),
+        "stream-notify-room" if name.ends_with("/user-activity") => Some(Live::Typing {
+            rid: name.strip_suffix("/user-activity")?.to_owned(), thread: args[2]["tmid"].as_str().map(str::to_owned),
+            who: args[0].as_str().filter(|w| !w.is_empty())?.to_owned(), on: args[1].as_array()?.iter().any(|a| a == "user-typing"),
+        }),
         "stream-notify-user" if name.ends_with("/subscriptions-changed") => {
             if args[0] == "removed" { Some(Live::ChatGone(args[1]["rid"].as_str()?.to_owned())) } else { Subscription::parse(&args[1]).map(Live::Chat) }
         }

@@ -232,6 +232,10 @@ impl Store {
         tx.commit()
     }
 
+    pub fn name_of(&self, username: &str) -> Result<Option<String>> {
+        self.db.prepare_cached("SELECT name FROM person WHERE username = ?")?.query_row([username], |r| r.get(0)).optional()
+    }
+
     /// People whose username or name fits what was typed: the best match first, then who wrote last.
     pub fn people(&self, typed: &str, limit: usize) -> Result<Vec<Person>> {
         let typed = fold(typed.trim());

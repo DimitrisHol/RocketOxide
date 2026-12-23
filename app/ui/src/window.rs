@@ -35,6 +35,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 mod picker;
 mod sending;
 mod thread;
+mod typing;
 mod writing;
 
 actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread]);
@@ -129,6 +130,7 @@ pub struct ChatWindow {
     login: Login,
     rooms: Vec<Room>,
     hidden: Vec<Room>,
+    typing: Vec<typing::Typing>,
     items: Vec<Item>,
     statuses: HashMap<String, Status>,
     progress: (usize, usize),
@@ -264,7 +266,7 @@ impl ChatWindow {
         Self::listen(events, cx);
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
         Self {
-            engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
+            engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
             thread: None, picker: None, quoting: None, editing: None, deleting: None, names: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
@@ -315,7 +317,7 @@ impl ChatWindow {
                         cx.notify();
                     }
                     let over = this.notice.take_if(|(_, until)| *until <= Instant::now()).is_some();
-                    if over || this.loading.is_some() || matches!(this.connection, Connection::Offline { .. }) {
+                    if this.forget_typing() || over || this.loading.is_some() || matches!(this.connection, Connection::Offline { .. }) {
                         cx.notify();
                     }
                 });
@@ -362,6 +364,7 @@ impl ChatWindow {
             }
             Event::Offline { retry_in } => {
                 self.connection = Connection::Offline { until: Instant::now() + retry_in };
+                self.typing.clear();
                 self.loading = None;
             }
             Event::Stopped(why) => {
@@ -384,6 +387,7 @@ impl ChatWindow {
                 self.reload_thread(&rid, cx);
             },
             Event::Statuses(list) => self.statuses.extend(list),
+            Event::Typing { rid, thread, who, on } => self.someone_types(rid, thread, who, on),
             Event::Notification(n) => self.pop_up(n, cx),
             Event::Picture { id, error } => self.files.borrow_mut().arrived(id, error),
             Event::Download { path, state } => {

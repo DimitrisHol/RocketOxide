@@ -5,7 +5,7 @@ use super::*;
 pub struct Thread {
     /// The message it started from.
     pub id: String,
-    rid: String,
+    pub(super) rid: String,
     pub(super) rows: Rc<Vec<Row>>,
     scroller: Entity<MessageScrollerState>,
     pub(super) composer: Entity<TextareaState>,

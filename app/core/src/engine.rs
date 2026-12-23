@@ -90,6 +90,8 @@ pub enum Event {
     Rooms,
     Messages(String),
     Statuses(Vec<(String, Status)>),
+    /// Someone else started writing in the open chat, or in the thread of a message there, or stopped.
+    Typing { rid: String, thread: Option<String>, who: String, on: bool },
     Notification(Notification),
     /// The server's answer to `FindPeople` is stored.
     People,
@@ -469,7 +471,7 @@ impl Engine {
                     self.refused.remove(rid);
                 }
                 if let Some(l) = &self.live {
-                    let _ = l.asks.send(Ask::Open(rid.clone()));
+                    let _ = l.asks.send(Ask::Open(rid.iter().cloned().collect()));
                 }
                 self.open = rid;
             }
@@ -996,7 +998,7 @@ impl Engine {
             Live::Ready => {
                 self.connected = true;
                 if let (Some(l), Some(rid)) = (&self.live, &self.open) {
-                    let _ = l.asks.send(Ask::Open(Some(rid.clone())));
+                    let _ = l.asks.send(Ask::Open(vec![rid.clone()]));
                 }
                 if let Some(s) = self.session.clone() {
                     let api = self.api.clone();
@@ -1051,6 +1053,9 @@ impl Engine {
                 self.answered(change, result)?;
             },
             Live::Status(uid, status) => self.tell(Event::Statuses(vec![(uid, status)])),
+            Live::Typing { rid, thread, who, on } => if self.session.as_ref().is_some_and(|s| s.username != who) {
+                self.tell(Event::Typing { rid, thread, who, on });
+            },
         }
         Ok(())
     }

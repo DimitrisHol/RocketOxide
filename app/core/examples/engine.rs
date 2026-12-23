@@ -28,6 +28,7 @@ fn main() {
                 Event::Notification(n) => json!({"e": "notification", "rid": n.rid, "title": n.title, "text": n.text}),
                 Event::People => json!({"e": "people"}),
                 Event::Direct(rid) => json!({"e": "direct", "rid": rid}),
+                Event::Typing { rid, thread, who, on } => json!({"e": "typing", "rid": rid, "thread": thread, "who": who, "on": on}),
                 Event::Refused(why) => json!({"e": "refused", "why": why}),
                 Event::Statuses(l) => json!({"e": "statuses", "n": l.len(), "first": format!("{:?}", l.first())}),
                 Event::Loading { rid, wait } => json!({"e": "loading", "rid": rid, "wait": wait.as_millis() as u64}),

@@ -147,6 +147,8 @@ const threads = async (bot, me, admin) => {
 
     await post('one more answer', { tmid: first }); const sub = async () => (await get(me, 'subscriptions.getOne?roomId=' + room.id)).subscription; await until(async () => (await sub()).tunread?.length);
     s.send('read ' + room.name); s.check('reading a chat also reads its threads', await until(async () => { const x = await sub(); return !x.alert && !x.tunread?.length; }));
+    const types = await require('./typing.js')({ t: bot.t, name: 'alex.ashford' }), typing = (on, thread) => s.wait(e => e.e === 'typing' && e.rid === room.id && e.on === on && e.thread === thread && e.who === 'alex.ashford', 3000, t);
+    t = Date.now(); await types.says(room.id, true); const began = await typing(true, null); t = Date.now(); await types.says(room.id, false); s.check('we hear who is writing in the open chat, and when they stop', began && await typing(false, null)); t = Date.now(); await types.says(room.id, true, first); s.check('and in which thread', await typing(true, first)); types.end();
     s.p.set('down'); await s.wait('offline', 5000, Date.now() - 1000); t = Date.now(); s.send(`react ${first} :tada: on`); s.check('nothing changes while offline', await refused(t) && await own(first, false));
   } finally { await s.end(); await room.end(); }
 };

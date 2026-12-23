@@ -1,5 +1,6 @@
 //! The one window: login, chat list, messages, writing and search.
 
+use crate::actions;
 use crate::content::{self, Tools};
 use crate::files::{self, Files, Look};
 use crate::format::{short, snippet};
@@ -32,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod listed;
 mod picker;
 mod sending;
 mod thread;
@@ -39,10 +41,13 @@ mod typing;
 mod within;
 mod writing;
 
+pub use within::{FindInChat, Newer, Older};
+pub use writing::{Down, Take, Up};
+
 actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread]);
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+pub fn keys() -> Vec<KeyBinding> {
+    let mut keys = vec![
         KeyBinding::new("ctrl-k", FocusSearch, None),
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
@@ -50,9 +55,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CloseSearch, Some("Chats")),
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
         KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
-    ]);
-    cx.bind_keys(writing::keys());
-    cx.bind_keys(within::keys());
+    ];
+    keys.extend(writing::keys());
+    keys.extend(within::keys());
+    keys
 }
 
 /// Messages put on screen when a chat opens. More are added while scrolling back.
@@ -106,11 +112,11 @@ struct Login {
 
 /// How long something took from the click to the finished picture. Written only when RO_TIMING names a file.
 /// `work` leaves out the wait for the screen's next refresh, which depends on the screen and not on us.
-struct Timing {
-    what: &'static str,
-    started: Instant,
-    database: Duration,
-    work: Duration,
+pub struct Timing {
+    pub what: &'static str,
+    pub started: Instant,
+    pub database: Duration,
+    pub work: Duration,
 }
 
 impl Timing {
@@ -207,6 +213,7 @@ pub struct ChatWindow {
     leaving: bool,
     focus: FocusHandle,
     themes: Entity<themes::Picker>,
+    actions: Entity<actions::List>,
     timing: Option<Timing>,
     _subscriptions: Vec<Subscription>,
 }
@@ -274,7 +281,7 @@ impl ChatWindow {
             thread: None, within: None, picker: None, quoting: None, editing: None, deleting: None, names: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
-            active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -1115,6 +1122,7 @@ impl ChatWindow {
             .child(h_flex().flex_none().px_3().py_1().gap_2().border_t_1().border_color(border).text_xs().text_color(muted)
                 .child(div().flex_1().min_w_0().truncate().child(if done < total { format!("Storing recent history: {done} of {total} chats") } else { self.session.clone().unwrap_or_default().to_string() }))
                 .child(themes::button(&self.themes))
+                .children((!self.leaving).then(actions::button)) // the question needs the room
                 .child(Button::new("log-out").ghost().xsmall().label(if self.leaving { "Delete stored messages and log out?" } else { "Log out" })
                     .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)))))
     }
@@ -1232,7 +1240,8 @@ impl Render for ChatWindow {
         self.notice_reading(cx);
         self.files.borrow_mut().wanted.clear();
         let t = cx.theme();
-        h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus)
+        let root = h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus);
+        self.listed(root, cx)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |f, cx| f.focus(window, cx))))
             .on_action(cx.listener(|this, _: &within::FindInChat, window, cx| this.find_in_chat(window, cx)))
             .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
@@ -1248,6 +1257,7 @@ impl Render for ChatWindow {
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .child(self.themes.clone())
+            .child(self.actions.clone())
             // By now every picture on screen has been looked for.
             .child({
                 let (files, this) = (self.files.clone(), cx.weak_entity());
@@ -1257,7 +1267,7 @@ impl Render for ChatWindow {
                 }).absolute().size_0()
             })
             // Painted last, so everything else is done by then.
-            .children(self.timing.take().map(|mut t| canvas(|_, _, _| (), move |_, _, _, _| {
+            .children(self.timing.take().or_else(|| self.actions.update(cx, |a, _| a.timing.take())).map(|mut t| canvas(|_, _, _| (), move |_, _, _, _| {
                 t.work += drawing.elapsed();
                 t.write();
             }).absolute().size_0()))

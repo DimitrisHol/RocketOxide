@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod drag;
 mod home;
 mod list;
 mod listed;
@@ -164,6 +165,8 @@ pub struct ChatWindow {
     list_hidden: bool,
     picker: Option<picker::Picker>,
     menu: Option<menu::Menu>,
+    /// Where the chat that is being dragged would land.
+    target: Option<drag::Target>,
     /// The user is asked whether to really delete it.
     deleting: Option<Message>,
     /// Files that go with the next message, under the id of its chat or thread.
@@ -272,7 +275,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
-            picker: None, menu: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            picker: None, menu: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -788,6 +791,9 @@ impl ChatWindow {
 
     /// Esc: one thing at a time, the innermost first.
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.stop_active_drag(window) {
+            return;
+        }
         if self.searching {
             return self.end_search(window, cx);
         }
@@ -839,16 +845,15 @@ impl ChatWindow {
         let row = h_flex().id(SharedString::from(format!("{}-{}", if home { "home" } else { "chat" }, r.name))).role(Role::Button).aria_label(r.display.clone())
             .h(unit(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                if e.modifiers().control {
-                    this.aside(&rid, window, cx);
-                }
-                this.open_chat(rid.clone(), None, window, cx);
-            }))
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| this.click_chat(rid.clone(), e.modifiers(), window, cx)))
             .child(self.dot(r, cx))
             .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
             .when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx)));
         let rid = r.rid.clone();
+        let row = self.draggable(row, r).on_drop(cx.listener({
+            let rid = rid.clone();
+            move |this, d: &drag::Dragged, window, cx| this.dropped_on_row(d, &rid, window, cx)
+        }));
         let row = row.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| this.chat_menu(&rid, e.position, window, cx)));
         div().w_full().px_2().child(row.test_support()).into_any_element()
     }

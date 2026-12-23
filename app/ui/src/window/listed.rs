@@ -53,7 +53,7 @@ impl ChatWindow {
         if in_thread { Place::Thread } else { Place::Chat }
     }
 
-    fn focus_place(&self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_place(&self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         match (&self.here().thread, place) {
             (Some(t), Place::Thread) if !self.read_only => t.composer.update(cx, |c, cx| c.focus(window, cx)),
             _ => self.focus_chat(window, cx),

@@ -284,6 +284,16 @@ impl ChatWindow {
         // Both boxes can be on screen, and must not share the state of their buttons.
         let name = match place { Place::Chat => "write-chat", Place::Thread => "write-thread" };
         let typing = match place { Place::Chat => p.open.as_ref().and_then(|rid| self.typing_line(rid, None)), Place::Thread => p.thread.as_ref().and_then(|t| self.typing_line(&t.rid, Some(&t.id))) };
+        let (text, files) = match (place, &p.thread) { (Place::Thread, Some(t)) => (&t.composer, Some(&t.id)), _ => (&p.composer, p.open.as_ref()) };
+        let ready = !text.read(cx).value().trim().is_empty() || files.is_some_and(|id| self.has_files(id));
+        let send = Button::new("send").icon(icon("send-horizontal")).accessibility_label("Send").disabled(!ready)
+            .tooltip(if p.is_editing(place) { "Save the change (Enter)" } else { "Send (Enter)" })
+            .map(|b| if ready { b.primary() } else { b.ghost() })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.go_to_pane(i, window, cx);
+                match place { Place::Chat => this.send(window, cx), Place::Thread => this.send_reply(window, cx) }
+                this.focus_place(place, window, cx);
+            }));
         div().id(name).relative().flex_none().px_5().pt_1().pb_1().key_context("Compose")
             .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) { this.up_or_down(place, -1, window, cx) }))
             .on_action(cx.listener(move |this, _: &Down, window, cx| if !this.step_name(1, cx) { this.up_or_down(place, 1, window, cx) }))
@@ -304,7 +314,8 @@ impl ChatWindow {
             .child(h_flex().items_end().gap_1()
                 .child(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
                     .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx))))
-                .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false)))))
+                .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false))))
+                .child(send))
             // Always there, so that nothing moves when someone starts.
             .child(div().id("typing").h(unit(16.)).pl(unit(36.)).text_xs().line_height(unit(16.)).truncate().text_color(muted)
                 .when_some(typing, |d, text| d.role(Role::Status).aria_label(text.clone()).child(text)).test_support())

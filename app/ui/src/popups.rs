@@ -1,9 +1,11 @@
 //! Our entries in Windows' notification list, and how many may appear at once. The toolkit removes the ones it still knows.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::UI::Notifications::ToastNotificationManager;
-use windows::core::{HSTRING, Result};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+use windows::core::{HSTRING, Result, w};
 
 /// The name Windows files our pop-ups under.
 pub const APP: &str = "RocketOxide";
@@ -50,9 +52,39 @@ pub fn clear() -> Result<()> {
     ToastNotificationManager::History()?.ClearWithId(&HSTRING::from(APP))
 }
 
+/// The largest picture in an icon file, which is a PNG there.
+fn png(icon: &[u8]) -> Option<&[u8]> {
+    let number = |at: usize| Some(u32::from_le_bytes(icon.get(at..at + 4)?.try_into().ok()?) as usize);
+    (0..*icon.get(4)? as usize).filter_map(|i| {
+        let (length, start) = (number(6 + i * 16 + 8)?, number(6 + i * 16 + 12)?);
+        icon.get(start..start + length).filter(|p| p.starts_with(b"\x89PNG"))
+    }).max_by_key(|p| p.len())
+}
+
+/// Tells Windows which icon goes with our pop-ups. It wants the picture as a file, under another name when it is another
+/// picture. The name to show beside it comes from the toolkit.
+pub fn brand(folder: &Path, key: &str, icon: &[u8]) -> Result<()> {
+    let file = folder.join(format!("icon-{key}.png"));
+    if let Some(picture) = png(icon).filter(|p| std::fs::metadata(&file).map_or(true, |m| m.len() != p.len() as u64)) {
+        std::fs::write(&file, picture)?;
+    }
+    let (entry, path) = (HSTRING::from(format!(r"Software\Classes\AppUserModelId\{APP}")), HSTRING::from(file.as_os_str()));
+    // SAFETY: the text ends with a zero, which is counted, and outlives the call.
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &entry, w!("IconUri"), REG_SZ.0, Some(path.as_ptr().cast()), (path.len() as u32 + 1) * 2) }.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_icon_has_a_picture_for_the_pop_ups() {
+        for icon in crate::looks::files() {
+            let picture = png(icon).unwrap();
+            assert_eq!(&picture[16..24], [0, 0, 1, 0, 0, 0, 1, 0], "256 by 256");
+        }
+        assert_eq!((png(b""), png(b"\0\0\x01\0\x05\0")), (None, None));
+    }
 
     #[test]
     fn a_flood_shows_a_few_then_one_for_the_rest_then_none_for_a_while() {

@@ -39,6 +39,8 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 | Alt+Left, Alt+Right | Go to the chat on the left or right |
 | Ctrl+W | Close one of the two |
 | Shift+Enter in the search, Ctrl+click in the chat list | Open that chat beside this one |
+| Shift+click in the chat list | Open that chat on the right |
+| Drag a chat from the list, or by the top of its side | On the middle of a side it replaces what is there, on the left or right part it opens beside it. With two chats open it replaces one |
 | Enter, Shift+Enter | Send, or start a new line |
 | Up at the start of the message box | Edit your last message. Again, and it goes to the one before. Down at the end goes back |
 | @ and some letters, then Enter or Tab | Complete a name |

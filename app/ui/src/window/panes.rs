@@ -11,7 +11,7 @@ pub(super) fn keys() -> [KeyBinding; 4] {
     [KeyBinding::new("ctrl-\\", Split, None), KeyBinding::new("ctrl-w", ClosePane, None), KeyBinding::new("alt-left", LeftPane, None), KeyBinding::new("alt-right", RightPane, None)]
 }
 
-const MOST: usize = 2;
+pub(super) const MOST: usize = 2;
 /// In less room than this only the active side is shown.
 const NARROWEST: f32 = 300.;
 /// In less room than this a thread takes the place of its chat.
@@ -228,7 +228,12 @@ impl ChatWindow {
         if self.searching && (self.focus.is_focused(window) || self.panes.iter().any(|p| has(p, cx))) {
             self.searching = false;
         }
-        self.narrow = self.is_split() && f32::from(window.viewport_size().width) < self.list_width(window) + self.panes.len() as f32 * NARROWEST * zoom::scale(window);
+        self.narrow = self.is_split() && !self.fits(self.panes.len(), window);
+    }
+
+    /// Whether there is room for so many sides.
+    pub(super) fn fits(&self, sides: usize, window: &Window) -> bool {
+        f32::from(window.viewport_size().width) >= self.list_width(window) + sides as f32 * NARROWEST * zoom::scale(window)
     }
 
     /// A click on a message leaves the keyboard with no text box. It goes back to the one beside it, unless
@@ -482,11 +487,11 @@ impl ChatWindow {
         (0..self.panes.len()).filter(|i| self.on_screen(*i)).map(|i| {
             let thread = self.panes[i].thread.as_ref();
             // The name keeps what is in one side apart from the same things in the other.
-            h_flex().id(("pane", i)).flex_1().h_full().min_w_0().items_start().when(i > 0 && !self.narrow, |d| d.border_l_1().border_color(border))
+            let side = h_flex().id(("pane", i)).flex_1().h_full().min_w_0().items_start().when(i > 0 && !self.narrow, |d| d.border_l_1().border_color(border))
                 .capture_any_mouse_down(cx.listener(move |this, _, window, cx| this.go_to_pane(i, window, cx)))
                 .when(thread.is_none() || beside, |d| d.child(div().flex_1().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Chat, cx)).child(self.draw_chat(i, cx))))
-                .children(thread.map(|t| self.draw_thread(i, t, window, cx)))
-                .test_support().into_any_element()
+                .children(thread.map(|t| self.draw_thread(i, t, window, cx)));
+            self.landing_place(i, side, cx).test_support().into_any_element()
         }).collect()
     }
 
@@ -505,7 +510,7 @@ impl ChatWindow {
             _ => None,
         };
         let room = p.open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid));
-        let head = h_flex().relative().flex_none().h(unit(44.)).px_5().gap_2().border_b_1().border_color(border)
+        let head = h_flex().id("head").relative().flex_none().h(unit(44.)).px_5().gap_2().border_b_1().border_color(border)
             .when(self.is_split() && active, |d| d.child(active_line(accent))).children(list);
         let close = self.is_split().then(|| Button::new("close-pane").ghost().small().icon(IconName::Close).tooltip("Close this side (Ctrl+W)")
             .on_click(cx.listener(move |this, _, _, cx| this.close_pane(i, cx))));
@@ -517,6 +522,7 @@ impl ChatWindow {
                 .child(v_flex().flex_1().items_center().justify_center().gap_2().px_5().text_center().text_color(muted).child(if self.list_shown() { "Pick a chat on the left, or press Ctrl+K to search." } else { "Press Ctrl+K to search for a chat, or Ctrl+B to see them all." })
                     .children(note.map(|n| div().text_sm().child(n)))).into_any_element();
         };
+        let head = if self.is_split() { self.draggable(head, room) } else { head };
         v_flex().size_full().min_w_0().drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
             .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
                 this.go_to_pane(i, window, cx);

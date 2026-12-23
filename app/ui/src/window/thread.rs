@@ -96,7 +96,7 @@ impl ChatWindow {
         }
     }
 
-    fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.here().is_editing(Place::Thread) {
             return self.save_edit(window, cx);
         }
@@ -125,13 +125,14 @@ impl ChatWindow {
         // Without its chat beside it, the panel has to say where it is.
         let alone = self.is_split() && !beside;
         let title = self.rooms.iter().find(|r| alone && r.rid == t.rid).map_or("Thread".into(), |r| SharedString::from(format!("Thread in {}", r.display)));
+        let head = h_flex().id("thread-head").relative().flex_none().h(unit(44.)).px_5().gap_2().border_b_1().border_color(theme.border);
         v_flex().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Thread, cx)).drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
             .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
                 this.go_to_pane(i, window, cx);
                 this.drop_files(Place::Thread, files, window, cx);
             }))
             .map(|d| if beside { d.flex_none().w(unit(WIDTH)).border_l_1().border_color(theme.border) } else { d.flex_1() })
-            .child(h_flex().relative().flex_none().h(unit(44.)).px_5().gap_2().border_b_1().border_color(theme.border)
+            .child(match self.rooms.iter().find(|r| alone && r.rid == t.rid) { Some(r) => self.draggable(head, r), None => head }
                 .when(alone && i == self.at, |d| d.child(panes::active_line(theme.link))).children(list)
                 .child(div().min_w_0().font_semibold().truncate().when(alone && i != self.at, |d| d.text_color(theme.muted_foreground)).child(title)).child(div().flex_1())
                 .child(Button::new("close-thread").ghost().small().icon(IconName::Close).tooltip("Close the thread (Esc)")

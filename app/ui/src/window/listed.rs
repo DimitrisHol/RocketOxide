@@ -1,7 +1,7 @@
 //! What the list of actions asks the window to do.
 
 use super::*;
-use crate::actions::{EditLast, HideChat, LogOut, SendFile, ShowActions, WriteMessage};
+use crate::actions::{EditLast, FavouriteChat, HideChat, LogOut, SendFile, ShowActions, WriteMessage};
 
 impl ChatWindow {
     pub(super) fn listed(&self, root: Div, cx: &mut Context<Self>) -> Div {
@@ -24,6 +24,9 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &LeftPane, window, cx| this.step_pane(-1, window, cx)))
             .on_action(cx.listener(|this, _: &RightPane, window, cx| this.step_pane(1, window, cx)))
             .on_action(cx.listener(|this, _: &HideChat, window, cx| if let Some(rid) = this.here().open.clone() { this.hide(rid, window, cx) }))
+            .on_action(cx.listener(|this, _: &FavouriteChat, _, _| if let Some(r) = this.rooms.iter().find(|r| Some(&r.rid) == this.here().open.as_ref()) {
+                this.engine.send(Command::Favourite { rid: r.rid.clone(), on: !r.favourite });
+            }))
             .on_action(cx.listener(|this, _: &LogOut, window, cx| this.log_out(window, cx)))
     }
 

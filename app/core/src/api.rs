@@ -487,6 +487,10 @@ impl Api {
         self.send(&s.server, Some(s), Call::Delete, Who::User, &[], Some(json!({ "roomId": rid, "msgId": id })), || ()).await.map(|_| ())
     }
 
+    pub async fn favourite(&self, s: &Session, rid: &str, on: bool) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Favourite, Who::User, &[], Some(json!({ "roomId": rid, "favorite": on })), || ()).await.map(|_| ())
+    }
+
     pub async fn show(&self, s: &Session, rid: &str) -> Result<(), Error> {
         self.send(&s.server, Some(s), Call::Show, Who::User, &[], Some(json!({ "roomId": rid })), || ()).await.map(|_| ())
     }

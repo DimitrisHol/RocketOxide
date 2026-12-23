@@ -31,6 +31,7 @@ pub enum Call {
     Delete,
     /// Puts a hidden chat back in the list.
     Show,
+    Favourite,
     /// A picture or a file. It is not part of the API and has a lane of its own, see `files.rs`.
     File,
     /// The two steps of sending a file: its bytes, then the message that shows it. They share a third lane.
@@ -56,6 +57,7 @@ impl Call {
             Self::React => "chat.react",
             Self::Delete => "chat.delete",
             Self::Show => "rooms.open",
+            Self::Favourite => "rooms.favorite",
             Self::File => "file", // only the name in the log: the address is the file's own
             Self::Media => "rooms.media",
             Self::MediaConfirm => "rooms.mediaConfirm",
@@ -68,7 +70,7 @@ impl Call {
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Media | Self::MediaConfirm)
     }
 }
 

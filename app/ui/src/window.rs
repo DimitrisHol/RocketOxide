@@ -504,13 +504,14 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The same groups as the official client, each with the newest chats first.
+    /// The same groups as the official client, each with the newest chats first. A favourite is only in the first one.
     fn group(&mut self, cx: &App) {
         self.items.clear();
-        let groups: [(&'static str, fn(&Room) -> bool); 3] = [
-            ("Teams", |r| r.team),
-            ("Channels", |r| !r.team && r.kind != RoomKind::Direct),
-            ("Direct messages", |r| !r.team && r.kind == RoomKind::Direct),
+        let groups: [(&'static str, fn(&Room) -> bool); 4] = [
+            ("Favourites", |r| r.favourite),
+            ("Teams", |r| !r.favourite && r.team),
+            ("Channels", |r| !r.favourite && !r.team && r.kind != RoomKind::Direct),
+            ("Direct messages", |r| !r.favourite && !r.team && r.kind == RoomKind::Direct),
         ];
         for (name, belongs) in groups {
             let chats = || self.rooms.iter().enumerate().filter(|(_, r)| belongs(r));
@@ -939,18 +940,7 @@ impl ChatWindow {
                 let (shown, unread) = (self.pane_with(&r.rid), r.unread > 0 || r.alert);
                 let selected = shown == Some(self.at);
                 let rid = r.rid.clone();
-                let (row_id, over) = (SharedString::from(format!("chat-{}", r.name)), if selected { t.list_active } else { t.list_hover });
-                let hide = (!self.read_only).then(|| {
-                    let rid = r.rid.clone();
-                    // To the left of the number of unread messages, over the end of a long name.
-                    div().absolute().right_full().top(px(-13.)).mr_1().rounded_md().bg(t.sidebar).invisible().group_hover(row_id.clone(), |d| d.visible())
-                        .child(div().rounded_md().bg(over).child(Button::new("hide").ghost().with_size(px(20.)).size(px(26.)).icon(IconName::EyeOff).tooltip("Hide this chat")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.hide(rid.clone(), window, cx);
-                            }))))
-                });
-                let row = h_flex().id(row_id.clone()).group(row_id).role(Role::Button).aria_label(r.display.clone())
+                let row = h_flex().id(SharedString::from(format!("chat-{}", r.name))).role(Role::Button).aria_label(r.display.clone())
                     .h(px(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
                     .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
@@ -961,11 +951,11 @@ impl ChatWindow {
                     }))
                     .child(self.dot(r, cx))
                     .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
-                    .child(div().flex_none().relative().children(hide).when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx))));
-                let (this, rid, marked) = (cx.weak_entity(), r.rid.clone(), r.unread > 0 || r.alert);
+                    .when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx)));
+                let (this, rid, marked, favourite) = (cx.weak_entity(), r.rid.clone(), r.unread > 0 || r.alert, r.favourite);
                 div().w_full().px_2().child(row.test_support().context_menu(move |menu, _, _| {
-                    let (mark, hide, side) = (this.clone(), this.clone(), this.clone());
-                    let (rid, other, third) = (rid.clone(), rid.clone(), rid.clone());
+                    let (mark, hide, side, star) = (this.clone(), this.clone(), this.clone(), this.clone());
+                    let (rid, other, third, fourth) = (rid.clone(), rid.clone(), rid.clone(), rid.clone());
                     menu.item(PopupMenuItem::new("Open to the side").on_click(move |_, window, cx| {
                         side.update(cx, |this, cx| {
                             this.aside(&third, window, cx);
@@ -974,6 +964,8 @@ impl ChatWindow {
                     })).item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).on_click(move |_, _, cx| {
                         let rid = rid.clone();
                         mark.update(cx, |this, cx| if marked { this.engine.send(Command::Read(rid)) } else { this.mark_unread(rid, None, cx) }).ok();
+                    })).item(PopupMenuItem::new(if favourite { "Remove from favourites" } else { "Add to favourites" }).on_click(move |_, _, cx| {
+                        star.update(cx, |this, _| this.engine.send(Command::Favourite { rid: fourth.clone(), on: !favourite })).ok();
                     })).item(PopupMenuItem::new("Hide").on_click(move |_, window, cx| {
                         hide.update(cx, |this, cx| this.hide(other.clone(), window, cx)).ok();
                     }))

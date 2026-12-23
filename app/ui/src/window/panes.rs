@@ -105,6 +105,12 @@ impl Pane {
     }
 }
 
+fn star(on: bool, cx: &App) -> Button {
+    let t = cx.theme();
+    Button::new("favourite").ghost().small().tooltip(if on { "Remove from favourites" } else { "Add to favourites" })
+        .icon(Icon::new(if on { IconName::StarFill } else { IconName::Star }).text_color(if on { t.warning } else { t.foreground }))
+}
+
 /// Along the top of the side that the keys go to.
 pub(super) fn active_line(color: Hsla) -> Div {
     div().absolute().top_0().left_0().right_0().h(px(2.)).bg(color)
@@ -495,6 +501,10 @@ impl ChatWindow {
             }))
             .child(head.child(self.dot(room, cx)).child(div().min_w_0().font_semibold().truncate().when(!active, |d| d.text_color(muted)).child(room.display.clone()))
                 .child(div().flex_1()).children(note.map(|n| div().min_w_0().truncate().text_xs().text_color(muted).child(n)))
+                .when(!self.read_only, |d| d.child(star(room.favourite, cx).on_click({
+                    let (rid, on) = (room.rid.clone(), !room.favourite);
+                    cx.listener(move |this, _, _, _| this.engine.send(Command::Favourite { rid: rid.clone(), on }))
+                })))
                 .child(Button::new("find").ghost().small().icon(IconName::Search).tooltip("Search in this chat (Ctrl+F)").on_click(cx.listener(|this, _, window, cx| this.find_in_chat(window, cx))))
                 .when(!self.is_split() || self.narrow, |d| d.child(Button::new("split").ghost().small().icon(icon("columns-2"))
                     .tooltip(if self.narrow { "Show the other chat. The window is too narrow for both (Alt+Left, Alt+Right)" } else { "Open another chat beside this one (Ctrl+\\)" })

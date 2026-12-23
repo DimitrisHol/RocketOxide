@@ -13,7 +13,7 @@ use rocketoxide_core::store::fold;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-actions!(rocketoxide, [ShowActions, EditLast, WriteMessage, SendFile, HideChat, LogOut]);
+actions!(rocketoxide, [ShowActions, EditLast, WriteMessage, SendFile, HideChat, FavouriteChat, LogOut]);
 
 /// Every key binding of the app. One made anywhere else would not be checked against the list below.
 pub fn keys() -> Vec<KeyBinding> {
@@ -80,6 +80,7 @@ fn table() -> Vec<Entry> {
         entry("Chats", "Previous chat", PreviousChat),
         entry("Chats", "Next chat", NextChat),
         entry("Chats", "Mark this chat as unread", MarkUnread).writes(),
+        entry("Chats", "Add this chat to the favourites, or remove it", FavouriteChat).also("star favorite pin").writes(),
         entry("Chats", "Hide this chat", HideChat).also("remove close").writes(),
         entry("Chats", "Search in this chat", FindInChat).also("find messages"),
         entry("Chats", "Previous search result", PreviousResult).at("in search").does(FocusSearch),
@@ -420,7 +421,8 @@ mod tests {
     fn names_and_other_words_find_actions() {
         assert_eq!(found("choose a theme", false), ["Choose a theme"]);
         assert_eq!(found("  THEME choose ", false), ["Choose a theme"], "any order, any case");
-        assert_eq!(found("star", false), ["Mark a theme as favourite"]);
+        assert_eq!(found("star", false), ["Add this chat to the favourites, or remove it", "Mark a theme as favourite"]);
+        assert!(!found("star", true).contains(&"Add this chat to the favourites, or remove it"));
         assert_eq!(found("colour", false), ["Choose a theme"]);
         assert_eq!(found("unread", false), ["Mark this chat as unread"]);
         assert!(found("theme nothing", false).is_empty(), "every word has to fit");
@@ -457,7 +459,7 @@ mod tests {
         assert_eq!(shortcuts(&map, &Take), ["Enter", "Tab"]);
         assert!(shortcuts(&map, &SendFile).is_empty());
         for e in table() {
-            assert!(!shortcuts(&map, &*e.bound).is_empty() || ["Send a file", "Hide this chat", "Log out"].contains(&e.name), "{} has lost its shortcut", e.name);
+            assert!(!shortcuts(&map, &*e.bound).is_empty() || ["Send a file", "Add this chat to the favourites, or remove it", "Hide this chat", "Log out"].contains(&e.name), "{} has lost its shortcut", e.name);
         }
     }
 

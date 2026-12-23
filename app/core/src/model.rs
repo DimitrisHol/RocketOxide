@@ -95,6 +95,7 @@ pub struct Subscription {
     pub alert: bool,
     /// False when the user has hidden the chat from their list.
     pub open: bool,
+    pub favourite: bool,
 }
 
 impl Subscription {
@@ -110,6 +111,7 @@ impl Subscription {
             mentions: v["userMentions"].as_i64().unwrap_or(0),
             alert: v["alert"].as_bool().unwrap_or(false),
             open: v["open"].as_bool().unwrap_or(true),
+            favourite: v["f"].as_bool().unwrap_or(false),
         })
     }
 }

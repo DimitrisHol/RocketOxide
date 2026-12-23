@@ -29,6 +29,7 @@ pub struct Room {
     pub coverage: Option<Coverage>,
     /// The main room of a team.
     pub team: bool,
+    pub favourite: bool,
 }
 
 impl Room {
@@ -84,7 +85,7 @@ CREATE TABLE IF NOT EXISTS room(
   rid TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, display TEXT NOT NULL, other_uid TEXT,
   unread INTEGER NOT NULL, mentions INTEGER NOT NULL, alert INTEGER NOT NULL, open INTEGER NOT NULL,
   last_ts INTEGER NOT NULL DEFAULT 0, covered_from INTEGER, covered_to INTEGER, has_older INTEGER NOT NULL DEFAULT 1,
-  team INTEGER NOT NULL DEFAULT 0
+  team INTEGER NOT NULL DEFAULT 0, favourite INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS message(
   n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
@@ -131,8 +132,10 @@ impl Store {
         if !db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'thread'")?.exists([])? {
             db.execute_batch("ALTER TABLE outbox ADD COLUMN thread TEXT; ALTER TABLE outbox ADD COLUMN quote TEXT")?;
         }
-        if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = 'team'")?.exists([])? {
-            db.execute_batch("ALTER TABLE room ADD COLUMN team INTEGER NOT NULL DEFAULT 0")?;
+        for column in ["team", "favourite"] {
+            if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = ?")?.exists([column])? {
+                db.execute_batch(&format!("ALTER TABLE room ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))?;
+            }
         }
         db.set_prepared_statement_cache_capacity(64);
         Ok(Self { db })
@@ -158,11 +161,12 @@ impl Store {
     pub fn save_subscriptions(&mut self, subs: &[Subscription]) -> Result<()> {
         let tx = self.db.transaction()?;
         {
-            let mut q = tx.prepare_cached("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open) VALUES(?,?,?,?,?,?,?,?)
+            let mut q = tx.prepare_cached("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open, favourite) VALUES(?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(rid) DO UPDATE SET kind = excluded.kind, name = excluded.name, display = excluded.display,
-                unread = excluded.unread, mentions = excluded.mentions, alert = excluded.alert, open = excluded.open")?;
+                unread = excluded.unread, mentions = excluded.mentions, alert = excluded.alert, open = excluded.open,
+                favourite = excluded.favourite")?;
             for s in subs {
-                q.execute(params![s.rid, s.kind.code(), s.name, s.display, s.unread, s.mentions, s.alert, s.open])?;
+                q.execute(params![s.rid, s.kind.code(), s.name, s.display, s.unread, s.mentions, s.alert, s.open, s.favourite])?;
             }
         }
         tx.commit()
@@ -213,7 +217,7 @@ impl Store {
     }
 
     fn listed(&self, open: bool) -> Result<Vec<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite
             FROM room WHERE open = ? ORDER BY last_ts DESC, rid")?.query_map([open], room)?.collect()
     }
 
@@ -222,8 +226,12 @@ impl Store {
         self.db.execute("UPDATE room SET open = ?2 WHERE rid = ?1", params![rid, open]).map(|_| ())
     }
 
+    pub fn favourite(&self, rid: &str, on: bool) -> Result<()> {
+        self.db.execute("UPDATE room SET favourite = ?2 WHERE rid = ?1", params![rid, on]).map(|_| ())
+    }
+
     pub fn room(&self, rid: &str) -> Result<Option<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite
             FROM room WHERE rid = ?")?.query_row([rid], room).optional()
     }
 
@@ -462,7 +470,7 @@ fn room(r: &Row) -> Result<Room> {
     };
     Ok(Room {
         rid: r.get(0)?, kind: RoomKind::from_code(&r.get::<_, String>(1)?).unwrap_or(RoomKind::Channel), name: r.get(2)?, display: r.get(3)?,
-        other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage, team: r.get(12)?,
+        other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage, team: r.get(12)?, favourite: r.get(13)?,
     })
 }
 
@@ -540,7 +548,7 @@ mod tests {
     }
 
     fn sub(rid: &str) -> Subscription {
-        Subscription { rid: rid.into(), kind: RoomKind::Channel, name: rid.into(), display: rid.into(), unread: 0, mentions: 0, alert: false, open: true }
+        Subscription { rid: rid.into(), kind: RoomKind::Channel, name: rid.into(), display: rid.into(), unread: 0, mentions: 0, alert: false, open: true, favourite: false }
     }
 
     fn store() -> Store {
@@ -732,13 +740,18 @@ mod tests {
     #[test]
     fn a_team_is_known_by_its_room_and_an_older_file_learns_about_it() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(&SCHEMA.replace(",\n  team INTEGER NOT NULL DEFAULT 0", "")).unwrap();
+        db.execute_batch(&SCHEMA.replace(",\n  team INTEGER NOT NULL DEFAULT 0, favourite INTEGER NOT NULL DEFAULT 0", "")).unwrap();
         db.pragma_update(None, "user_version", VERSION).unwrap();
         db.execute_batch("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open) VALUES('r', 'p', 'r', 'r', 0, 0, 0, 1)").unwrap();
         let mut s = Store::prepare(db).unwrap();
         let info = |team| RoomInfo { rid: "r".into(), last_ts: None, uids: vec![], last_message: None, team };
         let mut told = |team| { s.save_rooms(&[info(team)], "").unwrap(); s.rooms().unwrap()[0].team };
         assert_eq!([None, Some(true), None, Some(false)].map(&mut told), [false, true, true, false]);
+        assert!(!s.rooms().unwrap()[0].favourite);
+        s.save_subscriptions(&[Subscription { favourite: true, ..sub("r") }]).unwrap();
+        assert!(s.room("r").unwrap().unwrap().favourite);
+        s.favourite("r", false).unwrap();
+        assert!(!s.rooms().unwrap()[0].favourite);
     }
 
     #[test]

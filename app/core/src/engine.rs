@@ -78,6 +78,7 @@ pub enum Command {
     Read(String),
     /// Takes a chat off the list. It comes back when somebody else writes in it, or with `Show`.
     Hide(String),
+    Favourite { rid: String, on: bool },
     Show(String),
     /// Mark as unread: from this message on, or only the chat itself.
     Unread { rid: String, from: Option<String> },
@@ -203,6 +204,7 @@ enum Done {
     Changed { before: Box<Message>, what: &'static str, result: Result<(), Error> },
     /// A hidden chat was asked for.
     Shown { rid: String, result: Result<(), Error> },
+    Favourite { rid: String, on: bool, result: Result<(), Error> },
     Nothing,
 }
 
@@ -572,7 +574,7 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
@@ -665,6 +667,18 @@ impl Engine {
                 self.job(async move {
                     let result = api.show(&s, &rid).await;
                     Done::Shown { rid, result }
+                });
+            },
+            Command::Favourite { rid, on } => if let Some(s) = self.session.clone() {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                self.store.favourite(&rid, on)?;
+                self.tell(Event::Rooms);
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.favourite(&s, &rid, on).await;
+                    Done::Favourite { rid, on, result }
                 });
             },
             Command::Unread { rid, from } => self.mark(rid, Write::Unread, |(unread, mentions, _)| (unread, mentions, true), |rid| match from {
@@ -1078,6 +1092,13 @@ impl Engine {
                 self.store.show(&rid, false)?;
                 self.tell(Event::Rooms);
                 self.unchanged(&format!("The chat is still hidden. {e}"))?;
+                self.trouble(e)?;
+            }
+            Done::Favourite { result: Ok(()), .. } => {}
+            Done::Favourite { rid, on, result: Err(e) } => {
+                self.store.favourite(&rid, !on)?;
+                self.tell(Event::Rooms);
+                self.unchanged(&format!("Your favourites were not changed. {e}"))?;
                 self.trouble(e)?;
             }
             Done::Thread { id, rid, epoch, result } => match result {

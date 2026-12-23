@@ -111,3 +111,7 @@ node ../testserver/window-test.js target/release/rocketoxide.exe <data folder> <
 ```
 
 Build again without `--features driver` before normal use. Wait a minute between window tests, because of the server's limit.
+
+## Licence
+
+[MIT](LICENSE). The colour themes are from Omarchy (MIT, [licence](app/ui/themes/LICENSE)) and the small icons from Lucide (ISC, [licence](app/ui/icons/LICENSE)). RocketOxide is not made by Rocket.Chat or connected to it.

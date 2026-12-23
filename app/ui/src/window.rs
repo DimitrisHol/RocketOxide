@@ -1025,7 +1025,7 @@ impl ChatWindow {
             .child(list.flex_1().min_h_0().pb_2())
             .child(div().flex_none().px_2().pt_1().border_t_1().border_color(border).child(self.draw_profile(cx)))
             .child(h_flex().flex_none().px_3().pb_1().gap_2().text_xs().text_color(muted)
-                .child(div().flex_1().min_w_0().truncate().when(done < total && !self.leaving, |d| d.child(format!("Storing recent history: {done} of {total} chats"))))
+                .child(div().flex_1().min_w_0().truncate().when(done < total && !self.leaving, |d| d.child(format!("Stored {done} of {total}"))))
                 .child(themes::button(&self.themes))
                 .children((!self.leaving).then(actions::button)) // the question needs the room
                 .child(Button::new("log-out").ghost().xsmall().label(if self.leaving { "Delete stored messages and log out?" } else { "Log out" })

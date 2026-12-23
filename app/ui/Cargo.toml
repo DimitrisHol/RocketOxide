@@ -3,6 +3,7 @@ name = "rocketoxide"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [features]
 # Lets a test script click, type and take screenshots in the real window. Never in normal builds.

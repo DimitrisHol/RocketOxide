@@ -14,6 +14,7 @@ mod taskbar;
 mod themes;
 mod window;
 mod words;
+mod zoom;
 
 use gpui_kit::*;
 use rocketoxide_core::engine::{self, Config, Trial};

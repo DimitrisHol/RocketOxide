@@ -11,6 +11,7 @@ use crate::rows::{self, Act, OnAct, Place, Row};
 use crate::settings::Settings;
 use crate::taskbar;
 use crate::themes;
+use crate::zoom::{self, unit};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -940,7 +941,7 @@ impl ChatWindow {
         match &self.items[i] {
             Item::Title { name, folded, unread, mentions } => {
                 let name = *name;
-                h_flex().id(name).role(Role::Button).aria_label(name).h(px(30.)).w_full().px_3().pt_1().gap_2().text_xs().font_semibold().text_color(t.muted_foreground)
+                h_flex().id(name).role(Role::Button).aria_label(name).h(unit(30.)).w_full().px_3().pt_1().gap_2().text_xs().font_semibold().text_color(t.muted_foreground)
                     .cursor_pointer().hover(|d| d.text_color(t.foreground)).on_click(cx.listener(move |this, _, _, cx| this.fold(name, cx)))
                     .child(Icon::new(if *folded { IconName::ChevronRight } else { IconName::ChevronDown }).small())
                     .child(div().flex_1().child(name))
@@ -959,7 +960,7 @@ impl ChatWindow {
         let selected = if home { self.home_at.as_ref() == Some(&r.rid) } else { shown == Some(self.at) };
         let rid = r.rid.clone();
         let row = h_flex().id(SharedString::from(format!("{}-{}", if home { "home" } else { "chat" }, r.name))).role(Role::Button).aria_label(r.display.clone())
-            .h(px(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+            .h(unit(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 if e.modifiers().control {
@@ -994,9 +995,9 @@ impl ChatWindow {
         let t = cx.theme();
         let Some(f) = self.found.as_ref().and_then(|f| f.get(i)) else { return div().into_any_element() };
         if let Found::Title(title) = f {
-            return div().h(px(48.)).px_3().pt(px(26.)).text_xs().font_semibold().text_color(t.muted_foreground).child(title.clone()).into_any_element();
+            return div().h(unit(48.)).px_3().pt(unit(26.)).text_xs().font_semibold().text_color(t.muted_foreground).child(title.clone()).into_any_element();
         }
-        let row = h_flex().id(("found", i)).h(px(48.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+        let row = h_flex().id(("found", i)).h(unit(48.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(i == self.chosen, |d| d.bg(t.list_active)).when(i != self.chosen, |d| d.hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 this.chosen = i;
@@ -1028,7 +1029,7 @@ impl ChatWindow {
                 .track_scroll(&self.list_scroll),
         };
         let (done, total) = self.progress;
-        v_flex().id("chat-list").w(px(self.list_width())).flex_none().h_full().border_r_1().border_color(border).bg(side)
+        v_flex().id("chat-list").w(unit(list::WIDTH)).flex_none().h_full().border_r_1().border_color(border).bg(side)
             .child(div().key_context("ChatSearch").p_2().child(Input::new(&self.search).id("search").small().cleanable(true).aria_label("Search").prefix(Icon::new(IconName::Search).small().text_color(muted))))
             .children(self.draw_connection(cx))
             .child(list.flex_1().min_h_0().pb_2())
@@ -1058,7 +1059,7 @@ impl ChatWindow {
             return div().id("profile").aria_label(label).px_1().py_1().child(row).test_support().into_any_element();
         }
         let this = cx.weak_entity();
-        Button::new("profile").ghost().w_full().h(px(32.)).px_1().accessibility_label(label).child(row)
+        Button::new("profile").ghost().w_full().h(unit(32.)).px_1().accessibility_label(label).child(row)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                 STATUSES.iter().fold(menu, |menu, &(choice, word)| {
                     let this = this.clone();
@@ -1110,7 +1111,7 @@ impl ChatWindow {
         let shown = large.or_else(|| match file.picture.as_ref().map(|p| files.look(&p.path)) { Some(Look::Here(p)) => Some(p), _ => None });
         let (saved, close) = (file.clone(), cx.listener(|this, _: &ClickEvent, _, cx| { this.viewing = None; cx.notify(); }));
         v_flex().id("picture-large").test_support().absolute().inset_0().occlude().bg(hsla(0., 0., 0., 0.88)).text_color(light).on_click(close)
-            .child(h_flex().flex_none().h(px(44.)).px_5().gap_3().child(div().font_semibold().truncate().child(file.name.clone()))
+            .child(h_flex().flex_none().h(unit(44.)).px_5().gap_3().child(div().font_semibold().truncate().child(file.name.clone()))
                 .children(note.map(|n: SharedString| div().text_xs().child(n))).child(div().flex_1())
                 .child(Button::new("save-picture").small().label("Save to Downloads").on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.act(Act::Download(saved.clone()), window, cx) })))
                 .child(div().text_xs().child("Esc closes")))
@@ -1122,7 +1123,7 @@ impl ChatWindow {
         let t = cx.theme();
         let field = |name: &'static str, state: &Entity<InputState>| v_flex().gap_1().child(div().text_sm().child(name)).child(Input::new(state).id(name).aria_label(name));
         div().size_full().flex().items_center().justify_center().bg(t.background).text_color(t.foreground).child(
-            v_flex().w(px(340.)).gap_3()
+            v_flex().w(unit(340.)).gap_3()
                 .child(div().text_xl().font_semibold().child("RocketOxide"))
                 .child(field("Server", &self.login.server)).child(field("Username", &self.login.user)).child(field("Password", &self.login.password))
                 .when(self.login.code_needed, |d| d.child(field("Code", &self.login.code)))

@@ -1,6 +1,7 @@
 //! What the list of actions asks the window to do.
 
 use super::*;
+use crate::zoom::{Bigger, NormalSize, Smaller};
 use crate::actions::{EditLast, FavouriteChat, HideChat, LogOut, SendFile, ShowActions, WriteMessage};
 
 impl ChatWindow {
@@ -27,6 +28,9 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &FavouriteChat, _, _| if let Some(r) = this.rooms.iter().find(|r| Some(&r.rid) == this.here().open.as_ref()) {
                 this.engine.send(Command::Favourite { rid: r.rid.clone(), on: !r.favourite });
             }))
+            .on_action(cx.listener(|this, _: &Bigger, _, cx| this.zoom(Some(1), cx)))
+            .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(Some(-1), cx)))
+            .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(|this, _: &LogOut, window, cx| this.log_out(window, cx)))
     }
 

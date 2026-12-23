@@ -4,6 +4,7 @@ use crate::avatars;
 use crate::content::{self, Content, Tools};
 use crate::format::{clock, day, same_day};
 use crate::icons::icon;
+use crate::zoom::unit;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, menu::{ContextMenuExt as _, PopupMenuItem}, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -138,7 +139,7 @@ pub fn as_quote(text: &str) -> String {
 
 /// A button of the bar that shows on a message under the mouse. As high as a message of one line allows, and wider, to be easy to hit.
 fn tool(id: &'static str, icon: Icon, tip: &'static str) -> Button {
-    Button::new(id).ghost().with_size(px(22.)).w(px(32.)).h(px(25.)).icon(icon).tooltip(tip)
+    Button::new(id).ghost().with_size(px(22.)).w(unit(32.)).h(unit(25.)).icon(icon).tooltip(tip)
 }
 
 pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
@@ -149,18 +150,18 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
             .child(div().flex_1().h(px(1.)).bg(t.border)).child(d.clone()).child(div().flex_1().h(px(1.)).bg(t.border)).into_any_element(),
         Row::Gap => div().px_5().py_2().text_xs().text_color(muted).child("Some messages here are not stored on this PC yet.").into_any_element(),
         Row::Notice { text, time, .. } => h_flex().px_5().py_0p5().gap_2().text_xs().text_color(muted)
-            .child(div().w(px(36.)).flex_none().text_right().child(time.clone())).child(div().italic().child(text.clone())).into_any_element(),
+            .child(div().w(unit(36.)).flex_none().text_right().child(time.clone())).child(div().italic().child(text.clone())).into_any_element(),
         Row::Reply { id, thread, sender, text, time } => {
             let (act, thread) = (tools.act.clone(), thread.clone());
             h_flex().id(id.clone()).test_support().px_5().py_0p5().gap_3().cursor_pointer().when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
                 .on_click(move |_, window, cx| act(Act::Thread(thread.clone()), window, cx))
-                .child(div().w(px(36.)).flex_none().flex().justify_end().text_color(muted).child(icon("corner-down-right").xsmall()))
+                .child(div().w(unit(36.)).flex_none().flex().justify_end().text_color(muted).child(icon("corner-down-right").xsmall()))
                 .child(h_flex().flex_1().min_w_0().gap_2().text_xs().text_color(muted).child(div().flex_none().font_semibold().child(sender.clone()))
                     .child(div().min_w_0().truncate().child(text.clone())).child(div().flex_none().child(time.clone())))
                 .into_any_element()
         }
         Row::Message { id, sender, time, content, first, mine, sending, user } => {
-            let side = div().w(px(36.)).flex_none();
+            let side = div().w(unit(36.)).flex_none();
             let copied = content.body.clone();
             let on = |what: fn(SharedString) -> Act| {
                 let (act, id) = (tools.act.clone(), id.clone());
@@ -171,7 +172,7 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                 .child(if *first {
                     side.child(avatars::person(user, sender, 32., cx))
                 } else {
-                    side.pt(px(3.)).text_right().text_size(px(10.)).text_color(muted).invisible().group_hover("message", |d| d.visible()).child(time.clone())
+                    side.pt(unit(3.)).text_right().text_size(unit(10.)).text_color(muted).invisible().group_hover("message", |d| d.visible()).child(time.clone())
                 })
                 .child(v_flex().flex_1().min_w_0()
                     .when(*first, |d| d.child(h_flex().gap_2().child(div().font_semibold().text_sm().child(sender.clone())).child(div().text_xs().text_color(muted).child(time.clone()))))

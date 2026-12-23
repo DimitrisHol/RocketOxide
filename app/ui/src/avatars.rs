@@ -4,7 +4,8 @@
 //! initials or the sign stand there until it is ready.
 
 use crate::icons::icon;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use crate::zoom::unit;
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::imageops::FilterType;
@@ -89,7 +90,7 @@ impl Photos {
 pub fn draw(who: Avatar, side: f32, other: Div, cx: &App) -> AnyElement {
     let photos = &cx.global::<Photos>().0;
     let possible = avatars::file(&photos.borrow().data, &who).is_some();
-    let square = |d: Div| d.size(px(side)).flex_none().rounded_md().flex().items_center().justify_center();
+    let square = |d: Div| d.size(unit(side)).flex_none().rounded_md().flex().items_center().justify_center();
     match possible.then(|| photos.borrow_mut().look(&who)).flatten() {
         Some(picture) => {
             let name = match &who { Avatar::Person(name) => format!("photo-{name}"), Avatar::Room(rid) => format!("photo-room-{rid}") };
@@ -109,7 +110,7 @@ pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
     let t = cx.theme();
     let picture = match (room.kind, room.several()) {
         (RoomKind::Direct, None) => person(&room.name, &room.display, 20., cx),
-        (_, Some(people)) => tile(&room.name, people.to_string(), 20.).size(px(20.)).flex_none().rounded_md().flex().items_center().justify_center().into_any_element(),
+        (_, Some(people)) => tile(&room.name, people.to_string(), 20.).size(unit(20.)).flex_none().rounded_md().flex().items_center().justify_center().into_any_element(),
         _ => {
             let letter = room.display.chars().find(|c| c.is_alphanumeric()).map_or("#".to_owned(), |c| c.to_uppercase().collect());
             draw(Avatar::Room(room.rid.clone()), 20., tile(&room.display, letter, 20.), cx)
@@ -123,16 +124,16 @@ pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
             (_, true) => "users",
             (RoomKind::Group, false) => "hash-lock",
             _ => "hash",
-        }).with_size(px(16.)).text_color(t.muted_foreground).into_any_element(),
+        }).size(unit(16.)).text_color(t.muted_foreground).into_any_element(),
     };
     div().flex_none().flex().items_center().gap_1p5().child(picture)
-        .child(div().size(px(16.)).flex_none().flex().items_center().justify_center().child(sign)).into_any_element()
+        .child(div().size(unit(16.)).flex_none().flex().items_center().justify_center().child(sign)).into_any_element()
 }
 
 /// How someone is: a coloured dot, or a ring for offline.
 pub fn dot(status: Status, cx: &App) -> Div {
     let t = cx.theme();
-    div().size(px(8.)).flex_none().rounded_full().map(|d| match status {
+    div().size(unit(8.)).flex_none().rounded_full().map(|d| match status {
         Status::Online => d.bg(t.success),
         Status::Away => d.bg(t.warning),
         Status::Busy => d.bg(t.danger),
@@ -142,7 +143,7 @@ pub fn dot(status: Status, cx: &App) -> Div {
 
 /// What stands in for a photo: some letters on their own colour.
 fn tile(name: &str, letters: String, side: f32) -> Div {
-    div().text_size(px(if side < 30. { 9. } else { 12. })).font_semibold().text_color(white()).bg(hsla(crate::format::hue(name), 0.45, 0.42, 1.)).child(letters)
+    div().text_size(unit(if side < 30. { 9. } else { 12. })).font_semibold().text_color(white()).bg(hsla(crate::format::hue(name), 0.45, 0.42, 1.)).child(letters)
 }
 
 /// The stored photo is different now. The old one stays on screen until the new one has been read.

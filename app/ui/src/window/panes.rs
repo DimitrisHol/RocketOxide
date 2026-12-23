@@ -141,7 +141,7 @@ impl ChatWindow {
     /// Whether a thread is shown beside its chat and not instead of it.
     pub(super) fn beside(&self, window: &Window) -> bool {
         let shown = if self.narrow { 1 } else { self.panes.len() };
-        (f32::from(window.viewport_size().width) - self.list_width()) / shown as f32 >= WITH_THREAD
+        (f32::from(window.viewport_size().width) - self.list_width(window)) / shown as f32 >= WITH_THREAD * zoom::scale(window)
     }
 
     /// Tells the engine what is on screen.
@@ -207,6 +207,17 @@ impl ChatWindow {
         }
     }
 
+    /// Everything has another size now, so the lines on screen are measured again.
+    pub(super) fn zoom(&mut self, by: Option<isize>, cx: &mut Context<Self>) {
+        zoom::change(by, cx);
+        for p in &self.panes {
+            for s in [Some(&p.scroller), p.thread.as_ref().map(|t| &t.scroller)].into_iter().flatten() {
+                s.update(cx, |s, cx| s.remeasure(cx));
+            }
+        }
+        cx.refresh_windows();
+    }
+
     /// The side with the keyboard is the active one, however it got there.
     pub(super) fn follow_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
         let has = |p: &Pane, cx: &App| p.boxes(cx).iter().any(|b| b.is_focused(window));
@@ -225,7 +236,7 @@ impl ChatWindow {
         if self.found.is_none() && has(self.here(), cx) {
             self.peek = false;
         }
-        self.narrow = self.is_split() && f32::from(window.viewport_size().width) < self.list_width() + self.panes.len() as f32 * NARROWEST;
+        self.narrow = self.is_split() && f32::from(window.viewport_size().width) < self.list_width(window) + self.panes.len() as f32 * NARROWEST * zoom::scale(window);
     }
 
     /// A click on a message leaves the keyboard with no text box. It goes back to the one beside it, unless
@@ -498,7 +509,7 @@ impl ChatWindow {
             _ => None,
         };
         let room = p.open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid));
-        let head = h_flex().relative().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(border)
+        let head = h_flex().relative().flex_none().h(unit(44.)).px_5().gap_2().border_b_1().border_color(border)
             .when(self.is_split() && active, |d| d.child(active_line(accent))).children(list);
         let close = self.is_split().then(|| Button::new("close-pane").ghost().small().icon(IconName::Close).tooltip("Close this side (Ctrl+W)")
             .on_click(cx.listener(move |this, _, _, cx| this.close_pane(i, cx))));

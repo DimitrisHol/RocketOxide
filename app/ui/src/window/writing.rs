@@ -336,19 +336,19 @@ impl ChatWindow {
                     .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx))))
                 .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false)))))
             // Always there, so that nothing moves when someone starts.
-            .child(div().id("typing").h(px(16.)).pl(px(36.)).text_xs().line_height(px(16.)).truncate().text_color(muted)
+            .child(div().id("typing").h(unit(16.)).pl(unit(36.)).text_xs().line_height(unit(16.)).truncate().text_color(muted)
                 .when_some(typing, |d, text| d.role(Role::Status).aria_label(text.clone()).child(text)).test_support())
     }
 
     fn draw_names(&self, n: &Names, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let (active, hover, muted) = (t.list_active, t.list_hover, t.muted_foreground);
-        deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(px(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
+        deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(unit(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
             .children(n.found.iter().enumerate().map(|(i, name)| h_flex().id(SharedString::from(format!("name-{}", name.id()))).px_2().py_1().gap_2().rounded_md().text_sm().cursor_pointer()
                 .when(i == n.chosen, |d| d.bg(active)).when(i != n.chosen, |d| d.hover(move |d| d.bg(hover)))
                 .map(|d| match name {
                     Name::Person(p) => d.child(avatars::person(&p.username, &p.name, 20., cx)).child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())),
-                    Name::Emoji(e) => d.child(div().w(px(24.)).flex_none().text_lg().child(e.shown)).child(div().min_w_0().truncate().child(format!(":{}:", e.name))),
+                    Name::Emoji(e) => d.child(div().w(unit(24.)).flex_none().text_lg().child(e.shown)).child(div().min_w_0().truncate().child(format!(":{}:", e.name))),
                 }).test_support()
                 .on_click(cx.listener(move |this, _, window, cx| this.take_name(i, window, cx))))))
     }
@@ -362,7 +362,7 @@ impl ChatWindow {
             line = m.extra.files.first().map(|f| f.name.clone()).unwrap_or_default();
         }
         div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(hsla(0., 0., 0., 0.45)).child(
-            v_flex().id("delete").w(px(420.)).p_5().gap_3().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
+            v_flex().id("delete").w(unit(420.)).p_5().gap_3().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
                 .child(div().font_semibold().child("Delete this message?"))
                 .child(div().text_sm().truncate().text_color(t.muted_foreground).child(line))
                 .child(div().text_sm().child("It disappears for everyone and can't be brought back."))

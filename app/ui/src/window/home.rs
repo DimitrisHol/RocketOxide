@@ -92,7 +92,7 @@ impl ChatWindow {
 
     pub(super) fn draw_home(&self, note: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let line = || div().flex_none().w_full().max_w(px(440.)).mx_auto();
+        let line = || div().flex_none().w_full().max_w(unit(440.)).mx_auto();
         let mut lines: Vec<AnyElement> = vec![];
         for (name, chats, more) in self.home() {
             lines.push(line().px_4().pt_5().pb_1().text_xs().font_semibold().text_color(muted).child(name).into_any_element());

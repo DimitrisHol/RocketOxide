@@ -135,7 +135,7 @@ impl ChatWindow {
                     this.focus_chat(window, cx);
                     cx.notify();
                 }))))
-            .when(shown > 0, |d| d.child(div().h(px(LINE * shown as f32)).child(uniform_list("found-in-chat", count,
+            .when(shown > 0, |d| d.child(div().h(unit(LINE * shown as f32)).child(uniform_list("found-in-chat", count,
                 cx.processor(move |this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(pane, i, cx)).collect::<Vec<_>>())).size_full().track_scroll(&w.scroll))))
             .children(back.map(|b| div().text_xs().text_color(muted).child(b))))
     }
@@ -146,7 +146,7 @@ impl ChatWindow {
         let (text, marks) = snippet(&m.all_text(), &w.typed);
         let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
         let chosen = w.chosen == Some(i);
-        v_flex().id(("hit", i)).h(px(LINE)).w_full().px_2().justify_center().rounded_md().text_sm().cursor_pointer()
+        v_flex().id(("hit", i)).h(unit(LINE)).w_full().px_2().justify_center().rounded_md().text_sm().cursor_pointer()
             .when(chosen, |d| d.bg(t.list_active)).when(!chosen, |d| d.hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, _, window, cx| this.show_within(i, window, cx)))
             .child(h_flex().gap_2().text_xs().text_color(t.muted_foreground).child(div().flex_1().min_w_0().truncate().child(m.sender.clone())).child(short(m.ts)))

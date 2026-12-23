@@ -130,8 +130,8 @@ impl ChatWindow {
                 this.go_to_pane(i, window, cx);
                 this.drop_files(Place::Thread, files, window, cx);
             }))
-            .map(|d| if beside { d.flex_none().w(px(WIDTH)).border_l_1().border_color(theme.border) } else { d.flex_1() })
-            .child(h_flex().relative().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(theme.border)
+            .map(|d| if beside { d.flex_none().w(unit(WIDTH)).border_l_1().border_color(theme.border) } else { d.flex_1() })
+            .child(h_flex().relative().flex_none().h(unit(44.)).px_5().gap_2().border_b_1().border_color(theme.border)
                 .when(alone && i == self.at, |d| d.child(panes::active_line(theme.link))).children(list)
                 .child(div().min_w_0().font_semibold().truncate().when(alone && i != self.at, |d| d.text_color(theme.muted_foreground)).child(title)).child(div().flex_1())
                 .child(Button::new("close-thread").ghost().small().icon(IconName::Close).tooltip("Close the thread (Esc)")

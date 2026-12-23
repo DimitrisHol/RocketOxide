@@ -9,7 +9,7 @@ pub(super) fn keys() -> [KeyBinding; 1] {
 }
 
 const SETTING: &str = "chat_list";
-const WIDTH: f32 = 300.;
+pub(super) const WIDTH: f32 = 300.;
 
 /// Whether it was hidden when the app was last used.
 pub(super) fn was_hidden(cx: &App) -> bool {
@@ -22,8 +22,8 @@ impl ChatWindow {
         !self.list_hidden || self.peek || self.leaving
     }
 
-    pub(super) fn list_width(&self) -> f32 {
-        if self.list_shown() { WIDTH } else { 0. }
+    pub(super) fn list_width(&self, window: &Window) -> f32 {
+        if self.list_shown() { WIDTH * zoom::scale(window) } else { 0. }
     }
 
     pub(super) fn toggle_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {

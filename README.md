@@ -46,6 +46,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 | Alt+U | Mark the open chat as unread |
 | Ctrl+B | Hide the chat list, or show it again |
 | Ctrl+M | Minimise the window |
+| Ctrl++, Ctrl+- | Make the text bigger or smaller. Ctrl+0 makes it normal again |
 | Ctrl+T | Pick a colour theme, or another icon for the app |
 | Ctrl+Shift+P | List everything that can be done, with its shortcuts. Type a name or a shortcut, or press one to see what it does |
 | Ctrl+F in the list of themes | Add a theme to your favourites, or take it out |
@@ -102,7 +103,7 @@ cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions`, `avatars`, `keys`, `home`, `menus` and `split`. Run `using` alone, because it measures time. `split` does too, and gets its own turn at the end. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions`, `avatars`, `keys`, `home`, `menus`, `zoom` and `split`. Run `using` alone, because it measures time. `split` does too, and gets its own turn at the end. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

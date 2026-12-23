@@ -2,6 +2,7 @@
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
 use crate::window::{self, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, RightPane, Split, Take, Timing, ToggleList, Up};
+use crate::zoom::{self, Bigger, NormalSize, Smaller, unit};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
@@ -20,6 +21,7 @@ pub fn keys() -> Vec<KeyBinding> {
     let mut all = vec![KeyBinding::new("ctrl-shift-p", ShowActions, None)];
     all.extend(window::keys());
     all.extend(themes::keys());
+    all.extend(zoom::keys());
     all
 }
 
@@ -103,6 +105,9 @@ fn table() -> Vec<Entry> {
         entry("Window", "Show or hide the chat list", ToggleList).also("sidebar side bar panel toggle"),
         entry("Window", "Minimise the window", Minimize).also("minimize hide taskbar"),
         entry("Window", "Show the shortcuts", ShowActions).also("help keys actions"),
+        entry("Window", "Bigger text", Bigger).also("font size zoom in increase larger"),
+        entry("Window", "Smaller text", Smaller).also("font size zoom out decrease"),
+        entry("Window", "Normal text size", NormalSize).also("font zoom reset default"),
         entry("Window", "Choose a theme", PickTheme).also("colour color dark light appearance"),
         entry("Window", "Choose the app icon", PickTheme).also("logo picture taskbar appearance"),
         entry("Window", "Previous theme", PreviousTheme).at("in the theme list").does(PickTheme),
@@ -334,16 +339,16 @@ impl List {
         let Some((open, line)) = self.open.as_ref().and_then(|o| Some((o, *o.shown.get(i)?))) else { return div().into_any_element() };
         let n = match line {
             Line::Action(n) => n,
-            Line::Title(title) => return div().relative().h(px(LINE)).w_full().px_4().flex().items_end().pb_1()
+            Line::Title(title) => return div().relative().h(unit(LINE)).w_full().px_4().flex().items_end().pb_1()
                 .when(i > 0, |d| d.child(div().absolute().top(px(5.)).left_2().right_2().h(px(1.)).bg(t.border)))
                 .child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(title)).into_any_element(),
         };
         let e = &self.table[n];
-        let cap = |key: &str| div().h(px(18.)).min_w(px(20.)).px_1().flex().items_center().justify_center().rounded_sm()
+        let cap = |key: &str| div().h(unit(18.)).min_w(unit(20.)).px_1().flex().items_center().justify_center().rounded_sm()
             .border_1().border_color(t.border).bg(t.background).text_xs().child(key.to_owned());
         let slug: String = e.name.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
         let row = h_flex().id(SharedString::from(format!("action-{slug}"))).role(Role::Button).aria_label(e.name)
-            .h(px(LINE)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+            .h(unit(LINE)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(i == open.chosen, |d| d.bg(t.list_active)).when(i != open.chosen, |d| d.hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(open) = &mut this.open {
@@ -369,14 +374,14 @@ impl Render for List {
         let t = cx.theme();
         // The same height whatever is typed, so that the box stays where it is.
         let all = lines("", &self.table, &open.keys, open.read_only).len();
-        let height = (all as f32 * LINE).min(f32::from(window.viewport_size().height) - 180.);
+        let height = (all as f32 * LINE * zoom::scale(window)).min(f32::from(window.viewport_size().height) - 180. * zoom::scale(window)).max(LINE);
         let list = if open.shown.is_empty() {
             div().id("no-action").h(px(height)).px_4().py_2().text_sm().text_color(t.muted_foreground).child("No action matches").test_support().into_any_element()
         } else {
             uniform_list("actions", open.shown.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(i, cx)).collect::<Vec<_>>()))
                 .track_scroll(&self.scroll).h(px(height)).into_any_element()
         };
-        let panel = v_flex().id("shortcut-list").w(px(520.)).py_2().gap_1().rounded_lg().border_1().border_color(t.input).shadow_lg()
+        let panel = v_flex().id("shortcut-list").w(unit(520.)).py_2().gap_1().rounded_lg().border_1().border_color(t.input).shadow_lg()
             .bg(t.sidebar).text_color(t.foreground).occlude()
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .child(div().px_2().child(Input::new(&self.filter).id("action-filter").small().aria_label("Search actions")))
@@ -438,7 +443,7 @@ mod tests {
         }
         assert_eq!(found("shift+enter", false), ["Open the search result beside this chat", "New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
-        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Minimise the window", "Show the shortcuts", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
+        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Minimise the window", "Show the shortcuts", "Bigger text", "Smaller text", "Normal text size", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
         assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);

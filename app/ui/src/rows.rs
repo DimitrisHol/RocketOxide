@@ -176,6 +176,9 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
             };
             // Beside the time, or beside the text of a message that shows no time.
             let edited = || content.edited.then(|| div().id("edited").flex_none().text_xs().text_color(muted).child("(Edited)").test_support());
+            let is_kept = if tools.stars { content.extra.starred.iter().any(|s| *s == *tools.uid) } else { content.extra.pinned };
+            let kept = || is_kept.then(|| div().id("kept-mark").flex_none().child(icon(if tools.stars { "bookmark" } else { "pin" }).xsmall().text_color(muted)).test_support());
+            let marked_so = content.edited || is_kept;
             let line = v_flex().id(id.clone()).test_support().group("message").relative().px_5().py(px(2.)).when(*first, |d| d.pt_2())
                 .when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
                 .children(content::quotes(content, tools, cx))
@@ -185,9 +188,10 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                     side.pt(unit(3.)).text_right().text_size(unit(10.)).text_color(muted).invisible().group_hover("message", |d| d.visible()).child(time.clone())
                 })
                 .child(v_flex().flex_1().min_w_0()
-                    .when(*first, |d| d.child(h_flex().gap_2().child(div().font_semibold().text_sm().child(sender.clone())).child(div().text_xs().text_color(muted).child(time.clone())).children(edited())))
-                    .child(h_flex().items_start().gap_2().child(content::draw(content, tools, cx).min_w_0().when(*first || !content.edited, |d| d.flex_1()).when(*sending != Sending::Done, |d| d.text_color(muted)))
-                        .children(edited().filter(|_| !*first).map(|d| d.pt(unit(3.)))))
+                    .when(*first, |d| d.child(h_flex().gap_2().child(div().font_semibold().text_sm().child(sender.clone())).child(div().text_xs().text_color(muted).child(time.clone())).children(edited()).children(kept())))
+                    .child(h_flex().items_start().gap_2().child(content::draw(content, tools, cx).min_w_0().when(*first || !marked_so, |d| d.flex_1()).when(*sending != Sending::Done, |d| d.text_color(muted)))
+                        .children(edited().filter(|_| !*first).map(|d| d.pt(unit(3.))))
+                        .children(kept().filter(|_| !*first).map(|d| d.pt(unit(3.)))))
                     .when_some(match sending { Sending::Failed(why) => Some(why.clone()), _ => None }, |d, why| d.child(
                         h_flex().gap_2().text_xs().text_color(t.danger).child(why)
                             .child(Button::new("retry").xsmall().label("Try again").on_click(on(Act::Retry)))

@@ -49,6 +49,9 @@ pub struct Tools {
     pub act: OnAct,
     /// The user's own username, to highlight it.
     pub me: SharedString,
+    pub uid: SharedString,
+    /// A direct chat, where messages are marked with the user's star and not with a pin.
+    pub stars: bool,
     pub files: Rc<RefCell<Files>>,
     pub pictures: Entity<Kept>,
     pub place: Place,

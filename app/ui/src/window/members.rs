@@ -48,6 +48,7 @@ impl ChatWindow {
             }
             let rid = room.rid.clone();
             self.close_thread();
+            self.close_kept();
             self.here_mut().members = Some(VirtualListScrollHandle::new());
             self.ask_for_members(rid);
         }

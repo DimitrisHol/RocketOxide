@@ -506,8 +506,12 @@ fn put(db: &Connection, m: &Message) -> Result<()> {
         .query_row([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     if let Some((n, updated_at, extra)) = old {
         // In direct chats the server first answers without the quote, and then sends the same version again with it.
-        let quote_came = || !m.extra.cards.is_empty() && extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default().cards.is_empty();
-        if updated_at > m.updated_at || updated_at == m.updated_at && !quote_came() {
+        // The same for pins and stars of messages that an older version stored without them.
+        let more_came = || {
+            let old = extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default();
+            !m.extra.cards.is_empty() && old.cards.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
+        };
+        if updated_at > m.updated_at || updated_at == m.updated_at && !more_came() {
             return Ok(()); // already have this version or a newer one
         }
         delete_row(db, n)?;

@@ -72,6 +72,12 @@ pub enum Command {
     FindPeople(String),
     /// Who is in a channel, a group or a team. Answered with `Event::Members`.
     Members(String),
+    /// A chat's pinned messages, or in a direct chat the starred ones. Answered with `Event::Kept`.
+    Kept(String),
+    /// Pins a message or takes the pin away, or in a direct chat the user's star.
+    Keep { message: Box<Message>, on: bool },
+    /// Stores a message that came with `Event::Kept`, so that the chat can show it. Answered with `Event::Remembered`.
+    Remember(Box<Message>),
     /// Opens the direct chat with someone, and starts it if there is none. Answered with `Event::Direct`.
     Direct(String),
     /// Send a failed message once more. It keeps its id, so the server can't store it twice.
@@ -123,6 +129,14 @@ pub enum Event {
     Notification(Notification),
     /// Who is in this chat and how they are, and how many there are if that is more. Or why it is not known.
     Members { rid: String, result: Result<(Vec<(Person, Status)>, usize), String> },
+    /// The pinned or starred messages of this chat, newest first, and how many there are. Or why they are not known.
+    Kept { rid: String, result: Result<(Vec<Message>, usize), String> },
+    /// A message as it is now, for a list of pinned or starred ones.
+    Changed(Box<Message>),
+    Deleted(String),
+    /// A message was pinned that is not stored here.
+    Unlisted(String),
+    Remembered(Box<Message>),
     /// The server's answer to `FindPeople` is stored.
     People,
     /// The id of the chat. It may take a moment longer until the chat is in the list.
@@ -227,6 +241,9 @@ enum Done {
     Shown { rid: String, result: Result<(), Error> },
     Favourite { rid: String, on: bool, result: Result<(), Error> },
     Members { rid: String, result: Result<(Vec<(Person, Status)>, usize), Error> },
+    Kept { rid: String, star: bool, result: Result<(Vec<Message>, usize), Error> },
+    /// A pin or a star was changed, or not. `before` is how the message was.
+    Keep { before: Box<Message>, stored: bool, star: bool, on: bool, result: Result<(), Error> },
     Nothing,
 }
 
@@ -596,7 +613,7 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
@@ -613,6 +630,36 @@ impl Engine {
                 let api = self.api.clone();
                 self.job(async move { let result = api.members(&s, &rid, room.kind == RoomKind::Group).await; Done::Members { rid, result } });
             }
+            Command::Kept(rid) => if let (Some(room), Some(s)) = (self.store.room(&rid)?, self.session.clone()) {
+                let (api, star) = (self.api.clone(), room.kind == RoomKind::Direct);
+                self.job(async move { let result = api.kept(&s, &rid, star).await; Done::Kept { rid, star, result } });
+            }
+            Command::Keep { message, on } => if let (Some(room), Some(s)) = (self.store.room(&message.rid)?, self.session.clone()) {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                // An old message in the list may not be stored here, and stays that way.
+                let (before, stored) = self.store.message(&message.id)?.map_or((*message, false), |m| (m, true));
+                let star = room.kind == RoomKind::Direct;
+                let mut after = before.clone();
+                after.keep(star, &s.uid, on);
+                if stored {
+                    self.store.overwrite(&after)?;
+                    self.tell(Event::Messages(after.rid.clone()));
+                }
+                let id = after.id.clone();
+                self.tell(Event::Changed(Box::new(after)));
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.keep(&s, &id, star, on).await;
+                    Done::Keep { before: Box::new(before), stored, star, on, result }
+                });
+            },
+            Command::Remember(message) => if self.store.room(&message.rid)?.is_some() {
+                // Alone, like the first message of a thread: nothing is known about what is around it.
+                self.store.save_live(&message, false)?;
+                self.tell(Event::Remembered(message));
+            },
             Command::Direct(username) => {
                 if let Some(why) = self.cannot_change() {
                     return self.unchanged(&why);
@@ -642,6 +689,7 @@ impl Engine {
                 }
                 self.store.delete_message(&id)?;
                 self.tell(Event::Messages(before.rid.clone()));
+                self.tell(Event::Deleted(id.clone()));
                 let api = self.api.clone();
                 self.job(async move {
                     let result = api.delete(&s, &before.rid, &id).await;
@@ -1111,6 +1159,28 @@ impl Engine {
             Done::Changed { result: Ok(()), .. } => {}
             Done::Changed { before, what, result: Err(e) } => {
                 self.change_back(&before, &format!("{what} {e}"))?;
+                self.tell(Event::Changed(before)); // it may be back in a list
+                self.trouble(e)?;
+            }
+            Done::Kept { rid, star, result: Ok((all, total)) } => {
+                self.note_kept(&all, star)?;
+                self.tell(Event::Kept { rid, result: Ok((all, total)) });
+            }
+            Done::Kept { rid, star, result: Err(e) } => {
+                let which = if star { "starred" } else { "pinned" };
+                self.tell(Event::Kept { rid, result: Err(format!("The {which} messages could not be loaded. {e}")) });
+                self.trouble(e)?;
+            }
+            Done::Keep { result: Ok(()), .. } => {}
+            Done::Keep { before, stored, star, on, result: Err(e) } => {
+                let why = keep_refused(star, on, &e);
+                if stored {
+                    self.change_back(&before, &why)?;
+                } else {
+                    self.unchanged(&why)?;
+                }
+                let now = self.store.message(&before.id)?.map_or(before, Box::new);
+                self.tell(Event::Changed(now));
                 self.trouble(e)?;
             }
             Done::Shown { result: Ok(()), .. } => {}
@@ -1229,6 +1299,10 @@ impl Engine {
                     return Ok(());
                 }
                 self.store.save_live(&m, self.current.contains(&m.rid))?;
+                if let Some((ts, author)) = &m.extra.pin_of {
+                    self.pinned_elsewhere(&m.rid, *ts, author)?;
+                }
+                self.tell(Event::Changed(Box::new(m.clone())));
                 self.tell(Event::Messages(m.rid));
                 self.tell(Event::Rooms);
             }
@@ -1237,6 +1311,7 @@ impl Engine {
                 for (s, _) in &self.open {
                     self.tell(Event::Messages(s.rid.clone()));
                 }
+                self.tell(Event::Deleted(id));
             }
             Live::Chat(s) => {
                 let new = self.store.room(&s.rid)?.is_none();
@@ -1266,6 +1341,33 @@ impl Engine {
             Live::Typing { rid, thread, who, on } => if self.session.as_ref().is_some_and(|s| s.username != who) {
                 self.tell(Event::Typing { rid, thread, who, on });
             },
+        }
+        Ok(())
+    }
+
+    /// Marks the stored ones among pinned or starred messages. Those stored by an older version carry no mark yet.
+    fn note_kept(&mut self, all: &[Message], star: bool) -> Stored {
+        let Some(uid) = self.session.as_ref().map(|s| s.uid.clone()) else { return Ok(()) };
+        for m in all {
+            if let Some(mut stored) = self.store.message(&m.id)?.filter(|s| !s.is_kept(star, &uid)) {
+                stored.keep(star, &uid, true);
+                self.store.overwrite(&stored)?;
+                self.tell(Event::Messages(stored.rid));
+            }
+        }
+        Ok(())
+    }
+
+    /// Someone pinned the message that this author wrote then.
+    fn pinned_elsewhere(&mut self, rid: &str, ts: i64, author: &str) -> Stored {
+        match self.store.since(rid, ts, 5)?.into_iter().find(|m| m.ts == ts && m.username == author) {
+            Some(mut m) if !m.extra.pinned => {
+                m.extra.pinned = true;
+                self.store.overwrite(&m)?;
+                self.tell(Event::Changed(Box::new(m)));
+            }
+            Some(_) => {}
+            None => self.tell(Event::Unlisted(rid.to_owned())),
         }
         Ok(())
     }
@@ -1439,6 +1541,20 @@ impl Engine {
     }
 }
 
+/// Why a pin or a star was not changed. Pinning is often only for owners and moderators.
+fn keep_refused(star: bool, on: bool, e: &Error) -> String {
+    let (what, verb) = match (star, on) {
+        (false, true) => ("Not pinned.", "pin"),
+        (false, false) => ("Not unpinned.", "unpin"),
+        (true, true) => ("Not starred.", "star"),
+        (true, false) => ("Not unstarred.", "unstar"),
+    };
+    match e {
+        Error::Rejected(why) if why.contains("not-authorized") || why.contains("not-allowed") => format!("{what} You are not allowed to {verb} messages here."),
+        e => format!("{what} {e}"),
+    }
+}
+
 /// 17 characters, like the ones Rocket.Chat's own clients make.
 fn new_id() -> String {
     const LETTERS: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTWXYZabcdefghijkmnopqrstuvwxyz";
@@ -1448,4 +1564,17 @@ fn new_id() -> String {
 
 fn credential(server: &str, uid: &str) -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, &format!("{uid} at {server}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, keep_refused};
+
+    #[test]
+    fn a_refused_pin_is_said_in_plain_words() {
+        let no = Error::Rejected("Not Authorized [not-authorized]".into());
+        assert_eq!(keep_refused(false, true, &no), "Not pinned. You are not allowed to pin messages here.");
+        assert_eq!(keep_refused(false, false, &no), "Not unpinned. You are not allowed to unpin messages here.");
+        assert_eq!(keep_refused(true, true, &Error::Unreachable), format!("Not starred. {}", Error::Unreachable));
+    }
 }

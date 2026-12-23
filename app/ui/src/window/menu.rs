@@ -67,16 +67,27 @@ impl ChatWindow {
     }
 
     pub(super) fn message_menu(&mut self, id: &str, place: Place, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let wordless = self.store.message(id).ok().flatten().is_none_or(|m| m.body.trim().is_empty());
+        let message = self.store.message(id).ok().flatten();
+        let wordless = message.as_ref().is_none_or(|m| m.body.trim().is_empty());
         let as_text: Do = match place {
             Place::Chat => |this, id, window, cx| this.quote_text(&id, Place::Chat, window, cx),
             Place::Thread => |this, id, window, cx| this.quote_text(&id, Place::Thread, window, cx),
         };
-        let items = vec![
+        let mut items = vec![
             self.item("Quote", icon("reply"), id, |this, id, window, cx| this.act(Act::Quote(id.into()), window, cx), cx),
             self.item("Quote as text", icon("text-quote"), id, as_text, cx).disabled(wordless),
             self.item("React", icon("smile-plus"), id, |this, id, window, cx| this.pick(id, window, cx), cx),
         ];
+        if let Some(m) = message.filter(|_| !self.read_only) {
+            let star = self.stars(&m.rid);
+            let (label, mark, what): (_, _, Do) = match (star, m.is_kept(star, &self.me)) {
+                (false, false) => ("Pin", "pin", |this, id, _, _| this.keep(&id, true)),
+                (false, true) => ("Unpin", "pin-off", |this, id, _, _| this.keep(&id, false)),
+                (true, false) => ("Star", "bookmark", |this, id, _, _| this.keep(&id, true)),
+                (true, true) => ("Unstar", "bookmark-x", |this, id, _, _| this.keep(&id, false)),
+            };
+            items.push(self.item(label, icon(mark), id, what, cx));
+        }
         self.show_menu(at, items, window, cx);
     }
 

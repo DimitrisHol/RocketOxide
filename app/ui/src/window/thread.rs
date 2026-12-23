@@ -49,7 +49,7 @@ impl ChatWindow {
         let rows = Rc::new(self.thread_lines(&id, &rid));
         let count = rows.len();
         let scroller = cx.new(|cx| MessageScrollerState::new(count, cx).with_alignment(ListAlignment::Bottom));
-        self.here_mut().members = None; // the same place
+        (self.here_mut().members, self.here_mut().kept) = (None, None); // the same place
         self.here_mut().thread = Some(Thread { id, rid, rows, scroller, composer, _typed: typed });
         self.tell_open();
         self.focus_thread(window, cx);

@@ -1,0 +1,245 @@
+//! Profile photos on screen: the one way to draw them, and which of them the engine should look after.
+//!
+//! Drawing never touches the disk. A photo not in memory is read and made small in the background, and the
+//! initials or the sign stand there until it is ready.
+
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use image::imageops::FilterType;
+use rocketoxide_core::avatars::{self, Avatar, SIDE};
+use rocketoxide_core::engine::{Command, Handle};
+use rocketoxide_core::model::{RoomKind, Status};
+use rocketoxide_core::store::Room;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Pixels of a side in memory: the largest tile, twice as sharp. 16 KB each.
+const SMALL: u32 = 64;
+/// Photos in memory, about 4 MB at most.
+const KEPT: usize = 256;
+/// Photos in view for less than this are not asked for.
+const PASSING: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct Slot {
+    picture: Option<Arc<RenderImage>>,
+    /// The file is different now.
+    stale: bool,
+    /// The newest reading of the file, so that an older one can't overwrite it.
+    reading: u64,
+    drawn: u64,
+}
+
+#[derive(Default)]
+struct Cache {
+    data: PathBuf,
+    slots: HashMap<Avatar, Slot>,
+    frame: u64,
+    readings: u64,
+    /// Those on screen, collected while drawing.
+    wanted: Vec<Avatar>,
+    to_read: Vec<Avatar>,
+    /// The list last sent to the engine, and the short wait before that.
+    asked: Vec<Avatar>,
+    asking: Option<Task<()>>,
+}
+
+impl Cache {
+    fn look(&mut self, who: &Avatar) -> Option<Arc<RenderImage>> {
+        if !self.wanted.contains(who) {
+            self.wanted.push(who.clone());
+        }
+        let new = !self.slots.contains_key(who);
+        let slot = self.slots.entry(who.clone()).or_default();
+        if new || std::mem::take(&mut slot.stale) {
+            self.to_read.push(who.clone());
+        }
+        slot.drawn = self.frame;
+        slot.picture.clone()
+    }
+
+    /// Makes room, the longest unseen first.
+    fn trim(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut dropped = vec![];
+        while self.slots.len() > KEPT {
+            let Some(old) = self.slots.iter().filter(|(_, s)| s.drawn < self.frame).min_by_key(|(_, s)| s.drawn).map(|(who, _)| who.clone()) else { break };
+            dropped.extend(self.slots.remove(&old).and_then(|s| s.picture));
+        }
+        dropped
+    }
+}
+
+pub struct Photos(RefCell<Cache>);
+
+impl Global for Photos {}
+
+impl Photos {
+    pub fn new(data: PathBuf) -> Self {
+        Self(RefCell::new(Cache { data, ..Cache::default() }))
+    }
+}
+
+/// A square with the photo of `who`, or with `other` while there is none.
+pub fn draw(who: Avatar, side: f32, other: Div, cx: &App) -> AnyElement {
+    let photos = &cx.global::<Photos>().0;
+    let possible = avatars::file(&photos.borrow().data, &who).is_some();
+    let square = |d: Div| d.size(px(side)).flex_none().rounded_md().flex().items_center().justify_center();
+    match possible.then(|| photos.borrow_mut().look(&who)).flatten() {
+        Some(picture) => {
+            let name = match &who { Avatar::Person(name) => format!("photo-{name}"), Avatar::Room(rid) => format!("photo-room-{rid}") };
+            square(div()).id(SharedString::from(name)).child(img(ImageSource::Render(picture)).size_full().rounded_md()).test_support().into_any_element()
+        }
+        None => square(other).into_any_element(),
+    }
+}
+
+/// Someone's photo, or their initials on their own colour.
+pub fn person(username: &str, name: &str, side: f32, cx: &App) -> AnyElement {
+    let tile = div().text_size(px(if side < 30. { 9. } else { 12. })).font_semibold().text_color(white())
+        .bg(hsla(crate::format::hue(name), 0.45, 0.42, 1.)).child(crate::format::initials(name));
+    draw(Avatar::Person(username.to_owned()), side, tile, cx)
+}
+
+/// The picture of a chat in the lists. Direct chats have the status in the corner.
+pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    if room.kind != RoomKind::Direct {
+        let sign = div().bg(t.muted).text_xs().text_color(t.muted_foreground).child(if room.kind == RoomKind::Channel { "#" } else { "◆" });
+        return draw(Avatar::Room(room.rid.clone()), 20., sign, cx);
+    }
+    let dot = div().size(px(8.)).rounded_full().map(|d| match status {
+        Status::Online => d.bg(t.success),
+        Status::Away => d.bg(t.warning),
+        Status::Busy => d.bg(t.danger),
+        Status::Offline => d.bg(t.sidebar).border_1().border_color(t.muted_foreground),
+    });
+    div().relative().flex_none().child(person(&room.name, &room.display, 20., cx))
+        .child(div().absolute().right(px(-3.)).bottom(px(-3.)).size(px(11.)).rounded_full().bg(t.sidebar).flex().items_center().justify_center().child(dot))
+        .into_any_element()
+}
+
+/// The stored photo is different now. The old one stays on screen until the new one has been read.
+pub fn changed(who: &Avatar, cx: &App) {
+    if let Some(slot) = cx.global::<Photos>().0.borrow_mut().slots.get_mut(who) {
+        slot.stale = true;
+    }
+}
+
+/// Logged out: the photos were deleted.
+pub fn forget(cx: &mut App) {
+    let dropped: Vec<_> = {
+        let mut c = cx.global::<Photos>().0.borrow_mut();
+        c.wanted.clear();
+        c.to_read.clear();
+        c.asked.clear();
+        c.asking = None;
+        c.slots.drain().filter_map(|(_, s)| s.picture).collect()
+    };
+    dropped.into_iter().for_each(|p| cx.drop_image(p, None));
+}
+
+/// Goes after everything else in the window, so that by then every photo on screen has been looked for.
+pub fn watch(engine: Handle) -> impl IntoElement {
+    canvas(|_, _, _| (), move |_, _, _, cx| cx.defer(move |cx| drawn(engine, cx))).absolute().size_0()
+}
+
+fn drawn(engine: Handle, cx: &mut App) {
+    let (data, read, wanted, dropped) = {
+        let mut c = cx.global::<Photos>().0.borrow_mut();
+        let dropped = c.trim();
+        c.frame += 1;
+        let read: Vec<_> = std::mem::take(&mut c.to_read).into_iter().filter_map(|who| {
+            c.readings += 1;
+            let reading = c.readings;
+            c.slots.get_mut(&who).map(|s| { s.reading = reading; (who, reading) })
+        }).collect();
+        let wanted = std::mem::take(&mut c.wanted);
+        (c.data.clone(), read, (wanted != c.asked).then_some(wanted), dropped)
+    };
+    dropped.into_iter().for_each(|p| cx.drop_image(p, None));
+    if let Some(wanted) = wanted {
+        let list = wanted.clone();
+        let asking = cx.spawn(async move |cx| {
+            cx.background_executor().timer(PASSING).await;
+            engine.send(Command::Avatars(list));
+        });
+        let mut c = cx.global::<Photos>().0.borrow_mut();
+        (c.asked, c.asking) = (wanted, Some(asking));
+    }
+    if !read.is_empty() {
+        cx.spawn(async move |cx| {
+            let pictures = cx.background_executor().spawn(async move {
+                read.into_iter().map(|(who, reading)| {
+                    let picture = avatars::read(&data, &who).and_then(|bytes| decode(&bytes));
+                    (who, reading, picture)
+                }).collect::<Vec<_>>()
+            }).await;
+            cx.update(|cx| arrived(pictures, cx));
+        }).detach();
+    }
+}
+
+fn arrived(pictures: Vec<(Avatar, u64, Option<Arc<RenderImage>>)>, cx: &mut App) {
+    let mut old = vec![];
+    let mut changed = false;
+    {
+        let mut c = cx.global::<Photos>().0.borrow_mut();
+        for (who, reading, picture) in pictures {
+            if let Some(slot) = c.slots.get_mut(&who).filter(|s| s.reading == reading) {
+                changed |= picture.is_some() || slot.picture.is_some();
+                old.extend(std::mem::replace(&mut slot.picture, picture));
+            }
+        }
+    }
+    old.into_iter().for_each(|p| cx.drop_image(p, None));
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+/// The first frame only, cut square and made small. The bytes come from other people.
+fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(SIDE as u32), Some(SIDE as u32), Some(100_000_000));
+    reader.limits(limits);
+    let mut small = reader.decode().ok()?.resize_to_fill(SMALL, SMALL, FilterType::Triangle).into_rgba8();
+    small.pixels_mut().for_each(|p| p.0.swap(0, 2)); // the toolkit draws BGRA
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(small)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test; // not the toolkit's own #[test]
+
+    #[test]
+    fn a_photo_is_made_small_and_too_large_a_one_is_refused() {
+        let png = |w, h| {
+            let mut out = Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(w, h, image::Rgba([200, 10, 30, 255])).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let small = decode(&png(300, 200)).unwrap();
+        assert_eq!(small.as_bytes(0).map(|b| (b.len(), &b[..4])), Some(((SMALL * SMALL * 4) as usize, &[30, 10, 200, 255][..])));
+        assert!(decode(&png(SIDE as u32 + 1, 1)).is_none());
+        assert!(decode(b"<svg/>").is_none());
+    }
+
+    #[test]
+    fn the_longest_unseen_go_first() {
+        let mut c = Cache::default();
+        for i in 0..KEPT + 2 {
+            c.frame = i as u64;
+            c.look(&Avatar::Person(format!("p{i}")));
+        }
+        c.trim();
+        assert_eq!(c.slots.len(), KEPT);
+        assert!(!c.slots.contains_key(&Avatar::Person("p0".into())) && c.slots.contains_key(&Avatar::Person("p2".into())));
+    }
+}

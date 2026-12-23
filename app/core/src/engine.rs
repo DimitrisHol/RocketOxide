@@ -1,6 +1,7 @@
 //! Runs in the background: keeps the database up to date and tells the window what changed.
 //! The window never waits for it. It reads the same database directly.
 
+use crate::avatars::{self, Avatar, Photos, Told};
 use crate::api::{Api, Error, Lists, Miss, Session, file_url, history_call};
 use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage, Wanted, picture_file};
 use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
@@ -67,6 +68,9 @@ pub enum Command {
     /// `Event::Picture`, and one that failed before at once. One that is stored already is not answered: the
     /// window finds the file itself.
     Pictures(Vec<Wanted>),
+    /// Whose profile photos are on screen right now, most important first. It replaces the previous list. Each
+    /// photo that comes, changes or goes is answered with `Event::Avatar`; stored ones are read by the window.
+    Avatars(Vec<Avatar>),
     /// The user clicked a file. A click on one that is already waiting or running for that folder does nothing.
     Download { path: String, name: String, folder: PathBuf },
     /// Sends a file, with a text, to a chat or a thread in it. One goes at a time, in the order asked. `key` is the
@@ -106,6 +110,8 @@ pub enum Event {
     Progress { done: usize, total: usize },
     /// Without an error the picture is stored and can be read now.
     Picture { id: String, error: Option<String> },
+    /// The stored photo of this one is different now.
+    Avatar(Avatar),
     Download { path: String, state: Progress },
     Upload { key: u32, rid: String, state: Sending },
 }
@@ -127,7 +133,11 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
     let store = Store::open(&config.database())?;
     // On a thread of its own, so a full folder doesn't slow the start down.
     let (pictures, started) = (files::pictures_folder(&config.data), SystemTime::now());
-    std::thread::spawn(move || files::tidy(&pictures, files::FOLDER_LIMIT, started));
+    let faces = avatars::folder(&config.data);
+    std::thread::spawn(move || {
+        files::tidy(&pictures, files::FOLDER_LIMIT, started);
+        files::tidy(&faces, avatars::FOLDER_LIMIT, started);
+    });
     let (tx, commands) = unbounded_channel();
     let (events, rx) = unbounded_channel();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -142,6 +152,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
             data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
             rules: None, people: HashSet::new(), thread: None, threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
+            photos: Photos::new(config.data.clone()), photo: None,
         };
         let local = tokio::task::LocalSet::new();
         if let Err(e) = local.block_on(&runtime, engine.run(commands)) {
@@ -155,9 +166,10 @@ enum Done {
     Login(Result<Session, Error>),
     Logout(Result<(), Error>),
     Lists(Result<Lists, Error>, bool),
-    Presence(Result<Vec<(Person, Status)>, Error>),
+    Presence(Result<Vec<(Person, Status, Option<String>)>, Error>),
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
     Picture { id: String, epoch: u32, result: Result<Vec<u8>, Miss> },
+    Photo { who: Avatar, result: Result<Option<Vec<u8>>, Miss> },
     Download { path: String, result: Result<PathBuf, String> },
     Upload(Result<Option<Message>, NotSent>),
     Rules(Result<Rules, Error>),
@@ -179,6 +191,12 @@ struct PageJob {
 
 struct PictureJob {
     id: String,
+    sent: Rc<Cell<bool>>,
+    abort: AbortHandle,
+}
+
+struct PhotoJob {
+    who: Avatar,
     sent: Rc<Cell<bool>>,
     abort: AbortHandle,
 }
@@ -276,6 +294,8 @@ struct Engine {
     downloading: Option<(Download, AbortHandle)>,
     uploads: VecDeque<Upload>,
     uploading: Option<UploadJob>,
+    photos: Photos,
+    photo: Option<PhotoJob>,
 }
 
 const SERVICE: &str = "RocketOxide";
@@ -347,6 +367,10 @@ impl Engine {
         self.stop_files("You were logged out, so this was not downloaded.");
         self.stop_uploads("You were logged out.");
         self.wanted.clear();
+        self.photos.want(vec![]);
+        if let Some(p) = self.photo.take() {
+            p.abort.abort();
+        }
         self.no_picture.clear();
         (self.rules, self.thread) = (None, None);
         self.people.clear();
@@ -364,6 +388,7 @@ impl Engine {
         if forget {
             self.store.clear()?;
             files::clear_pictures(&self.data);
+            self.photos.forget();
             self.tell(Event::Rooms);
         }
         self.tell(Event::LoggedOut { reason, code_needed: false });
@@ -379,6 +404,15 @@ impl Engine {
         self.not_now.clear();
         self.threads.clear();
         self.cancel_pictures();
+        self.photos.disconnect();
+        self.cancel_photo(|_| true);
+    }
+
+    /// Takes back the question about a photo, if it has not been sent yet.
+    fn cancel_photo(&mut self, unwanted: impl Fn(&Avatar) -> bool) {
+        if let Some(p) = self.photo.take_if(|p| !p.sent.get() && unwanted(&p.who)) {
+            p.abort.abort();
+        }
     }
 
     /// Takes back pictures that have not been asked for yet.
@@ -580,6 +614,13 @@ impl Engine {
                     if let Some(why) = self.no_picture.get(&w.id).or(self.not_now.get(&w.id)) {
                         self.tell(Event::Picture { id: w.id.clone(), error: Some(why.clone()) });
                     }
+                }
+            }
+            Command::Avatars(list) => {
+                self.photos.want(list);
+                let photos = &self.photos;
+                if let Some(p) = self.photo.take_if(|p| !p.sent.get() && !photos.wants(&p.who)) {
+                    p.abort.abort();
                 }
             }
             Command::Download { path, name, folder } => {
@@ -827,6 +868,7 @@ impl Engine {
                 if !same {
                     self.store.clear()?; // another account never sees these messages
                     files::clear_pictures(&self.data);
+                    self.photos.forget();
                 }
                 for (k, v) in [("server", &s.server), ("uid", &s.uid), ("username", &s.username)] {
                     self.store.set_meta(k, v)?;
@@ -845,6 +887,9 @@ impl Engine {
                 let me = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
                 self.store.save_subscriptions(&l.subscriptions)?;
                 self.store.save_rooms(&l.rooms, &me)?;
+                for (who, told) in l.avatars {
+                    self.photos.learn(who, told);
+                }
                 if complete {
                     self.store.keep_only(&l.subscriptions.iter().map(|s| s.rid.clone()).collect::<Vec<_>>())?;
                 } else {
@@ -861,11 +906,27 @@ impl Engine {
                 self.trouble(e)?;
             }
             Done::Presence(Ok(list)) => {
-                let (people, statuses): (Vec<Person>, Vec<Status>) = list.into_iter().unzip();
+                for (person, _, etag) in &list {
+                    self.photos.learn(Avatar::Person(person.username.clone()), Told::new(etag.clone(), Told::NoEtag));
+                }
+                self.photos.ready = true;
+                let (people, statuses): (Vec<Person>, Vec<Status>) = list.into_iter().map(|(p, s, _)| (p, s)).unzip();
                 self.store.save_people(&people)?;
                 self.tell(Event::Statuses(people.into_iter().map(|p| p.uid).zip(statuses).collect()));
             }
-            Done::Presence(Err(e)) => self.trouble(e)?,
+            Done::Presence(Err(e)) => {
+                self.photos.ready = true;
+                self.trouble(e)?;
+            }
+            Done::Photo { who, result } => {
+                self.photo = None;
+                // A request the gate never let out says nothing about this photo.
+                if let Some(why) = self.gate.stopped().filter(|_| result.is_err()) {
+                    self.tell(Event::Stopped(why));
+                } else if self.photos.arrived(&who, result) {
+                    self.tell(Event::Avatar(who));
+                }
+            }
             Done::Picture { id, epoch, result } => {
                 self.pictures.retain(|p| p.id != id);
                 let result = result.and_then(|bytes| files::store_picture(&self.data, &id, &bytes).map_err(|e| Miss::Later(format!("The picture could not be saved: {e}"))));
@@ -1052,6 +1113,7 @@ impl Engine {
             Live::Written { key, result } => if let Some((change, _)) = self.writing.remove(&key) {
                 self.answered(change, result)?;
             },
+            Live::Avatar(who, etag) => self.photos.learn(who, Told::new(etag, Told::No)),
             Live::Status(uid, status) => self.tell(Event::Statuses(vec![(uid, status)])),
             Live::Typing { rid, thread, who, on } => if self.session.as_ref().is_some_and(|s| s.username != who) {
                 self.tell(Event::Typing { rid, thread, who, on });
@@ -1084,6 +1146,7 @@ impl Engine {
         }
         self.write()?;
         self.next_pictures(&s);
+        self.next_photo(&s);
         if self.rules.is_none() {
             self.rules = Some(Rules::default()); // asked for once, whatever comes of it
             let (api, s) = (self.api.clone(), s.clone());
@@ -1140,6 +1203,24 @@ impl Engine {
             self.pictures.push(PictureJob { id: id.clone(), sent, abort });
             self.job(async move { picture.await.map_or(Done::Nothing, |result| Done::Picture { id, epoch, result }) });
         }
+    }
+
+    /// Not while the user waits for messages.
+    fn next_photo(&mut self, s: &Session) {
+        if self.photo.is_some() || self.pages.iter().any(|p| p.who == Who::User) {
+            return;
+        }
+        let mut gone = Vec::new();
+        let next = self.photos.next(&mut gone);
+        for who in gone {
+            self.tell(Event::Avatar(who));
+        }
+        let Some(who) = next else { return };
+        let sent = Rc::new(Cell::new(false));
+        let (api, s, mark, whose) = (self.api.clone(), s.clone(), sent.clone(), who.clone());
+        let (photo, abort) = abortable(async move { avatars::fetch(&api, &s, &whose, || mark.set(true)).await });
+        self.photo = Some(PhotoJob { who: who.clone(), sent, abort });
+        self.job(async move { photo.await.map_or(Done::Nothing, |result| Done::Photo { who, result }) });
     }
 
     fn next_download(&mut self, s: &Session) {

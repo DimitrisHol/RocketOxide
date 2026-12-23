@@ -2,6 +2,7 @@
 //! and it carries what the user changes: messages sent, and chats marked as read or unread.
 
 use crate::api::{Session, check_server};
+use crate::avatars::Avatar;
 use crate::gate::{Gate, Outcome, Write, backoff};
 use crate::model::{Message, Notification, RoomInfo, Status, Subscription};
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +28,8 @@ pub enum Live {
     Status(String, Status),
     /// Someone started writing in a chat that is on screen, or stopped.
     Typing { rid: String, thread: Option<String>, who: String, on: bool },
+    /// A photo changed: its new etag, or none when it was removed.
+    Avatar(Avatar, Option<String>),
     Notification(Notification),
     /// The answer to `Ask::Write` with this key.
     Written { key: u32, result: Result<Value, String> },
@@ -108,7 +111,7 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
     let subscribe = |id: &str, name: &str, param: String| json!({"msg": "sub", "id": id, "name": name, "params": [param, false]});
     send!(json!({"msg": "connect", "version": "1", "support": ["1"]}));
 
-    let mut waiting_for = 5;
+    let mut waiting_for = 6;
     let mut writing: HashMap<u32, (Write, Instant)> = HashMap::new();
     let ready_by = started + Duration::from_secs(30);
     let (mut last_heard, mut pinged) = (Instant::now(), false);
@@ -180,6 +183,7 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
                         send!(subscribe("list", "stream-notify-user", format!("{}/subscriptions-changed", s.uid)));
                         send!(subscribe("rooms", "stream-notify-user", format!("{}/rooms-changed", s.uid)));
                         send!(subscribe("status", "stream-notify-logged", "user-status".into()));
+                        send!(subscribe("photos", "stream-notify-logged", "updateAvatar".into()));
                         send!(subscribe("notifications", "stream-notify-user", format!("{}/notification", s.uid)));
                     }
                     "result" => if let Some((key, (what, sent))) = v["id"].as_str().and_then(|id| id.strip_prefix('w')?.parse().ok()).and_then(|k| writing.remove_entry(&k)) {
@@ -249,6 +253,13 @@ fn event(v: &Value) -> Option<Live> {
         }
         "stream-notify-user" if name.ends_with("/notification") => Notification::parse(&args[0]).map(Live::Notification),
         "stream-notify-user" if name.ends_with("/rooms-changed") && args[0] != "removed" => RoomInfo::parse(&args[1]).map(Live::Room),
+        "stream-notify-logged" if name == "updateAvatar" => {
+            let who = match args[0]["username"].as_str() {
+                Some(name) => Avatar::Person(name.to_owned()),
+                None => Avatar::Room(args[0]["rid"].as_str()?.to_owned()),
+            };
+            Some(Live::Avatar(who, args[0]["etag"].as_str().map(str::to_owned)))
+        }
         "stream-notify-logged" if name == "user-status" => {
             let u = if args[0].is_array() { &args[0] } else { args };
             Some(Live::Status(u[0].as_str()?.to_owned(), Status::from_number(u[2].as_i64()?)))

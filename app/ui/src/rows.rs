@@ -1,7 +1,8 @@
 //! Turns stored messages into the lines shown on screen, and draws them.
 
+use crate::avatars;
 use crate::content::{self, Content, Tools};
-use crate::format::{clock, day, hue, initials, same_day};
+use crate::format::{clock, day, same_day};
 use crate::icons::icon;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,7 +21,7 @@ pub enum Row {
     Notice { id: SharedString, text: SharedString, time: SharedString },
     /// An answer in a thread, as one line in the chat it belongs to.
     Reply { id: SharedString, thread: SharedString, sender: SharedString, text: SharedString, time: SharedString },
-    Message { id: SharedString, sender: SharedString, time: SharedString, content: Rc<Content>, first: bool, mine: bool, sending: Sending },
+    Message { id: SharedString, sender: SharedString, time: SharedString, content: Rc<Content>, first: bool, mine: bool, sending: Sending, user: SharedString },
 }
 
 impl Row {
@@ -99,7 +100,7 @@ pub fn build(messages: &[Message], coverage: Option<Coverage>, me: &str, outbox:
             },
             None => Row::Message {
                 id, time, sender: m.sender.clone().into(), content: Rc::new(Content::new(m)),
-                mine: m.username == me, sending: sending.clone(),
+                mine: m.username == me, sending: sending.clone(), user: m.username.clone().into(),
                 first: new_day || gap || last.is_none_or(|l| l.system.is_some() || (place == Place::Chat && l.thread.is_some()) || l.username != m.username || m.ts - l.ts > TOGETHER),
             },
         });
@@ -151,8 +152,7 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                     .child(div().min_w_0().truncate().child(text.clone())).child(div().flex_none().child(time.clone())))
                 .into_any_element()
         }
-        Row::Message { id, sender, time, content, first, mine, sending } => {
-            let hue = hue(sender);
+        Row::Message { id, sender, time, content, first, mine, sending, user } => {
             let side = div().w(px(36.)).flex_none();
             let copied = content.body.clone();
             let on = |what: fn(SharedString) -> Act| {
@@ -162,8 +162,7 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
             h_flex().id(id.clone()).test_support().group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
                 .when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
                 .child(if *first {
-                    side.child(div().size(px(32.)).rounded_md().flex().items_center().justify_center().text_xs().font_semibold()
-                        .text_color(white()).bg(hsla(hue, 0.45, 0.42, 1.)).child(initials(sender)))
+                    side.child(avatars::person(user, sender, 32., cx))
                 } else {
                     side.pt(px(3.)).text_right().text_size(px(10.)).text_color(muted).invisible().group_hover("message", |d| d.visible()).child(time.clone())
                 })
@@ -236,7 +235,7 @@ mod tests {
         let out = |error: Option<&str>| [Outgoing { id: "b".into(), rid: "r".into(), body: "b".into(), made: t + 1000, error: error.map(Into::into), thread: None, quote: None }];
         let waiting = build(&[msg("a", t, "me")], None, "me", &out(None), Place::Chat);
         let sent = build(&[msg("a", t, "me"), msg("b", t + 1000, "me")], None, "me", &[], Place::Chat);
-        let done: Vec<Row> = waiting.iter().cloned().map(|r| match r { Row::Message { id, sender, time, content, first, mine, .. } => Row::Message { id, sender, time, content, first, mine, sending: Sending::Done }, r => r }).collect();
+        let done: Vec<Row> = waiting.iter().cloned().map(|r| match r { Row::Message { id, sender, time, content, first, mine, user, .. } => Row::Message { id, sender, time, content, first, mine, user, sending: Sending::Done }, r => r }).collect();
         assert!(waiting != sent && done == sent);
         let failed = build(&[], None, "me", &out(Some("offline")), Place::Chat);
         assert!(matches!(&failed[1], Row::Message { sending: Sending::Failed(why), sender, .. } if why == "offline" && sender == "me"));

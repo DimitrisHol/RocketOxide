@@ -75,7 +75,7 @@ pub fn picture_file(data: &Path, id: &str) -> PathBuf {
 
 // ---- pictures
 
-fn looks_like_picture(start: &[u8]) -> bool {
+pub(crate) fn looks_like_picture(start: &[u8]) -> bool {
     start.starts_with(b"\x89PNG\r\n\x1a\n") || start.starts_with(b"\xff\xd8\xff") || start.starts_with(b"GIF87a") || start.starts_with(b"GIF89a")
         || start.len() >= 12 && start.starts_with(b"RIFF") && &start[8..12] == b"WEBP"
 }

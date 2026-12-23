@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod avatars;
 mod content;
 mod files;
 mod format;
@@ -36,6 +37,7 @@ fn main() {
     gpui_kit::application().with_assets(icons::Icons).run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(settings);
+        cx.set_global(avatars::Photos::new(data.clone()));
         cx.set_app_identity(popups::APP, "RocketOxide");
         window::clear_pop_ups(cx);
         actions::bind_keys(cx);

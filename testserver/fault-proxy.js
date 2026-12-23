@@ -9,7 +9,7 @@ module.exports = ({ port, oneWay = 67 }) => {
   const sockets = new Set(), live = new Set(), p = { mode: 'ok', log: [], started: Date.now() }, address = `10.${Math.random() * 250 | 0}.${Math.random() * 250 | 0}.${port % 250}`;
   const later = f => setTimeout(f, oneWay);
   const server = http.createServer((q, a) => {
-    const body = [], entry = { t: Date.now(), path: q.url.split('?')[0].replace('/api/v1/', ''), mode: p.mode };
+    const body = [], entry = { t: Date.now(), path: q.url.split('?')[0].replace('/api/v1/', ''), url: q.url, mode: p.mode };
     p.log.push(entry); const sending = q.url.startsWith('/api/v1/rooms.media/'); entry.length = +q.headers['content-length']; entry.got = 0;
     q.on('data', d => {
       body.push(d); entry.got += d.length;

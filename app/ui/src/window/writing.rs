@@ -1,6 +1,7 @@
 //! Help with writing: changing and deleting one's own messages, and finishing @names.
 
 use super::*;
+use crate::avatars;
 use rocketoxide_core::model::Person;
 
 actions!(rocketoxide, [Up, Down, Take]);
@@ -232,7 +233,7 @@ impl ChatWindow {
         deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(px(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
             .children(n.found.iter().enumerate().map(|(i, p)| h_flex().id(SharedString::from(format!("name-{}", p.username))).px_2().py_1().gap_2().rounded_md().text_sm().cursor_pointer()
                 .when(i == n.chosen, |d| d.bg(active)).when(i != n.chosen, |d| d.hover(move |d| d.bg(hover)))
-                .child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())).test_support()
+                .child(avatars::person(&p.username, &p.name, 20., cx)).child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())).test_support()
                 .on_click(cx.listener(move |this, _, window, cx| this.take_name(i, window, cx))))))
     }
 

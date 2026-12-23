@@ -34,6 +34,8 @@ pub enum Call {
     /// The two steps of sending a file: its bytes, then the message that shows it. They share a third lane.
     Media,
     MediaConfirm,
+    /// A profile photo. Not part of the API either, see `avatars.rs`.
+    Avatar,
 }
 
 impl Call {
@@ -56,6 +58,7 @@ impl Call {
             Self::File => "file", // only the name in the log: the address is the file's own
             Self::Media => "rooms.media",
             Self::MediaConfirm => "rooms.mediaConfirm",
+            Self::Avatar => "avatar", // only the name in the log, too
         }
     }
 
@@ -116,6 +119,8 @@ pub const FILES_PER_WINDOW: usize = 20;
 pub const FILES_AT_ONCE: usize = 2;
 /// One file is sent at a time. It may take minutes, so it must not hold one of the ordinary places.
 const UPLOADS_AT_ONCE: usize = 1;
+/// Profile photos matter least: one at a time, and never in anyone's way.
+pub const AVATARS_PER_WINDOW: usize = 20;
 /// Pictures leave this many for what the user clicks.
 const FILES_KEPT_FOR_USER: usize = 2;
 
@@ -146,6 +151,7 @@ pub struct Gate {
     slots: Arc<Semaphore>,
     file_slots: Arc<Semaphore>,
     upload_slots: Arc<Semaphore>,
+    avatar_slot: Arc<Semaphore>,
     changed: Notify,
     log: Mutex<Option<File>>,
 }
@@ -172,7 +178,9 @@ impl State {
         prune(q, WINDOW, now);
         prune(&mut self.background, WINDOW, now);
         let file = call == Call::File;
+        let avatar = call == Call::Avatar;
         let limit = match who {
+            _ if avatar => AVATARS_PER_WINDOW,
             Who::User if file => FILES_PER_WINDOW,
             Who::Background if file => FILES_PER_WINDOW - FILES_KEPT_FOR_USER,
             Who::User => PER_CALL,
@@ -180,10 +188,11 @@ impl State {
         };
         wait = wait.max(room_in(q, limit, now));
         if who == Who::Background {
-            if !file {
+            if !file && !avatar {
                 wait = wait.max(room_in(&self.background, BACKGROUND_TOTAL, now));
             }
-            if self.waiting_users.get(&call).is_some_and(|n| *n > 0) {
+            // A photo waits for whatever the user waits for, the other calls only for their own kind.
+            if self.waiting_users.iter().any(|(c, n)| *n > 0 && (avatar || *c == call)) {
                 wait = wait.max(Duration::from_secs(1));
             }
         }
@@ -208,7 +217,7 @@ impl Gate {
             }
             OpenOptions::new().create(true).append(true).open(p).ok()
         });
-        Self { state: Mutex::default(), slots: Arc::new(Semaphore::new(AT_ONCE)), file_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)), upload_slots: Arc::new(Semaphore::new(UPLOADS_AT_ONCE)), changed: Notify::new(), log: Mutex::new(log) }
+        Self { state: Mutex::default(), slots: Arc::new(Semaphore::new(AT_ONCE)), file_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)), upload_slots: Arc::new(Semaphore::new(UPLOADS_AT_ONCE)), avatar_slot: Arc::new(Semaphore::new(1)), changed: Notify::new(), log: Mutex::new(log) }
     }
 
     /// Waits for permission. Fails only when the app has stopped itself.
@@ -222,6 +231,7 @@ impl Gate {
             let lane = match call {
                 Call::File => &self.file_slots,
                 Call::Media | Call::MediaConfirm => &self.upload_slots,
+                Call::Avatar => &self.avatar_slot,
                 _ => &self.slots,
             };
             let slot = lane.clone().acquire_owned().await.expect("never closed");
@@ -234,7 +244,7 @@ impl Gate {
                 let wait = s.wait(call, who, now);
                 if wait.is_zero() {
                     s.sent.entry(call).or_default().push_back(now);
-                    if who == Who::Background && call != Call::File {
+                    if who == Who::Background && !matches!(call, Call::File | Call::Avatar) {
                         s.background.push_back(now);
                     }
                     return Ok(Pass(slot));
@@ -440,6 +450,30 @@ mod tests {
         assert_eq!(count_within(&gate, Call::File, Who::Background, Duration::from_secs(59)).await, 18);
         assert_eq!(count_within(&gate, Call::File, Who::User, Duration::from_millis(500)).await, 2);
         assert_eq!(count_within(&gate, Call::ChannelHistory, Who::Background, Duration::from_millis(100)).await, 3, "pictures take nothing from the history");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn photos_go_one_at_a_time_twenty_a_minute_and_behind_the_user() {
+        let gate = Gate::new(None);
+        let first = gate.enter(Call::Avatar, Who::Background).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), gate.enter(Call::Avatar, Who::Background));
+        assert!(second.await.is_err(), "one at a time");
+        let _a = gate.enter(Call::Rooms, Who::User).await.unwrap();
+        let _b = gate.enter(Call::File, Who::User).await.unwrap();
+        drop(first);
+        assert_eq!(count_within(&gate, Call::Avatar, Who::Background, Duration::from_secs(50)).await, AVATARS_PER_WINDOW - 1);
+        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::Background, Duration::from_millis(100)).await, 3, "photos take nothing from the history");
+
+        let gate = Gate::new(None);
+        gate.state.lock().unwrap().waiting_users.insert(Call::ChannelHistory, 1);
+        assert_eq!(count_within(&gate, Call::Avatar, Who::Background, Duration::from_secs(5)).await, 0, "the user waits for something");
+        gate.state.lock().unwrap().waiting_users.clear();
+        gate.report(Outcome::TooMany(None));
+        assert_eq!(count_within(&gate, Call::Avatar, Who::Background, Duration::from_secs(59)).await, 0);
+        for _ in 0..ERRORS_BEFORE_STOP {
+            gate.report(Outcome::ServerTrouble);
+        }
+        assert!(gate.enter(Call::Avatar, Who::Background).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]

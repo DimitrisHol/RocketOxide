@@ -1,8 +1,9 @@
 //! The REST calls the app needs, and fetching and sending files.
 
+use crate::avatars::{Avatar, Told};
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
 use crate::model::{Message, Person, RoomInfo, RoomKind, Rules, Status, Subscription, time, to_iso};
-use reqwest::header::HeaderMap;
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 /// Until both the user and the server's admin agree, the app refuses every other address.
 const ALLOWED_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
 pub const PAGE: usize = 100;
+const AVATAR_TIME: Duration = Duration::from_secs(30);
 /// A file may take any time to leave, but not this long without a byte moving.
 const UPLOAD_SILENCE: Duration = Duration::from_secs(30);
 /// How long the server may think about a file it has: the last bytes may still be on their way, and it makes thumbnails.
@@ -101,6 +103,7 @@ const ELSEWHERE: &str = "The server keeps this file at another address, which th
 pub struct Incoming {
     response: reqwest::Response,
     gate: Arc<Gate>,
+    call: Call,
     _pass: Pass,
     started: Instant,
     received: u64,
@@ -110,6 +113,10 @@ pub struct Incoming {
 impl Incoming {
     pub fn total(&self) -> Option<u64> {
         self.response.content_length()
+    }
+
+    pub fn is_svg(&self) -> bool {
+        self.response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().to_ascii_lowercase().starts_with("image/svg"))
     }
 
     pub async fn chunk(&mut self) -> Result<Option<impl AsRef<[u8]> + use<>>, Miss> {
@@ -147,7 +154,7 @@ impl Incoming {
 impl Drop for Incoming {
     fn drop(&mut self) {
         let result = if self.result.is_empty() { "dropped" } else { self.result };
-        self.gate.note(Call::File.path(), result, self.started.elapsed(), self.received as usize);
+        self.gate.note(self.call.path(), result, self.started.elapsed(), self.received as usize);
     }
 }
 
@@ -162,6 +169,8 @@ fn no_file(e: &reqwest::Error) -> (&'static str, Outcome, &'static str) {
 }
 
 pub struct Lists {
+    /// The photo of every channel and group in the list, or that it has none.
+    pub(crate) avatars: Vec<(Avatar, Told)>,
     pub subscriptions: Vec<Subscription>,
     pub removed: Vec<String>,
     pub rooms: Vec<RoomInfo>,
@@ -195,18 +204,41 @@ impl Api {
     /// Asks for one file. `limit` is for the whole transfer. The login goes in the headers, never in the address.
     pub async fn file(&self, s: &Session, path: &str, who: Who, limit: Option<Duration>, on_sent: impl FnOnce()) -> Result<Incoming, Miss> {
         let url = file_url(&s.server, path).ok_or_else(|| Miss::Refused("That is not a file on this server.".into()))?;
-        let pass = self.gate.enter(Call::File, who).await.map_err(Miss::Later)?;
-        on_sent();
         let mut request = self.files.get(url).header("X-Auth-Token", &s.token).header("X-User-Id", &s.uid);
         if let Some(limit) = limit {
             request = request.timeout(limit);
         }
+        self.stream(Call::File, who, request, on_sent).await
+    }
+
+    /// Asks for a profile photo. `/avatar` is not part of the API and reads the login from cookies or from the
+    /// address. Addresses get logged, so it is the cookies.
+    pub(crate) async fn avatar(&self, s: &Session, who: &Avatar, on_sent: impl FnOnce()) -> Result<Incoming, Miss> {
+        let refused = || Miss::Refused("That is not a photo on this server.".into());
+        let mut url = check_server(&s.server).map_err(|_| refused())?.join("/avatar").map_err(|_| refused())?;
+        {
+            let mut path = url.path_segments_mut().map_err(|()| refused())?;
+            if matches!(who, Avatar::Room(_)) {
+                path.push("room");
+            }
+            path.push(who.name().ok_or_else(refused)?);
+        }
+        let mut cookie = HeaderValue::from_str(&format!("rc_uid={}; rc_token={}", s.uid, s.token)).map_err(|_| refused())?;
+        cookie.set_sensitive(true);
+        let request = self.files.get(url).header(COOKIE, cookie).timeout(AVATAR_TIME);
+        self.stream(Call::Avatar, Who::Background, request, on_sent).await
+    }
+
+    /// Waits for its turn at the gate, sends, and hands over an answer whose body is the file.
+    async fn stream(&self, call: Call, who: Who, request: RequestBuilder, on_sent: impl FnOnce()) -> Result<Incoming, Miss> {
+        let pass = self.gate.enter(call, who).await.map_err(Miss::Later)?;
+        on_sent();
         let started = Instant::now();
         let response = match request.send().await {
             Ok(r) => r,
             Err(e) => {
                 let (word, outcome, why) = no_file(&e);
-                self.gate.note(Call::File.path(), word, started.elapsed(), 0);
+                self.gate.note(call.path(), word, started.elapsed(), 0);
                 self.gate.report(outcome);
                 return Err(Miss::Later(why.into()));
             }
@@ -214,9 +246,9 @@ impl Api {
         let status = response.status().as_u16();
         let packed = response.headers().get("content-encoding").is_some_and(|v| v != "identity");
         if status == 200 && !packed {
-            return Ok(Incoming { response, gate: self.gate.clone(), _pass: pass, started, received: 0, result: "" });
+            return Ok(Incoming { response, gate: self.gate.clone(), call, _pass: pass, started, received: 0, result: "" });
         }
-        self.gate.note(Call::File.path(), &status.to_string(), started.elapsed(), 0);
+        self.gate.note(call.path(), &status.to_string(), started.elapsed(), 0);
         if status == 429 {
             let asked = response.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
             self.gate.report(Outcome::TooMany(asked.map(Duration::from_secs)));
@@ -374,6 +406,7 @@ impl Api {
         let (su, ru) = (list(&subs, "update"), list(&rooms, "update"));
         let newest = |l: &[Value]| l.iter().filter_map(|v| time(&v["_updatedAt"])).max().unwrap_or(0);
         Ok(Lists {
+            avatars: ru.iter().filter_map(crate::avatars::of_room).collect(),
             removed: list(&subs, "remove").iter().filter_map(|v| v["rid"].as_str().map(str::to_owned)).collect(),
             // A minute of overlap covers writes that were in progress.
             cursor: newest(&su).max(newest(&ru)).saturating_sub(60_000).max(cursor.unwrap_or(0)),
@@ -382,11 +415,11 @@ impl Api {
         })
     }
 
-    /// Everyone who is not offline.
-    pub async fn presence(&self, s: &Session) -> Result<Vec<(Person, Status)>, Error> {
+    /// Everyone who is not offline, with the etag of their photo if they have one.
+    pub async fn presence(&self, s: &Session) -> Result<Vec<(Person, Status, Option<String>)>, Error> {
         let r = self.send(&s.server, Some(s), Call::Presence, Who::User, &[], None, || ()).await?;
         Ok(r["users"].as_array().into_iter().flatten()
-            .filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str()?)))).collect())
+            .filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str()?), u["avatarETag"].as_str().map(str::to_owned)))).collect())
     }
 
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.

@@ -10,6 +10,9 @@ pub(super) fn keys() -> [KeyBinding; 1] {
 
 pub(super) const WIDTH: f32 = 300.;
 
+/// What the parts of a chat's line know it by, to see the mouse over it.
+pub(super) const LINE: &str = "chat-line";
+
 const UNREAD_FIRST: &str = "unread_first";
 const BY_TYPE: &str = "group_by_type";
 
@@ -44,6 +47,26 @@ pub(super) fn groups(rooms: &[Room], by_type: bool, unread_first: bool) -> Vec<(
 }
 
 impl ChatWindow {
+    /// The end of a chat's line: how much is new, and while the mouse is there, a button for the menu of a right click, so
+    /// that people find it. Its room is kept, so that nothing moves when it appears.
+    pub(super) fn line_end(&self, r: &Room, news: Option<AnyElement>, cx: &mut Context<Self>) -> Div {
+        let open = self.menu.is_some() && self.menu_chat.as_ref() == Some(&r.rid);
+        let rid = r.rid.clone();
+        let more = Button::new(SharedString::from(format!("more-{}", r.name))).ghost().xsmall().icon(IconName::Ellipsis)
+            .accessibility_label(format!("More options for {}", r.display))
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.chat_menu(&rid, e.position(), window, cx);
+            }));
+        h_flex().relative().flex_none().h_full().min_w(unit(22.)).justify_end()
+            .child(div().map(|d| if open { d.invisible() } else { d.group_hover(LINE, |d| d.invisible()) }).children(news))
+            .child(h_flex().absolute().top_0().bottom_0().right_0()
+                .when(!open, |d| d.invisible().group_hover(LINE, |d| d.visible()))
+                // Or a press on it could start dragging the chat.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(more))
+    }
+
     pub(super) fn list_shown(&self) -> bool {
         // The question before logging out is asked there too.
         !self.list_hidden || self.leaving

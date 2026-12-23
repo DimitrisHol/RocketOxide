@@ -62,9 +62,9 @@ Move the mouse over a message to react, answer in a thread, quote, edit, delete,
 
 Channels, groups and teams show their announcement under the top bar and their topic beside the name. Right-click the chat to change them, or someone in the members list to change their roles, if the server lets you.
 
-Right-click a chat to mute it, or to choose what you are told about: every message, only mentions or nothing, separately for this PC, your phone and email. The settings have the same for all chats, and a list of words to be told about, which are marked in messages. The server keeps all of this, so it counts on your phone too.
+Right-click a chat, or click the three dots that appear on it, to mute it, or to choose what you are told about: every message, only mentions or nothing, separately for this PC, your phone and email. The settings have the same for all chats, and a list of words to be told about, which are marked in messages. The server keeps all of this, so it counts on your phone too.
 
-The button beside the search puts unread chats at the top, or shows all chats in one list, newest first. **Ctrl+,** or the wheel beside your name opens the settings: how pop-ups look, with a button to try them. A hidden chat comes back with its next message, or when you search for it and open it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
+The button beside the search puts unread chats at the top, or shows all chats in one list, newest first. **Ctrl+,** or the wheel beside your name opens the settings: what you are told about, how pop-ups look, with a button to try them, and fonts to try. Pick several designs for pop-ups and they take turns. A hidden chat comes back with its next message, or when you search for it and open it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
 
 ## Test server
 

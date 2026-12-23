@@ -4,6 +4,7 @@ use crate::looks;
 use crate::settings::Settings;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,13 +23,55 @@ const STEP: Duration = Duration::from_millis(250);
 /// A longer text reaches the drawing, which is weaker then.
 const SHORT: usize = 34;
 
-pub fn chosen(cx: &App) -> &'static str {
-    let key = Settings::get(DESIGN, cx);
-    DESIGNS.iter().find(|(k, _)| Some(*k) == key).unwrap_or(&DESIGNS[0]).0
+/// Those the user picked, which take turns. Never none.
+pub fn picked(cx: &App) -> Vec<&'static str> {
+    named(Settings::get(DESIGN, cx))
 }
 
-pub fn choose(key: &str, cx: &mut App) {
-    Settings::set(DESIGN, key, cx);
+/// Those of a list with commas, in the order above. An earlier version kept just one, which reads the same.
+fn named(saved: Option<&str>) -> Vec<&'static str> {
+    let all: Vec<_> = DESIGNS.iter().map(|d| d.0).filter(|key| saved.is_some_and(|s| s.split(',').any(|part| part.trim() == *key))).collect();
+    if all.is_empty() { vec![DESIGNS[0].0] } else { all }
+}
+
+/// Picks one, or lets it go again. The last one stays.
+pub fn toggle(key: &'static str, cx: &mut App) {
+    Settings::set(DESIGN, &toggled(&picked(cx), key).join(","), cx);
+}
+
+fn toggled(picked: &[&'static str], key: &'static str) -> Vec<&'static str> {
+    let mut all = picked.to_vec();
+    match all.iter().position(|k| *k == key) {
+        Some(at) if all.len() > 1 => drop(all.remove(at)),
+        Some(_) => {}
+        None => all.push(key),
+    }
+    named(Some(&all.join(",")))
+}
+
+/// The design of the pop-up that was last made.
+#[derive(Default)]
+struct Last(&'static str);
+
+impl Global for Last {}
+
+/// The design for the next pop-up: any of the picked ones but the last. One to try takes them in order, so that all are seen.
+pub fn next(to_try: bool, cx: &mut App) -> &'static str {
+    let (picked, last) = (picked(cx), cx.default_global::<Last>().0);
+    let design = if to_try { after(&picked, last) } else { other(&picked, last, RandomState::new().hash_one(0)) };
+    cx.default_global::<Last>().0 = design;
+    design
+}
+
+fn after(picked: &[&'static str], last: &str) -> &'static str {
+    let at = DESIGNS.iter().position(|d| d.0 == last);
+    let later = |key: &&&str| DESIGNS.iter().position(|d| d.0 == **key) > at;
+    picked.iter().find(later).copied().unwrap_or(picked[0])
+}
+
+fn other(picked: &[&'static str], last: &str, roll: u64) -> &'static str {
+    let rest: Vec<_> = picked.iter().copied().filter(|k| *k != last || picked.len() == 1).collect();
+    rest[(roll % rest.len() as u64) as usize]
 }
 
 /// How one looks. 1 is the size it has on screen. The picture gets a square of 56.
@@ -173,5 +216,42 @@ pub fn closed(id: WindowId, cx: &mut App) {
         if place.as_ref().is_some_and(|p| p.window.is_some_and(|w| w.window_id() == id)) {
             *place = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{after, named, other, toggled};
+    use core::prelude::v1::test; // not the toolkit's own #[test]
+
+    #[test]
+    fn the_picked_designs_are_read_and_changed() {
+        assert_eq!([named(None), named(Some("")), named(Some("gone"))], [["plain"], ["plain"], ["plain"]]);
+        assert_eq!(named(Some("planet")), ["planet"], "as an earlier version kept it");
+        assert_eq!(named(Some("pixels, arcs,gone")), ["arcs", "pixels"]);
+        assert_eq!(toggled(&["planet"], "arcs"), ["arcs", "planet"]);
+        assert_eq!(toggled(&["arcs", "planet"], "arcs"), ["planet"]);
+        assert_eq!(toggled(&["planet"], "planet"), ["planet"], "one stays");
+    }
+
+    #[test]
+    fn no_design_comes_twice_in_a_row() {
+        let picked = ["plain", "arcs", "planet"];
+        let mut last = "";
+        let mut seen = [0; 3];
+        for roll in 0..300u64 {
+            let next = other(&picked, last, roll.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32);
+            assert_ne!(next, last);
+            seen[picked.iter().position(|k| *k == next).unwrap()] += 1;
+            last = next;
+        }
+        assert!(seen.iter().all(|n| *n > 30), "{seen:?}");
+        assert_eq!(other(&["arcs"], "arcs", 7), "arcs");
+    }
+
+    #[test]
+    fn trying_goes_through_them_in_turn() {
+        let picked = ["arcs", "planet", "pixels"];
+        assert_eq!([after(&picked, ""), after(&picked, "arcs"), after(&picked, "flight"), after(&picked, "pixels")], ["arcs", "planet", "planet", "arcs"]);
     }
 }

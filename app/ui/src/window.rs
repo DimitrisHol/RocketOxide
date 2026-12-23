@@ -13,6 +13,7 @@ use crate::rows::{self, Act, OnAct, Place, Row};
 use crate::settings::Settings;
 use crate::taskbar;
 use crate::themes;
+use crate::titlebar;
 use crate::zoom::{self, unit};
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
@@ -114,8 +115,8 @@ const STATUSES: [(Status, &str); 4] = [(Status::Online, "Online"), (Status::Away
 pub struct Problem(pub SharedString);
 
 impl Render for Problem {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().flex().items_center().justify_center().child(self.0.clone())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        titlebar::framed(div().size_full().flex().items_center().justify_center().child(self.0.clone()), window, cx)
     }
 }
 
@@ -190,7 +191,10 @@ pub struct ChatWindow {
     list_hidden: bool,
     picker: Option<picker::Picker>,
     page: Option<options::Page>,
+    tab: options::Tab,
     menu: Option<menu::Menu>,
+    /// The chat the open menu is about.
+    menu_chat: Option<String>,
     /// The open menu was made before it was known what the user may do.
     unsure: Option<(menu::Subject, Point<Pixels>)>,
     /// What the server allows, once it was asked.
@@ -320,7 +324,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
-            picker: None, page: None, menu: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            picker: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -836,7 +840,7 @@ impl ChatWindow {
         if let Some((_, old)) = self.popped.insert(n.rid.clone(), (number, None)) {
             hide_pop_up(&n.rid, old, cx);
         }
-        let (vault, icon, svg, design) = (avatars::vault(cx), looks::drawing(cx), cx.svg_renderer(), banners::chosen(cx));
+        let (vault, icon, svg, design) = (avatars::vault(cx), looks::drawing(cx), cx.svg_renderer(), banners::next(n.rid == popups::TEST, cx));
         let (from, clicks) = (n.from.clone(), self.pop_up_clicks.clone());
         cx.spawn(async move |this, cx| {
             let made = cx.background_executor().spawn(async move { pop_up_picture(number, &from?, &vault?, &icon?, &svg) }).await;
@@ -929,19 +933,20 @@ impl ChatWindow {
 
     /// A chat in the list, or on the page that shows while none is open.
     fn chat_row(&self, r: &Room, home: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme();
         let (shown, unread) = (self.pane_with(&r.rid), r.stands_out());
         let selected = if home { self.home_at.as_ref() == Some(&r.rid) } else { shown == Some(self.at) };
         let rid = r.rid.clone();
+        // A muted chat says it quietly.
+        let news = news(r.is_new(), r.count(), r.mentions > 0, cx).map(|n| div().flex_none().when(r.alerts.muted && r.mentions == 0, |d| d.opacity(0.45)).child(n).into_any_element());
+        let t = cx.theme();
         let row = h_flex().id(SharedString::from(format!("{}-{}", if home { "home" } else { "chat" }, r.name))).role(Role::Button).aria_label(r.display.clone())
             .h(unit(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| this.click_chat(rid.clone(), e.modifiers(), window, cx)))
             .child(self.dot(r, cx))
-            .child(div().flex_1().min_w_0().truncate().map(|d| if unread { d.font_semibold() } else { d.opacity(READ) }).child(r.display.clone()));
-        // A muted chat says it quietly.
-        let row = row.when(r.alerts.muted, |d| d.child(div().id("muted").aria_label("Muted").flex_none().child(icon("bell-off").size(unit(13.)).text_color(t.muted_foreground)).test_support()))
-            .children(news(r.is_new(), r.count(), r.mentions > 0, cx).map(|n| div().flex_none().when(r.alerts.muted && r.mentions == 0, |d| d.opacity(0.45)).child(n)));
+            .child(div().flex_1().min_w_0().truncate().map(|d| if unread { d.font_semibold() } else { d.opacity(READ) }).child(r.display.clone()))
+            .when(r.alerts.muted, |d| d.child(div().id("muted").aria_label("Muted").flex_none().child(icon("bell-off").size(unit(13.)).text_color(t.muted_foreground)).test_support()))
+            .map(|d| if home { d.children(news) } else { d.group(list::LINE).child(self.line_end(r, news, cx)) });
         let rid = r.rid.clone();
         let row = self.draggable(row, r).on_drop(cx.listener({
             let rid = rid.clone();
@@ -1069,6 +1074,14 @@ impl ChatWindow {
 
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.draw_page(window, cx);
+        titlebar::framed(page, window, cx)
+    }
+}
+
+impl ChatWindow {
+    /// Everything under the title bar.
+    fn draw_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let drawing = Instant::now();
         if self.session.is_none() {
             return self.draw_login(cx);

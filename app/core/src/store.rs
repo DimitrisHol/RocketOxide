@@ -432,10 +432,12 @@ fn outgoing(r: &Row) -> Result<Outgoing> {
 fn put(db: &Connection, m: &Message) -> Result<()> {
     // Our own message came back, so it was sent. Its id is the one we gave it.
     db.prepare_cached("DELETE FROM outbox WHERE id = ?")?.execute([&m.id])?;
-    let old: Option<(i64, i64)> = db.prepare_cached("SELECT n, updated_at FROM message WHERE id = ?")?
-        .query_row([&m.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-    if let Some((n, updated_at)) = old {
-        if updated_at >= m.updated_at {
+    let old: Option<(i64, i64, Option<String>)> = db.prepare_cached("SELECT n, updated_at, extra FROM message WHERE id = ?")?
+        .query_row([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    if let Some((n, updated_at, extra)) = old {
+        // In direct chats the server first answers without the quote, and then sends the same version again with it.
+        let quote_came = || !m.extra.cards.is_empty() && extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default().cards.is_empty();
+        if updated_at > m.updated_at || updated_at == m.updated_at && !quote_came() {
             return Ok(()); // already have this version or a newer one
         }
         delete_row(db, n)?;
@@ -635,6 +637,22 @@ mod tests {
         s.set_outgoing("y", Some("no answer")).unwrap();
         s.save_page("r", &[msg("x", 50, "x"), msg("y", 60, "y")], None, 100).unwrap();
         assert_eq!(s.outbox("r").unwrap(), []);
+    }
+
+    #[test]
+    fn a_quote_that_comes_after_the_message_is_kept() {
+        let mut s = Store::in_memory().unwrap();
+        s.save_subscriptions(&[sub("r")]).unwrap();
+        let bare = msg("a", 5, "[ ](http://x/direct/r?msg=q)\nI agree");
+        let mut full = msg("a", 5, "I agree");
+        full.extra.cards = vec![crate::model::Card { quoted: Some("q".into()), author: "bo".into(), text: "Shall we?".into(), ..Default::default() }];
+        for order in [[&bare, &full], [&full, &bare]] {
+            s.delete_message("a").unwrap();
+            for m in order {
+                s.save_live(m, true).unwrap();
+            }
+            assert_eq!(s.message("a").unwrap().unwrap(), full);
+        }
     }
 
     #[test]

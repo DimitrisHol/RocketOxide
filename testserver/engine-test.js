@@ -136,6 +136,9 @@ const threads = async (bot, me, admin) => {
       s.check('someone new is not known here', !(await s.ask('people xanth', 'known')).list.includes(stranger)); s.send('find-people xanth'); await s.wait('people');
       s.check('but found on the server', (await s.ask('people xanth', 'known')).list.includes(stranger)); s.send('direct ' + stranger); const chat = await s.wait('direct');
       s.check('and a direct chat with them can be started', chat && await until(async () => { const m = await s.ask('marks ' + stranger, 'marks').catch(() => null); return m; }));
+      // In direct chats the server's answer comes without the quote, and the quote a moment later.
+      s.send('say ' + stranger + ' my own words'); const said = async body => { const l = await s.ask('last ' + stranger, 'last'); return l.ids?.[l.bodies.indexOf(body)]; }, own = await until(() => said('my own words'));
+      s.send(`quote ${stranger} ${own} and more of them`); const more = await until(() => said('and more of them')); s.check('a quote of my own message shows in a direct chat', more && (await local(more)).extra?.cards?.[0]?.quoted === own);
       t = Date.now(); s.send('direct nobody-at-all' + Date.now()); const none = await refused(t); s.check('a chat with nobody is refused', none, none?.why);
     } finally { await api(admin, 'users.delete', { userId: user._id }); }
 

@@ -167,6 +167,8 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                 let (act, id) = (tools.act.clone(), id.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| act(what(id.clone()), window, cx)
             };
+            // Beside the time, or beside the text of a message that shows no time.
+            let edited = || content.edited.then(|| div().id("edited").flex_none().text_xs().text_color(muted).child("(Edited)").test_support());
             let line = h_flex().id(id.clone()).test_support().group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
                 .when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
                 .child(if *first {
@@ -175,13 +177,13 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                     side.pt(unit(3.)).text_right().text_size(unit(10.)).text_color(muted).invisible().group_hover("message", |d| d.visible()).child(time.clone())
                 })
                 .child(v_flex().flex_1().min_w_0()
-                    .when(*first, |d| d.child(h_flex().gap_2().child(div().font_semibold().text_sm().child(sender.clone())).child(div().text_xs().text_color(muted).child(time.clone()))))
-                    .child(content::draw(content, tools, cx).when(*sending != Sending::Done, |d| d.text_color(muted)))
+                    .when(*first, |d| d.child(h_flex().gap_2().child(div().font_semibold().text_sm().child(sender.clone())).child(div().text_xs().text_color(muted).child(time.clone())).children(edited())))
+                    .child(h_flex().items_start().gap_2().child(content::draw(content, tools, cx).min_w_0().when(*first || !content.edited, |d| d.flex_1()).when(*sending != Sending::Done, |d| d.text_color(muted)))
+                        .children(edited().filter(|_| !*first).map(|d| d.pt(unit(3.)))))
                     .when_some(match sending { Sending::Failed(why) => Some(why.clone()), _ => None }, |d, why| d.child(
                         h_flex().gap_2().text_xs().text_color(t.danger).child(why)
                             .child(Button::new("retry").xsmall().label("Try again").on_click(on(Act::Retry)))
                             .child(Button::new("discard").ghost().xsmall().label("Delete").on_click(on(Act::Discard)))))
-                    .when(content.edited, |d| d.child(div().text_xs().text_color(muted).child("edited")))
                     .children(content::reactions(id, content, tools, cx)).children((tools.place == Place::Chat).then(|| content::replies(id, content, tools, cx)).flatten()))
                 .child(h_flex().absolute().top_0().right_4().rounded_md().border_1().border_color(t.border).bg(t.background).invisible().group_hover("message", |d| d.visible())
                     .when(*sending == Sending::Done, |d| d.child(tool("react", icon("smile-plus"), "Add a reaction").on_click(on(Act::Pick))).when(tools.place == Place::Chat, |d| d.child(tool("answer", icon("message-square-text"), "Reply in a thread").on_click(on(Act::Thread))))

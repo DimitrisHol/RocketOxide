@@ -78,24 +78,6 @@ fn word_at(text: &str, cursor: usize, sign: char, fits: fn(char) -> bool) -> Opt
     (letters && starts).then_some(at..cursor)
 }
 
-/// Replaces the people in the search results, just before the messages. Returns where the chosen line is now,
-/// because the user may be on the way down the list with the arrow keys.
-fn put_in(found: &mut Vec<Found>, new: Vec<Found>, chosen: usize) -> usize {
-    let title = |f: &Found| matches!(f, Found::Title(_));
-    let end = found.iter().rposition(title).unwrap_or(0);
-    let start = match found.iter().filter(|f| matches!(f, Found::Person(_))).count() { 0 => end, n => end - n - 1 };
-    let name = match found.get(chosen) { Some(Found::Person(p)) => Some(p.username.clone()), _ => None };
-    let added = new.len();
-    found.splice(start..end, new);
-    let now = match name {
-        Some(name) => found.iter().position(|f| matches!(f, Found::Person(p) if p.username == name)).unwrap_or(start),
-        None if chosen >= end => chosen - (end - start) + added,
-        None => chosen,
-    };
-    // A title can't be chosen.
-    if found.get(now).is_some_and(|f| !title(f)) { now } else { found.iter().position(|f| !title(f)).unwrap_or(0) }
-}
-
 impl ChatWindow {
     fn text_box(&self, i: usize, place: Place) -> Option<Entity<TextareaState>> {
         match place {
@@ -268,19 +250,7 @@ impl ChatWindow {
             let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.id() == p.id()));
             (n.found, n.chosen) = (found, kept.unwrap_or(0));
         }
-        let new = self.strangers(&self.search.read(cx).value());
-        if let Some(found) = &mut self.found {
-            self.chosen = put_in(found, new, self.chosen);
-        }
-    }
-
-    /// The part of the search results with people the user has no direct chat with yet.
-    pub(super) fn strangers(&self, typed: &str) -> Vec<Found> {
-        let mut people = self.known(typed, 20);
-        people.retain(|p| !self.rooms.iter().chain(&self.hidden).any(|r| r.kind == RoomKind::Direct && r.name == p.username));
-        people.truncate(5);
-        let title = (!people.is_empty()).then(|| Found::Title("Start a new chat".into()));
-        title.into_iter().chain(people.into_iter().map(Found::Person)).collect()
+        self.more_strangers(cx);
     }
 
     fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,20 +354,6 @@ impl ChatWindow {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
-
-    #[test]
-    fn people_found_later_do_not_move_the_choice() {
-        let title = |t: &'static str| Found::Title(t.into());
-        let people = |names: &[&str]| -> Vec<Found> { std::iter::once(title("new")).chain(names.iter().map(|n| Found::Person(Person { username: (*n).into(), name: (*n).into(), uid: String::new() }))).collect() };
-        let hit = || Found::Message { hit: Box::new(Hit { message: Message::default(), room: String::new(), kind: RoomKind::Channel }), line: "".into(), marks: vec![], about: "".into(), time: "".into() };
-        let mut found = vec![title("messages"), hit(), hit()];
-        assert_eq!(put_in(&mut found, people(&["ann", "bo"]), 2), 5, "still the second message");
-        assert_eq!(put_in(&mut found, people(&["bo"]), 2), 1, "still bo");
-        assert_eq!((found.len(), put_in(&mut found, vec![], 3)), (5, 1), "still the first message, and nobody left");
-        assert_eq!(found.len(), 3);
-        let mut nothing = vec![title("no messages")];
-        assert_eq!((put_in(&mut nothing, people(&["ann"]), 0), nothing.len()), (1, 3), "the first person, when nothing was chosen");
-    }
 
     #[test]
     fn up_and_down_go_through_ones_own_messages() {

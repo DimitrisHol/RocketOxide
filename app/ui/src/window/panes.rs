@@ -224,17 +224,9 @@ impl ChatWindow {
         if self.is_split() && !has(self.here(), cx) && let Some(i) = self.panes.iter().position(|p| has(p, cx)) {
             self.at = i;
         }
-        let (was, empty) = (self.searching, self.search.read(cx).value().is_empty());
-        self.searching = self.search.focus_handle(cx).is_focused(window);
-        if self.searching && !was && empty && self.found.is_none() {
-            self.show_recent(cx);
-        }
-        // Back in a chat with nothing typed, the chat list is of more use than the chats of late.
-        if empty && has(self.here(), cx) {
-            self.found = None;
-        }
-        if self.found.is_none() && has(self.here(), cx) {
-            self.peek = false;
+        // A click or a shortcut took the keyboard elsewhere.
+        if self.searching && (self.focus.is_focused(window) || self.panes.iter().any(|p| has(p, cx))) {
+            self.searching = false;
         }
         self.narrow = self.is_split() && f32::from(window.viewport_size().width) < self.list_width(window) + self.panes.len() as f32 * NARROWEST * zoom::scale(window);
     }
@@ -353,7 +345,9 @@ impl ChatWindow {
                 });
             }
         }
-        self.peek &= self.found.is_some();
+        if hit.is_none() {
+            self.forget_search(window, cx);
+        }
         self.remove_pop_up(&rid, cx);
         self.focus_chat(window, cx);
         self.timing = Some(Timing { what: if hit.is_some() { "open-result" } else { "open-chat" }, started, database, work: started.elapsed() });

@@ -1,6 +1,7 @@
 //! What the list of actions asks the window to do.
 
 use super::*;
+use crate::themes::PickTheme;
 use crate::zoom::{Bigger, NormalSize, Smaller};
 use crate::actions::{EditLast, FavouriteChat, HideChat, LogOut, SendFile, ShowActions, WriteMessage};
 
@@ -9,7 +10,12 @@ impl ChatWindow {
         root.on_action(cx.listener(|this, _: &ShowActions, window, cx| {
                 // The theme list goes first: it closes when the keyboard leaves it, so nothing could give it back.
                 this.themes.update(cx, |t, cx| t.cancel(window, cx));
+                this.make_way(window, cx);
                 this.actions.update(cx, |a, cx| a.toggle(this.read_only, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PickTheme, window, cx| {
+                this.make_way(window, cx);
+                cx.propagate(); // the theme list opens itself
             }))
             .on_action(cx.listener(|this, _: &EditLast, window, cx| {
                 let place = this.writing_place(window, cx);
@@ -19,7 +25,7 @@ impl ChatWindow {
             }))
             .on_action(cx.listener(|this, _: &WriteMessage, window, cx| this.focus_place(this.writing_place(window, cx), window, cx)))
             .on_action(cx.listener(|this, _: &SendFile, window, cx| this.choose_files(this.writing_place(window, cx), window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleList, window, cx| this.toggle_list(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleList, _, cx| this.toggle_list(cx)))
             .on_action(cx.listener(|this, _: &Split, window, cx| this.split(window, cx)))
             .on_action(cx.listener(|this, _: &ClosePane, _, cx| this.close_pane(this.at, cx)))
             .on_action(cx.listener(|this, _: &LeftPane, window, cx| this.step_pane(-1, window, cx)))
@@ -32,6 +38,13 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(Some(-1), cx)))
             .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(|this, _: &LogOut, window, cx| this.log_out(window, cx)))
+    }
+
+    /// Only one of the lists over the window is open at a time.
+    fn make_way(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.searching {
+            self.end_search(window, cx);
+        }
     }
 
     /// The message box that has the keyboard, or else the one of the chat.

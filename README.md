@@ -30,7 +30,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 
 | Keys | What they do |
 |---|---|
-| Ctrl+K | Search chats, people and messages. Before you type, it offers the chats you talked in last |
+| Ctrl+K | Search chats, people and messages, in a box over the window. Before you type, it offers the chats you talked in last. After you open a message, it still has the results |
 | Ctrl+F | Search in the open chat. Up and Down go to newer and older messages |
 | Up, Down, Enter | Pick a search result and open it |
 | Esc | Close a search, a thread, a picture or a list, or stop quoting or editing |
@@ -53,7 +53,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 
 The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read. Most icons come with the toolkit, and the others are from [Lucide](https://lucide.dev), under its [licence](app/ui/icons/LICENSE).
 
-Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. Move it over a chat in the list to hide that chat, or right-click for more. A hidden chat comes back with its next message, or when you search for it and open it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
+Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. Right-click a chat in the list to hide it, and for more. A hidden chat comes back with its next message, or when you search for it and open it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
 
 ## Test server
 

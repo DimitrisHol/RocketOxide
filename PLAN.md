@@ -48,12 +48,12 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 14. **Search in one chat** with Ctrl+F. It looks at the stored messages, and says how far back they go.
 15. **All actions and shortcuts** in one list with Ctrl+Shift+P. It finds them by name or by shortcut. A test fails if a shortcut is missing there.
 16. **Two chats side by side,** each with its own message box, thread and search. The keys go to the side with the line on top. Both count as read while they are in view. Below 900 pixels only that side shows. The code allows for more than two.
-17. **Hiding the chat list** with Ctrl+B. Ctrl+K brings it back until the search is over. While it is hidden, a line above the chat says when the app is offline.
+17. **Hiding the chat list** with Ctrl+B. The next start shows it again. While it is hidden, a line above the chat says when the app is offline.
 18. **Teams, Channels and Direct messages** as in the official client, each with the newest chats first. A click on a heading folds it, and it stays that way. Unread chats keep their place. Small icons tell teams, channels and private groups apart.
 19. **Your own photo, name and status** at the bottom of the chat list. A click there sets Online, Away, Busy or Offline, and a change made in another client shows too.
 20. **The app's icon.** Four to choose from, under the list of themes. The window and the taskbar change at once. The exe file always shows the first.
 21. **Favourites,** in a group of their own above the teams. A right click on a chat adds it, or the star above its messages. They are kept on the server, so other clients show the same ones.
-22. **Recent chats** under an empty search: where you wrote last, or where someone wrote to you alone. Up, Down and Enter pick one.
+22. **The search** in a box over the window: chats and people in one list, then messages. **Recent chats** show before anything is typed: where you wrote last, or where someone wrote to you alone. Up, Down and Enter pick one.
 23. **A home page** while no chat is open, with favourites, unread and recent chats, each chat once. The arrow keys and Enter work there, and typing starts a search.
 24. **A right click on a message** quotes it as other clients do, puts its text in the message box as a `> "quote"`, or adds a reaction. Reactions have a + beside them for another one.
 25. **Text size** with Ctrl and + or -, in ten steps, and Ctrl+0 for normal. The rest of the window grows with it, and it stays that way.

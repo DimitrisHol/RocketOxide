@@ -23,9 +23,9 @@ impl ChatWindow {
     pub(super) fn show_recent(&mut self, cx: &mut Context<Self>) {
         self.search_serial.fetch_add(1, Ordering::Relaxed); // what was typed before is no longer wanted
         // One that is open already is not worth a line.
-        let chats: Vec<Found> = self.recent().into_iter().filter(|r| self.pane_with(&r.rid).is_none()).take(RECENT).cloned().map(Found::Chat).collect();
-        self.found = (!chats.is_empty()).then(|| std::iter::once(Found::Title("Recent chats".into())).chain(chats).collect());
-        self.chosen = 1;
+        let chats: Vec<search::Found> = self.recent().into_iter().filter(|r| self.pane_with(&r.rid).is_none()).take(RECENT).cloned().map(search::Found::Chat).collect();
+        self.found = (!chats.is_empty()).then(|| chats);
+        self.chosen = 0;
         self.found_scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
     }

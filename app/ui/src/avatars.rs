@@ -109,23 +109,29 @@ pub fn person(username: &str, name: &str, side: f32, cx: &App) -> AnyElement {
 pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
     let t = cx.theme();
     let picture = match (room.kind, room.several()) {
-        (RoomKind::Direct, None) => person(&room.name, &room.display, 20., cx),
+        (RoomKind::Direct, None) => return direct(&room.name, &room.display, status, cx),
         (_, Some(people)) => tile(&room.name, people.to_string(), 20.).size(unit(20.)).flex_none().rounded_md().flex().items_center().justify_center().into_any_element(),
         _ => {
             let letter = room.display.chars().find(|c| c.is_alphanumeric()).map_or("#".to_owned(), |c| c.to_uppercase().collect());
             draw(Avatar::Room(room.rid.clone()), 20., tile(&room.display, letter, 20.), cx)
         }
     };
-    let sign = match (room.kind, room.several()) {
-        (RoomKind::Direct, None) => dot(status, cx).into_any_element(),
-        (kind, several) => icon(match (kind, room.team) {
-            _ if several.is_some() => "message-circle",
-            (RoomKind::Group, true) => "users-lock",
-            (_, true) => "users",
-            (RoomKind::Group, false) => "hash-lock",
-            _ => "hash",
-        }).size(unit(16.)).text_color(t.muted_foreground).into_any_element(),
-    };
+    let sign = icon(match (room.kind, room.team) {
+        _ if room.several().is_some() => "message-circle",
+        (RoomKind::Group, true) => "users-lock",
+        (_, true) => "users",
+        (RoomKind::Group, false) => "hash-lock",
+        _ => "hash",
+    }).size(unit(16.)).text_color(t.muted_foreground);
+    with_sign(picture, sign)
+}
+
+/// The same for a chat with one person, whether there is one already or not.
+pub fn direct(username: &str, name: &str, status: Status, cx: &App) -> AnyElement {
+    with_sign(person(username, name, 20., cx), dot(status, cx))
+}
+
+fn with_sign(picture: AnyElement, sign: impl IntoElement) -> AnyElement {
     div().flex_none().flex().items_center().gap_1p5().child(picture)
         .child(div().size(unit(16.)).flex_none().flex().items_center().justify_center().child(sign)).into_any_element()
 }

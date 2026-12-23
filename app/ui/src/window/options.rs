@@ -1,4 +1,4 @@
-//! The settings page: how pop-ups look, with a button to try them, and how the chat list is arranged.
+//! The settings page: how pop-ups look, with a button to try them, how the chat list is arranged, and the font.
 
 use super::*;
 use crate::{banners, fonts};
@@ -65,17 +65,23 @@ impl ChatWindow {
         let t = cx.theme();
         let (muted, border) = (t.muted_foreground, t.border);
         let title = |text: &'static str| div().text_xs().font_semibold().text_color(muted).child(text);
-        let ((username, name), text, now) = (self.myself(), self.example(cx), banners::chosen(cx));
+        let ((username, name), text, picked) = (self.myself(), self.example(cx), banners::picked(cx));
+        let (tick, on_tick) = (t.primary, t.primary_foreground);
         let designs = banners::DESIGNS.map(|(key, label)| {
             let picture = div().relative().size_full()
                 .child(avatars::person(&username, &name, 56. * SMALLER, cx))
                 .child(img(looks::path(cx)).absolute().right(px(-2.)).bottom(px(-2.)).size(px(25. * SMALLER)));
-            v_flex().id(SharedString::from(format!("design-{key}"))).role(Role::RadioButton).aria_label(label).gap_1().cursor_pointer()
-                .child(div().p(px(2.)).border_2().rounded(px(6.)).border_color(if key == now { t.primary } else { t.transparent })
-                    .child(banners::card(key, name.clone().into(), text.clone(), picture, SMALLER, cx)))
-                .child(div().px_1().text_xs().text_color(if key == now { t.foreground } else { muted }).child(label))
+            let on = picked.contains(&key);
+            let mark = div().absolute().top(px(8.)).right(px(8.)).size(px(18.)).rounded_full().flex().items_center().justify_center()
+                .bg(tick).child(Icon::new(IconName::Check).size(px(12.)).text_color(on_tick));
+            v_flex().id(SharedString::from(format!("design-{key}"))).role(Role::CheckBox).aria_label(label)
+                .aria_toggled(if on { Toggled::True } else { Toggled::False }).gap_1().cursor_pointer()
+                .child(div().relative().p(px(2.)).border_2().rounded(px(6.)).border_color(if on { t.primary } else { t.transparent })
+                    .child(banners::card(key, name.clone().into(), text.clone(), picture, SMALLER, cx))
+                    .children(on.then_some(mark)))
+                .child(div().px_1().text_xs().text_color(if on { t.foreground } else { muted }).child(label))
                 .on_click(cx.listener(move |_, _, _, cx| {
-                    banners::choose(key, cx);
+                    banners::toggle(key, cx);
                     cx.notify();
                 })).test_support()
         });
@@ -90,6 +96,7 @@ impl ChatWindow {
                 .child(h_flex().gap_2()
                     .child(div().flex_1().min_w_0().child(Input::new(&page.text).small().aria_label("Message to test with")))
                     .child(Button::new("test-pop-up").small().primary().label("Test").on_click(cx.listener(|this, _, _, cx| this.try_pop_up(cx)))))
+                .child(div().text_xs().text_color(muted).child("Pick several and they take turns."))
                 .child(div().w(px((banners::WIDE * SMALLER + 8.) * 2. + 12.)).flex().flex_wrap().gap(px(12.)).children(designs))
                 .child(div().h(px(1.)).flex_none().bg(border))
                 .child(title("Chat list")).child(self.list_switches(cx))

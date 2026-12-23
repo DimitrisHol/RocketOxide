@@ -829,7 +829,7 @@ impl ChatWindow {
         if let Some((_, old)) = self.popped.insert(n.rid.clone(), (number, None)) {
             hide_pop_up(&n.rid, old, cx);
         }
-        let (vault, icon, svg, design) = (avatars::vault(cx), looks::drawing(cx), cx.svg_renderer(), banners::chosen(cx));
+        let (vault, icon, svg, design) = (avatars::vault(cx), looks::drawing(cx), cx.svg_renderer(), banners::next(n.rid == popups::TEST, cx));
         let (from, clicks) = (n.from.clone(), self.pop_up_clicks.clone());
         cx.spawn(async move |this, cx| {
             let made = cx.background_executor().spawn(async move { pop_up_picture(number, &from?, &vault?, &icon?, &svg) }).await;

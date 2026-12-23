@@ -219,6 +219,13 @@ impl ChatWindow {
                 this.open_chosen(e.modifiers().control, window, cx);
             }));
         let name = |name: &str| div().flex_1().min_w_0().truncate().child(name.to_owned());
+        let label = match f {
+            Found::Person(p) => p.name.clone(),
+            Found::Chat(r) => r.display.clone(),
+            Found::Message { line, about, .. } => format!("{about}: {line}"),
+            Found::Title(title) => title.to_string(),
+        };
+        let row = row.role(Role::Button).aria_label(label);
         let row = match f {
             Found::Person(p) => row.child(avatars::direct(&p.username, &p.name, self.statuses.get(&p.uid).copied().unwrap_or_default(), cx)).child(name(&p.name)),
             Found::Chat(r) => row.child(self.dot(r, cx)).child(name(&r.display)).when(r.count() > 0, |d| d.child(count(r.count(), r.mentions > 0, cx))),

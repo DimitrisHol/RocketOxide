@@ -62,6 +62,9 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 28. **Highlighted words,** in the settings page: the user is told when someone writes one, and they are marked in messages. Whole words only, in small or capital letters, by the same rule as the server's.
 29. **The app's own title bar** in the colours of the theme. Windows still does the moving, snapping and resizing. **Three dots** appear on a chat in the list under the mouse, and open the menu of a right click.
 30. **Settings** in three parts: notifications, pop-ups and look. Several designs for pop-ups can be picked, and they take turns. The fonts there are only to try: once one is chosen, it becomes the font of the app, and the choice goes away.
+31. **Previews of links and GIFs,** below the message, for what the server has found out about a link. A switch in the settings turns them off.
+32. **Forwarding** a message to other chats, with a comment. As in the official client, everyone there sees its text and the thumbnails of its pictures, also people who can't open the chat it came from.
+33. **Downloading a file again:** once it is on the PC, the file can be opened, shown in its folder, or downloaded once more.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.
 
@@ -70,13 +73,16 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - **One live connection for everything.** The server sends the complete text of each new message in any of your chats over one subscription. The open chats and the background chats work the same way. For the chats on screen the app also listens for deletions and for who is typing, once they have been open for 2 seconds.
 - **Every message goes into SQLite first.** If that chat is open, it is also drawn on screen.
 - **Opening a chat** reads from SQLite. The server is asked only if something is missing.
+- **Starting:** the stored chats show at once. The app asks for the chat list and the open chats while it is still connecting, and only for what changed since the last time. The whole list is asked for when that was more than 20 hours ago, after an update of the app, or when a chat is gone. What arrives before the live connection is ready is shown, but asked for once more after it, so nothing falls in between.
 - **After being offline,** the app asks which chats changed and fetches only those.
+- **Drawing:** the chat list and the messages of each side are parts of their own, drawn again only when something in them changed. Typing a letter draws the message box and nothing else.
 - **Edits and deletions** that were missed: once the chat on screen has been open for 2 seconds, it is compared with the server.
 - **Fetching history marks nothing as read.** Checked on 8.5.5 for the call the app uses, `loadHistory`, which is the one the official client uses too. Only the rule above does.
 - **Sending** goes over the live connection, one message at a time, so the order holds. A message shows at once in grey, and counts as sent only when the server returns it or it comes back live.
 - **A message that fails** stays, with the reason, "Try again" and "Delete". Nothing is sent again by itself. If the connection dropped halfway, the app can't know whether it arrived. "Try again" keeps the message's id, so the server can't store it twice.
 - **Edits, reactions and deletions** show at once, and are taken back with the reason if the server refuses.
-- **Pictures** are fetched only when they are on screen for a moment, and kept on this PC. Nothing is fetched from other websites, so no link previews with pictures.
+- **Pictures** are fetched only when they are on screen for a moment, and kept on this PC.
+- **Pictures in link previews** come from other sites, over https only. A separate client fetches them. It sends nothing about the user, the login or the chat server, and refuses addresses in the local network. The other site still sees the PC's network address, so a setting turns previews off.
 - **Profile photos** are asked for only for who is on screen. The server says in the list of who is online, and in the list of chats, who has one and when it changed. Someone it says nothing about is asked for once, and "no photo" is remembered for 7 days. `/avatar` is not part of the API and takes the login as cookies, never in the address.
 - **Text that looks like a command,** such as `/invite`, is not sent, because the server would post it as plain text. Only the commands that change nothing but the text work: `/shrug`, `/tableflip`, `/unflip`, `/gimme` and `/lennyface`.
 - **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages, pictures and photos, and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
@@ -158,7 +164,20 @@ This is the app's own work, from the key press until the picture is ready to be 
 
 A sent message is confirmed about 310 ms after pressing Enter, with the delay added. It is on screen before that.
 
-Memory: 72 MB after logging in, 89 MB after opening 100 chats and scrolling far back. The official desktop app was measured at about 1,489 MB. While idle, the app uses no measurable processor time.
+Processor time for small things, before and after the window was drawn in parts (`testserver/cost.js`):
+
+| What | Before | Now |
+|---|---|---|
+| Typing a letter | 9.5 ms | 1.4 ms |
+| One step of the mouse wheel over messages | 6.4 ms | 2.5 ms |
+| One step of the mouse wheel over the chat list | 8.2 ms | 2.5 ms |
+| Opening a chat | 9.1 ms | 7.8 ms |
+
+After a start, the chat list is up to date 205 ms after the app is opened, instead of 940 ms before (test server, with the delay). A comparison with the official client is in the README.
+
+A newer drawing engine (`gpui-fast` 0.1.24) was tried and dropped: it crashed while scrolling through messages.
+
+Memory: 72 MB after logging in, 89 MB after opening 100 chats and scrolling far back. The official desktop app was measured at about 1,489 MB. While idle, the app uses about 1% of one processor core, for the blinking cursor.
 
 ## Server safety
 
@@ -170,7 +189,7 @@ Every request goes through one limiter inside the app:
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
 | Messages of a chat | At most 8 requests in 10 seconds, of the 10 the server allows each login. Others behind the same address keep their share. |
 | Pinned and starred messages | Asked for only when their list is opened: the newest 50, at most once a minute. After that they follow the live changes. |
-| What the user may do | Two requests per login, and only once it matters: when a menu, the pinned messages or the members are opened. The newer call for members with their roles is not used, because it can write on the server. |
+| What the user may do | Two requests per login, right after the chat list, so that the first menu already knows what to offer. The newer call for members with their roles is not used, because it can write on the server. |
 | Notifications and highlighted words | Read once per login and each time the settings page opens. Every change is one request, with only what was changed. |
 | Pictures and files | A lane of their own, so they never hold up a chat: 2 at a time and at most 20 a minute, of which 18 for pictures |
 | Profile photos | A lane of their own: 1 at a time, at most 60 a minute, always in the background and behind whatever the user waits for. Only for what is on screen, at most 1 MB each. Logging out deletes them. |

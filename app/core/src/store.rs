@@ -509,6 +509,17 @@ impl Store {
     }
 }
 
+impl Room {
+    /// As it stands in a link to one of its messages.
+    pub fn path(&self) -> String {
+        match self.kind {
+            RoomKind::Channel => format!("channel/{}", self.name),
+            RoomKind::Group => format!("group/{}", self.name),
+            RoomKind::Direct => format!("direct/{}", self.rid),
+        }
+    }
+}
+
 fn room(r: &Row) -> Result<Room> {
     let coverage = match (r.get::<_, Option<i64>>(9)?, r.get::<_, Option<i64>>(10)?) {
         (Some(from), Some(to)) => Some(Coverage { from, to, has_older: r.get(11)? }),

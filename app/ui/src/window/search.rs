@@ -52,6 +52,7 @@ impl ChatWindow {
     pub(super) fn go_to_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.searching = true;
         (self.viewing, self.picker, self.deleting, self.menu) = (None, None, None, None);
+        self.forwarding = None;
         self.search.update(cx, |f, cx| {
             f.focus(window, cx);
             f.select_all(window, cx);
@@ -145,6 +146,9 @@ impl ChatWindow {
     }
 
     pub(super) fn step_result(&mut self, by: isize, cx: &mut Context<Self>) {
+        if self.forwarding.is_some() {
+            return self.step_target(by, cx);
+        }
         let Some(found) = &self.found else { return };
         let mut next = self.chosen;
         while let Some(f) = next.checked_add_signed(by).and_then(|i| { next = i; found.get(i) }) {

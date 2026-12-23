@@ -9,7 +9,7 @@ use std::borrow::Cow;
 macro_rules! own {
     ($($name:literal)*) => { const OWN: &[(&str, &[u8])] = &[$((concat!("own/", $name, ".svg"), include_bytes!(concat!("../icons/", $name, ".svg")))),*]; };
 }
-own!("app/close-up-small" "app/orbit-small" "app/oxide-small" "app/pixels-12" "backdrop/arcs" "backdrop/flight" "backdrop/pixels" "backdrop/planet" "arrow-up-to-line" "bookmark" "bookmark-x" "columns-2" "corner-down-right" "crown" "flag" "hash" "hash-lock" "layers" "list-filter" "megaphone" "message-circle" "message-square-dot" "message-square-text" "paperclip" "pencil" "pin" "pin-off" "reply" "send-horizontal" "settings" "shield" "smile-plus" "square-pen" "text-quote" "trash" "users" "users-lock");
+own!("app/close-up-small" "app/orbit-small" "app/oxide-small" "app/pixels-12" "backdrop/arcs" "backdrop/flight" "backdrop/pixels" "backdrop/planet" "arrow-up-to-line" "bookmark" "bookmark-x" "columns-2" "corner-down-right" "crown" "flag" "forward" "hash" "hash-lock" "layers" "list-filter" "megaphone" "message-circle" "message-square-dot" "message-square-text" "paperclip" "pencil" "pin" "pin-off" "reply" "send-horizontal" "settings" "shield" "smile-plus" "square-pen" "text-quote" "trash" "users" "users-lock");
 
 pub fn icon(name: &str) -> Icon {
     let path = format!("own/{name}.svg");

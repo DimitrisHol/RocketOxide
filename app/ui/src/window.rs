@@ -45,6 +45,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 mod about;
 mod arts;
 mod drag;
+mod forward;
 mod home;
 mod kept;
 mod list;
@@ -81,6 +82,8 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CloseSearch, Some("Chats")),
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
         KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
+        KeyBinding::new("down", NextResult, Some("ForwardSearch > Input")),
+        KeyBinding::new("up", PreviousResult, Some("ForwardSearch > Input")),
     ];
     keys.extend(writing::keys());
     keys.extend(within::keys());
@@ -186,6 +189,7 @@ pub struct ChatWindow {
     /// The chat list was hidden by the user.
     list_hidden: bool,
     picker: Option<picker::Picker>,
+    forwarding: Option<forward::Forwarding>,
     page: Option<options::Page>,
     menu: Option<menu::Menu>,
     /// The open menu was made before it was known what the user may do.
@@ -311,7 +315,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
-            picker: None, page: None, menu: None, unsure: None, rights: None, about: None, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            picker: None, forwarding: None, page: None, menu: None, unsure: None, rights: None, about: None, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -395,6 +399,7 @@ impl ChatWindow {
                 avatars::forget(cx);
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
+                self.forwarding = None;
                 (self.menu, self.unsure, self.rights, self.about, self.leaving_role) = (None, None, None, None, None);
                 self.page = None;
                 self.attached.clear();
@@ -766,6 +771,7 @@ impl ChatWindow {
                 cx.notify();
             }
             Act::Pick(id) => self.pick(id.into(), window, cx),
+            Act::Forward(id) => self.forward(&id, window, cx),
             Act::React { id, emoji, on } => self.engine.send(Command::React { id: id.into(), emoji, on }),
             Act::View(file) => {
                 self.viewing = Some(file);
@@ -875,7 +881,7 @@ impl ChatWindow {
         if self.searching {
             return self.end_search(window, cx);
         }
-        if self.close_settings(cx) || self.viewing.take().is_some() || self.about.take().is_some() || self.leaving_role.take().is_some() {
+        if self.forwarding.take().is_some() || self.close_settings(cx) || self.viewing.take().is_some() || self.about.take().is_some() || self.leaving_role.take().is_some() {
             self.focus_chat(window, cx);
             return cx.notify();
         }
@@ -1012,7 +1018,8 @@ impl ChatWindow {
             }).ok();
         });
         let stars = self.panes[i].open.as_ref().is_some_and(|rid| self.stars(rid));
-        Tools { act, me: self.session.clone().unwrap_or_default(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place }
+        let chat = self.panes[i].open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid)).map(Room::path).unwrap_or_default();
+        Tools { act, me: self.session.clone().unwrap_or_default(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place, chat: chat.into(), forwards: !self.read_only }
     }
 
     fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1088,6 +1095,7 @@ impl Render for ChatWindow {
                 .child(h_flex().flex_1().w_full().min_h_0().items_start().children(self.draw_panes(window, cx))))
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
+            .children(self.forwarding.as_ref().map(|f| self.draw_forward(f, cx)))
             .children(self.page.as_ref().map(|p| self.draw_settings(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .children(self.about.as_ref().and_then(|a| self.draw_about(a, cx)))

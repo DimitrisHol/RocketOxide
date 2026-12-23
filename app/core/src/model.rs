@@ -333,7 +333,16 @@ pub struct Card {
     pub link: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// Where a quoted message is from, as its link says: "channel/name", "group/name" or "direct/id".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
+    /// What a quoted message had attached.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<File>,
 }
+
+/// Stands for the text of a message that the app can't decrypt.
+const ENCRYPTED: &str = "[encrypted message]";
 
 impl Message {
     pub fn parse(v: &Value) -> Option<Self> {
@@ -342,7 +351,7 @@ impl Message {
         let kind = text(v, "t");
         // We can't decrypt these yet, and what they hold instead is unreadable.
         let secret = kind.as_deref() == Some("e2e");
-        let mut body = if secret { "[encrypted message]".to_owned() } else { text(v, "msg").unwrap_or_default() };
+        let mut body = if secret { ENCRYPTED.to_owned() } else { text(v, "msg").unwrap_or_default() };
         let mut extra = Extra { replies: v["tcount"].as_i64().filter(|n| *n > 0).map(|n| (n, time(&v["tlm"]).unwrap_or(ts))), ..Extra::default() };
         for a in list(&v["attachments"]).filter(|_| !secret) {
             match File::parse(a) {
@@ -382,6 +391,11 @@ impl Message {
             updated_at: time(&v["_updatedAt"]).unwrap_or(ts),
             extra,
         })
+    }
+
+    /// Notices have nothing to pass on, and an encrypted one can't be read here.
+    pub fn can_forward(&self) -> bool {
+        self.system.is_none() && self.body != ENCRYPTED
     }
 
     /// Whether it is pinned, or with `star`, whether this user has starred it.
@@ -554,14 +568,22 @@ impl Card {
             let (title, value) = (f["title"].as_str().unwrap_or(""), f["value"].as_str().map_or_else(|| f["value"].to_string(), str::to_owned));
             add_line(&mut body, &if title.is_empty() { value } else { format!("*{title}* {value}") });
         }
-        // Files and quotes inside a quote, by name only.
-        for inner in list(&a["attachments"]).filter_map(File::parse) {
-            add_line(&mut body, &format!("[file: {}]", inner.name));
-        }
+        let files: Vec<File> = list(&a["attachments"]).filter_map(File::parse).collect();
+        let from = if quoted.is_some() { place(&link) } else { String::new() };
         let first = |keys: &[&str]| keys.iter().find_map(|k| text(a, k).filter(|s| !s.is_empty())).unwrap_or_default();
         let link = if quoted.is_some() { String::new() } else { first(&["title_link", "author_link", "image_url", "video_url", "audio_url"]) };
-        let c = Self { quoted, author: first(&["author_name"]), title: first(&["title"]), link, text: body };
+        let c = Self { quoted, author: first(&["author_name"]), title: first(&["title"]), link, text: body, from, files };
         (c != Self::default()).then_some(c)
+    }
+}
+
+/// The last two parts of the path of a link to a message.
+fn place(link: &str) -> String {
+    let path = link.split_once('?').map_or(link, |(path, _)| path);
+    let mut parts = path.rsplit('/');
+    match (parts.next(), parts.next()) {
+        (Some(name), Some(kind @ ("channel" | "group" | "direct"))) => format!("{kind}/{name}"),
+        _ => String::new(),
     }
 }
 
@@ -704,10 +726,23 @@ mod tests {
         assert_eq!((m.thread.as_deref(), m.extra.replies), (Some("t"), Some((2, 9))));
         assert_eq!(m.extra.reactions, [(":tada:".to_owned(), vec!["bo".to_owned(), "al".to_owned()])]);
         assert_eq!(m.extra.cards, [
-            Card { quoted: Some("abc".into()), author: "al".into(), text: "Shall we?\n[file: b.png]".into(), ..Card::default() },
+            Card { quoted: Some("abc".into()), author: "al".into(), text: "Shall we?".into(), from: "channel/y".into(), files: vec![File { name: "b.png".into(), path: "/file-upload/4/b.png".into(), size: None, picture: Some(Picture { path: "/file-upload/4/b.png".into(), width: 0, height: 0 }) }], ..Card::default() },
             Card { title: "Build 7".into(), link: "https://ci/7".into(), text: "failed\n*Branch* main".into(), ..Card::default() }]);
         assert!(m.extra.files.is_empty(), "pictures from elsewhere are never fetched");
         assert_eq!(m.all_text(), "hi\nBuild 7\nfailed\n*Branch* main");
+    }
+
+    #[test]
+    fn a_quote_says_which_chat_it_is_from() {
+        assert_eq!(place("https://chat.example.com/sub/group/plans?msg=abc"), "group/plans");
+        assert_eq!(place("https://chat.example.com/direct/r1?msg=abc&x=1"), "direct/r1");
+        assert_eq!(place("https://ci.example.com/build/7?msg=abc"), "");
+    }
+
+    #[test]
+    fn notices_and_encrypted_messages_are_not_passed_on() {
+        assert!(message(json!({})).can_forward());
+        assert!(!message(json!({"t":"uj"})).can_forward() && !message(json!({"t":"e2e"})).can_forward());
     }
 
     #[test]

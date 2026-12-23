@@ -1,6 +1,7 @@
 //! The chats on screen: one, or two side by side. Each has its own messages, message box, thread and search.
 
 use super::*;
+use rocketoxide_core::store::Outgoing;
 use gpui_kit::base::TextSelection;
 use rocketoxide_core::engine::Shown;
 use std::cell::Cell;
@@ -395,7 +396,16 @@ impl ChatWindow {
         let p = &self.panes[i];
         let coverage = self.store.room(rid).ok().flatten().and_then(|r| r.coverage);
         let outbox = if p.at_latest { self.store.outbox(rid).unwrap_or_default().into_iter().filter(|o| o.thread.is_none()).collect() } else { vec![] };
-        rows::build(&p.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox, Place::Chat, &|c| self.author(c))
+        rows::build(&p.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox, &self.forwarded(&outbox), Place::Chat, &|c| self.author(c))
+    }
+
+    /// The messages of other chats that unsent ones pass on.
+    fn forwarded(&self, outbox: &[Outgoing]) -> Vec<(Message, String)> {
+        outbox.iter().filter_map(|o| {
+            let m = self.store.message(o.quote.as_ref()?).ok().flatten().filter(|m| m.rid != o.rid)?;
+            let from = self.store.room(&m.rid).ok().flatten()?.path();
+            Some((m, from))
+        }).collect()
     }
 
     /// Who wrote a quoted message. The server only gives one name, which can be either.

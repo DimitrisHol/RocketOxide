@@ -64,6 +64,8 @@ pub enum Command {
     Older(String),
     /// A new message, or an answer in the thread of another one. `quote` is the id of a message in the same chat.
     Send { rid: String, body: String, thread: Option<String>, quote: Option<String> },
+    /// Passes a message on to other chats, with an optional text of one's own: a message there that quotes it.
+    Forward { rids: Vec<String>, id: String, body: String },
     /// Changes the text of one of the user's own messages.
     Edit { id: String, body: String },
     Delete(String),
@@ -314,6 +316,9 @@ struct Mark {
     what: Write,
     params: Value,
 }
+
+/// A message is forwarded to at most this many chats at once.
+pub const FORWARD_MOST: usize = 10;
 
 /// How long the server may take to answer a change.
 const ANSWER: Duration = Duration::from_secs(15);
@@ -630,12 +635,27 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Forward { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
                     self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send(), thread, quote })?;
                     self.tell(Event::Messages(rid));
+                }
+            }
+            Command::Forward { rids, id, body } => {
+                // Said at once, rather than left as a failed message in each of the chats.
+                if let Some(why) = self.cannot_send() {
+                    return self.unchanged(&format!("Not forwarded. {why}"));
+                }
+                if !self.store.message(&id)?.is_some_and(|m| m.can_forward()) {
+                    return self.unchanged("Not forwarded. That message is no longer here.");
+                }
+                for rid in rids.into_iter().take(FORWARD_MOST) {
+                    if self.store.room(&rid)?.is_some() {
+                        self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.trim_end().to_owned(), made: now_ms(), error: None, thread: None, quote: Some(id.clone()) })?;
+                        self.tell(Event::Messages(rid));
+                    }
                 }
             }
             Command::FindPeople(_) if self.trial.is_some() => {}
@@ -724,7 +744,7 @@ impl Engine {
                 }
                 if self.change(&before, |m| { m.body = body.to_owned(); m.edited = true; })? {
                     // The server builds quotes again from their links, so those have to stay.
-                    let quoted: Vec<_> = before.extra.cards.iter().filter_map(|c| c.quoted.clone()).collect();
+                    let quoted: Vec<_> = before.extra.cards.iter().filter_map(|c| Some((c.quoted.clone()?, Some(c.from.clone()).filter(|f| !f.is_empty())))).collect();
                     let msg = self.with_quotes(&before.rid, &quoted, body)?;
                     self.ask(Change::Edit { before: Box::new(before.clone()) }, Write::Edit, json!([{"_id": id, "rid": before.rid, "msg": msg}]));
                 }
@@ -936,21 +956,36 @@ impl Engine {
         self.unchanged(why)
     }
 
-    /// The text as the server wants it: first a link to every quoted message.
-    fn with_quotes(&self, rid: &str, quoted: &[String], body: &str) -> rusqlite::Result<String> {
+    /// The text as the server wants it: first a link to every quoted message, each with where it is, if that is known.
+    fn with_quotes(&self, rid: &str, quoted: &[(String, Option<String>)], body: &str) -> rusqlite::Result<String> {
         let mut text = String::new();
-        if let (Some(room), Some(s)) = (self.store.room(rid)?.filter(|_| !quoted.is_empty()), &self.session) {
+        if let Some(s) = self.session.as_ref().filter(|_| !quoted.is_empty()) {
             let site = self.rules.as_ref().map(|r| r.site.as_str()).filter(|u| !u.is_empty()).unwrap_or(&s.server);
-            let (place, name) = match room.kind {
-                RoomKind::Channel => ("channel", &room.name),
-                RoomKind::Group => ("group", &room.name),
-                RoomKind::Direct => ("direct", &room.rid),
-            };
-            for id in quoted {
-                text.push_str(&format!("[ ]({site}/{place}/{name}?msg={id})\n"));
+            for (id, from) in quoted {
+                let place = match from {
+                    Some(place) => Some(place.clone()),
+                    None => {
+                        let chat = self.store.message(id)?.map_or_else(|| rid.to_owned(), |m| m.rid);
+                        self.store.room(&chat)?.map(|r| r.path())
+                    }
+                };
+                if let Some(place) = place {
+                    text.push_str(&format!("[ ]({site}/{place}?msg={id})\n"));
+                }
             }
         }
         Ok(text + body)
+    }
+
+    /// A forwarded message that failed is in another chat than the one in view, so it has to be said.
+    fn forward_failed(&mut self, m: &Outgoing, why: &str) -> Stored {
+        let Some(quoted) = &m.quote else { return Ok(()) };
+        if self.store.message(quoted)?.is_some_and(|q| q.rid != m.rid) {
+            if let Some(room) = self.store.room(&m.rid)? {
+                self.tell(Event::Refused(format!("Not forwarded to {}. {why}", room.display)));
+            }
+        }
+        Ok(())
     }
 
     /// Marks a chat here at once, and then on the server.
@@ -986,8 +1021,15 @@ impl Engine {
                         self.store.save_live(&sent, self.current.contains(&sent.rid))?;
                         self.tell(Event::Rooms);
                     }
-                    Ok(None) => self.store.set_outgoing(&id, Some(if m.body.len() > 5000 { "The server did not accept this message. It may be too long." } else { "The server did not accept this message." }))?,
-                    Err(why) => self.store.set_outgoing(&id, Some(&why))?,
+                    Ok(None) => {
+                        let why = if m.body.len() > 5000 { "The server did not accept this message. It may be too long." } else { "The server did not accept this message." };
+                        self.store.set_outgoing(&id, Some(why))?;
+                        self.forward_failed(&m, why)?;
+                    }
+                    Err(why) => {
+                        self.store.set_outgoing(&id, Some(&why))?;
+                        self.forward_failed(&m, &why)?;
+                    }
                 }
                 self.tell(Event::Messages(m.rid));
             }
@@ -1032,6 +1074,7 @@ impl Engine {
         }
         while let Some(m) = self.store.next_outgoing()? {
             self.store.set_outgoing(&m.id, Some(why))?;
+            self.forward_failed(&m, why)?;
             self.tell(Event::Messages(m.rid));
         }
         Ok(())
@@ -1048,7 +1091,8 @@ impl Engine {
         if !self.writing.values().any(|(c, _)| matches!(c, Change::Send { .. })) {
             if let Some(m) = self.store.next_outgoing()? {
                 if self.gate.may_write(Write::Send) {
-                    let msg = self.with_quotes(&m.rid, m.quote.as_slice(), &m.body)?;
+                    let quoted: Vec<_> = m.quote.iter().map(|id| (id.clone(), None)).collect();
+                    let msg = self.with_quotes(&m.rid, &quoted, &m.body)?;
                     let mut new = json!({"_id": m.id, "rid": m.rid, "msg": msg});
                     if let Some(thread) = m.thread {
                         new["tmid"] = json!(thread);

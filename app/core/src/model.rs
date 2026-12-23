@@ -189,6 +189,15 @@ pub struct Extra {
     /// How many answers its thread has, and when the last one came.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replies: Option<(i64, i64)>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// The ids of those who starred it. The server tells live messages about everybody's stars.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub starred: Vec<String>,
+    /// For the notice that a message was pinned: when that one was written, and by whom. The server does not send
+    /// the message itself again then.
+    #[serde(skip)]
+    pub pin_of: Option<(i64, String)>,
 }
 
 impl Extra {
@@ -262,6 +271,11 @@ impl Message {
             let Some(end) = body.find(')') else { break };
             body = body[end + 1..].trim_start().to_owned();
         }
+        extra.pinned = v["pinned"] == true;
+        extra.starred = list(&v["starred"]).filter_map(|s| text(s, "_id")).collect();
+        if kind.as_deref() == Some("message_pinned") {
+            extra.pin_of = time(&v["attachments"][0]["ts"]).zip(text(&v["attachments"][0], "author_name"));
+        }
         for (emoji, who) in v["reactions"].as_object().into_iter().flatten() {
             extra.reactions.push((emoji.clone(), list(&who["usernames"]).filter_map(|u| u.as_str().map(str::to_owned)).collect()));
         }
@@ -278,6 +292,23 @@ impl Message {
             updated_at: time(&v["_updatedAt"]).unwrap_or(ts),
             extra,
         })
+    }
+
+    /// Whether it is pinned, or with `star`, whether this user has starred it.
+    pub fn is_kept(&self, star: bool, uid: &str) -> bool {
+        if star { self.extra.starred.iter().any(|s| s == uid) } else { self.extra.pinned }
+    }
+
+    /// Pins or unpins it, or with `star` adds or takes back this user's star.
+    pub fn keep(&mut self, star: bool, uid: &str, on: bool) {
+        if !star {
+            self.extra.pinned = on;
+            return;
+        }
+        self.extra.starred.retain(|s| s != uid);
+        if on {
+            self.extra.starred.push(uid.to_owned());
+        }
     }
 
     /// Adds or takes back a reaction.
@@ -553,6 +584,21 @@ mod tests {
             Card { title: "Build 7".into(), link: "https://ci/7".into(), text: "failed\n*Branch* main".into(), ..Card::default() }]);
         assert!(m.extra.files.is_empty(), "pictures from elsewhere are never fetched");
         assert_eq!(m.all_text(), "hi\nBuild 7\nfailed\n*Branch* main");
+    }
+
+    #[test]
+    fn reads_pins_and_stars() {
+        let mut m = message(json!({"pinned":true,"starred":[{"_id":"u1"},{"_id":"u2"}]}));
+        assert!(m.is_kept(false, "me") && m.is_kept(true, "u2") && !m.is_kept(true, "me"), "somebody else's star is not ours");
+        m.keep(true, "me", true);
+        m.keep(true, "me", true);
+        assert_eq!(m.extra.starred, ["u1", "u2", "me"]);
+        m.keep(true, "me", false);
+        m.keep(false, "me", false);
+        assert_eq!((m.extra.starred.len(), m.extra.pinned), (2, false));
+        assert!(!message(json!({"pinned":false,"starred":[]})).extra.pinned);
+        let notice = message(json!({"t":"message_pinned","msg":"","attachments":[{"text":"hi","author_name":"al","ts":{"$date":3}}]}));
+        assert_eq!(notice.extra.pin_of, Some((3, "al".to_owned())));
     }
 
     #[test]

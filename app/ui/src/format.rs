@@ -33,6 +33,12 @@ pub fn short(ms: i64) -> String {
     if then.date() == now.date() { clock(ms) } else if then.year() == now.year() { then.strftime("%-d %b").to_string() } else { then.strftime("%-d %b %Y").to_string() }
 }
 
+/// Date and time, for a message listed away from its day.
+pub fn when(ms: i64) -> String {
+    let date = if local(ms).date() == ZonedDateTime::now().date() { "Today".into() } else { short(ms) };
+    format!("{date}, {}", clock(ms))
+}
+
 /// A file's size: "23 B", "60 KB", "1.2 MB".
 pub fn size(bytes: i64) -> String {
     match bytes {

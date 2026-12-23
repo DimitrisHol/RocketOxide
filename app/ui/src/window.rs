@@ -44,6 +44,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 mod arts;
 mod drag;
 mod home;
+mod kept;
 mod list;
 mod listed;
 mod members;
@@ -168,6 +169,8 @@ pub struct ChatWindow {
     statuses: HashMap<String, Status>,
     /// By chat, for as long as the window is open.
     members: HashMap<String, members::Members>,
+    /// Pinned or starred messages, by chat.
+    kept: HashMap<String, kept::Kept>,
     progress: (usize, usize),
     list_scroll: UniformListScrollHandle,
 
@@ -295,7 +298,7 @@ impl ChatWindow {
         Self::listen(events, cx);
         let first = panes::Pane::new(window, cx);
         Self {
-            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), progress: (0, 0),
+            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
             picker: None, page: None, menu: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
@@ -389,6 +392,7 @@ impl ChatWindow {
                 self.take_keyboard(cx);
                 self.statuses.clear();
                 self.members.clear();
+                self.kept.clear();
             }
             Event::Connecting => self.connection = Connection::Connecting,
             Event::Online => {
@@ -411,6 +415,11 @@ impl ChatWindow {
             }
             Event::People => self.more_people(cx),
             Event::Members { rid, result } => self.members_came(rid, result),
+            Event::Kept { rid, result } => self.kept_came(rid, result),
+            Event::Changed(m) => self.kept_changed(&m),
+            Event::Deleted(id) => self.kept_gone(&id),
+            Event::Unlisted(rid) => self.kept_stale(rid),
+            Event::Remembered(m) => self.remembered(m.id, cx),
             Event::Upload { key, state, .. } => self.upload_changed(key, state),
             Event::Direct(rid) => {
                 self.expected = Some((rid, None));
@@ -832,7 +841,7 @@ impl ChatWindow {
         let p = self.here();
         if self.read_only || p.open.is_none() {
             self.focus.focus(window, cx);
-        } else if p.members.is_some() && !self.beside(window) {
+        } else if p.has_panel() && !self.beside(window) {
             self.focus.focus(window, cx); // that covers the chat
         } else if p.thread.is_some() && !self.beside(window) {
             self.focus_thread(window, cx); // it covers the chat
@@ -859,7 +868,7 @@ impl ChatWindow {
         if self.deleting.is_none() && self.picker.is_none() && self.stop_editing(window, cx) {
             return;
         }
-        let _ = self.deleting.take().is_some() || self.picker.take().is_some() || self.here_mut().quoting.take().is_some() || self.close_within() || self.close_thread() || self.close_members();
+        let _ = self.deleting.take().is_some() || self.picker.take().is_some() || self.here_mut().quoting.take().is_some() || self.close_within() || self.close_thread() || self.close_members() || self.close_kept();
         self.focus_chat(window, cx);
         cx.notify();
     }
@@ -985,7 +994,8 @@ impl ChatWindow {
                 this.act(act, window, cx);
             }).ok();
         });
-        Tools { act, me: self.session.clone().unwrap_or_default(), files: self.files.clone(), pictures: self.pictures.clone(), place }
+        let stars = self.panes[i].open.as_ref().is_some_and(|rid| self.stars(rid));
+        Tools { act, me: self.session.clone().unwrap_or_default(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place }
     }
 
     fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {

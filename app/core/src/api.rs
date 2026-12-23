@@ -15,6 +15,8 @@ const ALLOWED_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
 /// The one real server this run may talk to. Only [`allow_trial`] sets it, and nothing changes it afterwards.
 static TRIAL: OnceLock<Url> = OnceLock::new();
 pub const PAGE: usize = 100;
+/// Pinned or starred messages in one answer. No more are asked for.
+const KEPT: usize = 50;
 /// Members in one answer, which is the most the server gives, and how many answers are asked for at most.
 const MEMBERS: usize = 100;
 const MEMBER_PAGES: usize = 3;
@@ -509,6 +511,28 @@ impl Api {
 
     pub async fn favourite(&self, s: &Session, rid: &str, on: bool) -> Result<(), Error> {
         self.send(&s.server, Some(s), Call::Favourite, Who::User, &[], Some(json!({ "roomId": rid, "favorite": on })), || ()).await.map(|_| ())
+    }
+
+    /// A chat's pinned messages, or with `star` the ones the user has starred there: the newest [`KEPT`], and how many
+    /// there are.
+    pub async fn kept(&self, s: &Session, rid: &str, star: bool) -> Result<(Vec<Message>, usize), Error> {
+        let call = if star { Call::StarredMessages } else { Call::PinnedMessages };
+        let query = [("roomId", rid.to_owned()), ("count", KEPT.to_string()), ("offset", "0".into()), ("sort", r#"{"ts":-1}"#.into())];
+        let r = self.send(&s.server, Some(s), call, Who::User, &query, None, || ()).await?;
+        let all: Vec<Message> = r["messages"].as_array().into_iter().flatten().filter_map(Message::parse).collect();
+        let total = r["total"].as_u64().map_or(all.len(), |n| n as usize);
+        Ok((all, total))
+    }
+
+    /// Pins a message or takes the pin away, or with `star` the same for the user's star.
+    pub async fn keep(&self, s: &Session, id: &str, star: bool, on: bool) -> Result<(), Error> {
+        let call = match (star, on) {
+            (false, true) => Call::Pin,
+            (false, false) => Call::Unpin,
+            (true, true) => Call::Star,
+            (true, false) => Call::Unstar,
+        };
+        self.send(&s.server, Some(s), call, Who::User, &[], Some(json!({ "messageId": id })), || ()).await.map(|_| ())
     }
 
     pub async fn show(&self, s: &Session, rid: &str) -> Result<(), Error> {

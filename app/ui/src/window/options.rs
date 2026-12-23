@@ -1,7 +1,7 @@
 //! The settings page: how pop-ups look, with a button to try them, and how the chat list is arranged.
 
 use super::*;
-use crate::banners;
+use crate::{banners, fonts};
 
 actions!(options, [ShowSettings]);
 
@@ -93,6 +93,8 @@ impl ChatWindow {
                 .child(div().w(px((banners::WIDE * SMALLER + 8.) * 2. + 12.)).flex().flex_wrap().gap(px(12.)).children(designs))
                 .child(div().h(px(1.)).flex_none().bg(border))
                 .child(title("Chat list")).child(self.list_switches(cx))
+                .child(div().h(px(1.)).flex_none().bg(border))
+                .child(title("Font")).child(fonts::section(cx).w(px((banners::WIDE * SMALLER + 8.) * 2. + 12.)))
                 .child(div().h(px(1.)).flex_none().bg(border))
                 .child(h_flex().justify_between().child(title("Theme and app icon"))
                     .child(Button::new("settings-theme").small().label("Choose…").on_click(cx.listener(move |this, _, window, cx| {

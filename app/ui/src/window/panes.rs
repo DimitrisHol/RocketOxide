@@ -219,6 +219,11 @@ impl ChatWindow {
     /// Everything has another size now, so the lines on screen are measured again.
     pub(super) fn zoom(&mut self, by: Option<isize>, cx: &mut Context<Self>) {
         zoom::change(by, cx);
+        self.remeasure(cx);
+    }
+
+    /// The same when the letters change.
+    pub(crate) fn remeasure(&mut self, cx: &mut Context<Self>) {
         for p in &self.panes {
             for s in [Some(&p.scroller), p.thread.as_ref().map(|t| &t.scroller)].into_iter().flatten() {
                 s.update(cx, |s, cx| s.remeasure(cx));

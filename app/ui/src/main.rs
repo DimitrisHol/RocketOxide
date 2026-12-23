@@ -5,6 +5,7 @@ mod avatars;
 mod banners;
 mod content;
 mod files;
+mod fonts;
 mod format;
 mod icons;
 mod looks;

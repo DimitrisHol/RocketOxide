@@ -1,5 +1,6 @@
 //! Colour themes: Omarchy's files (MIT, see ../themes), how they become the toolkit's colours, and the list to pick from.
 
+use crate::fonts;
 use crate::looks;
 use crate::titlebar;
 use crate::zoom::{self, unit};
@@ -286,6 +287,7 @@ fn readable_surface(colour: Rgb, side: Rgb, least: f32, text: Rgb) -> Rgb {
 fn apply(choice: Choice, window: &mut Window, cx: &mut App) {
     colour(choice, window, cx);
     zoom::apply_saved(cx);
+    fonts::apply_saved(cx);
 }
 
 fn colour(choice: Choice, window: &mut Window, cx: &mut App) {

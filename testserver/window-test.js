@@ -566,6 +566,16 @@ const looks = async () => {
     for (let i = 0; i < 6; i++) await w.do('key ctrl-+', 'wait 60'); await w.do('resize 640 400', 'wait 400'); await bar('in the smallest window with the biggest text', 640); await shot('looks-bar-small-big');
     await w.do('key ctrl-shift-p', 'wait 300'); await shot('looks-actions-small-big'); await w.do('key escape', 'key ctrl-t', 'wait 300'); await shot('looks-themes-small-big'); await w.do('key escape', 'key ctrl-k', 'wait 300'); await shot('looks-search-small-big'); await w.do('key escape', 'key ctrl-0', 'resize 1100 760', 'wait 300');
     await w.do('click id:chat-' + name, 'wait 400'); await shot('looks-chat'); await w.do('appearance dark', 'wait 300'); await shot('looks-chat-dark'); await w.do('appearance light', 'wait 200');
+    // Every font that is on this PC, each tried on a chat with names, code, a table and letters that reach up and down.
+    await call(casey, 'chat.postMessage', { roomId: rids[0], text: 'Ågren typed gjpqy: **bold words**, _slanted_ and `code_in_backticks(1)`\n```\nfn main() { println!("{}", 0123); }\n```' });
+    await w.do('click id:chat-' + name, 'wait 500', 'click id:settings', 'wait 300'); const fonts = (await w.do('find role:RadioButton')).elements.filter(e => JSON.stringify(e.path).includes('font-')).map(e => e.label);
+    check('fonts: the default is first, and says so', /\(default\)$/.test(fonts[0]) && fonts.length > 5, fonts.join(', '));
+    await w.do('resize 1100 1400', 'wait 300'); await shot('looks-fonts'); await w.do('appearance dark', 'wait 200'); await shot('looks-fonts-dark'); await w.do('appearance light', 'key escape', 'wait 200', 'resize 1100 760');
+    const choose = async f => { await w.do('click id:settings', 'wait 200', 'resize 1100 1400', 'wait 200', 'click id:font-' + f.replaceAll(' ', '-'), 'wait 200', 'key escape', 'resize 1100 760', 'wait 300'); await shot('font-' + f.replaceAll(' ', '-')); };
+    for (const f of fonts.slice(1)) await choose(f);
+    check('fonts: the choice is remembered', new RegExp(`font = ${fonts.at(-1)}`).test(kept()), fonts.at(-1));
+    await choose('Verdana'); await w.do('click label:Message', 'type Ågren typed this: gjpqy', 'wait 200'); for (let i = 0; i < 4; i++) await w.do('key ctrl-+', 'wait 60'); await sleep(300); await shot('font-big'); await w.do('key ctrl-t', 'wait 200', 'type nord', 'wait 200', 'key enter', 'wait 400'); await shot('font-themed'); check('fonts: a theme keeps it', /font = Verdana/.test(kept()) && /theme = nord/.test(kept())); await w.do('key ctrl-0', 'key ctrl-a', 'key backspace', 'wait 200');
+    await w.do('click id:settings', 'wait 200', 'resize 1100 1400', 'wait 200', 'click id:font-' + fonts[0].replace(' (default)', '').replaceAll(' ', '-'), 'wait 300'); check('fonts: and back to the default', /font = \r?\n/.test(kept())); await w.do('key escape', 'resize 1100 760', 'wait 200');
     check('looks: server never said "too many"', !p.log.some(e => e.status === 429));
   } catch (e) { check('looks: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('looks-failed').catch(() => {}); } finally { await w.close(); p.close?.(); for (const roomId of rids) await call(casey, 'channels.delete', { roomId }); }
 };

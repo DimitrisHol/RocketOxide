@@ -227,11 +227,11 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
         let gate = Arc::new(Gate::new(Some(config.data.join("requests.log"))));
         let engine = Engine {
             store, api: Api::new(gate.clone()), gate, events, remember: config.remember && config.trial.is_none(), read_only: config.read_only || config.trial.is_some(), trial: config.trial.map(|t| t.time), ends: None, session: None, live: None, connected: false, synced: false,
-            syncing: false, early: false, open: vec![], current: HashSet::new(), checked: HashSet::new(),
+            syncing: false, early: false, starting: false, ahead: HashSet::new(), open: vec![], current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             wanted: Vec::new(), pictures: Vec::new(), web: Web::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
-            rules: None, preferences_asked: false, rights_asked: false, people: HashSet::new(), threads: HashSet::new(),
+            rules: None, preferences_asked: false, rights_asked: false, rights_ahead: false, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(own.clone()), photo: None, vault: own,
         };
@@ -361,6 +361,10 @@ struct Engine {
     syncing: bool,
     /// The first chat list of a login is on its way. It doesn't wait for the live connection.
     early: bool,
+    /// Logged in, and the first live connection is still being made.
+    starting: bool,
+    /// Chats on screen that were asked for before the chat list was up to date.
+    ahead: HashSet<String>,
     /// The chats on screen, and since when.
     open: Vec<(Shown, Instant)>,
     /// Chats with nothing missing up to now. The live connection keeps them that way until it drops.
@@ -394,8 +398,9 @@ struct Engine {
     /// The server's settings, once they are asked for in this login.
     rules: Option<Rules>,
     preferences_asked: bool,
-    /// The user's rights were asked for in this login.
+    /// The user's rights were asked for in this login, and also without anything needing them yet.
     rights_asked: bool,
+    rights_ahead: bool,
     /// What was typed when the server was asked for people in this login.
     people: HashSet<String>,
     /// Threads compared with the server on this connection, or being compared.
@@ -503,7 +508,7 @@ impl Engine {
         self.tell(Event::LoggedIn { username: s.username.clone(), uid: s.uid.clone(), server: s.server.clone() });
         self.tell(Event::Rooms);
         self.tell(Event::Connecting);
-        self.early = true;
+        (self.early, self.starting) = (true, true);
         self.ask_lists(&s, None);
         self.session = Some(s);
     }
@@ -545,7 +550,7 @@ impl Engine {
         self.no_picture.clear();
         self.rules = None;
         self.preferences_asked = false;
-        self.rights_asked = false;
+        (self.rights_asked, self.rights_ahead) = (false, false);
         self.people.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
@@ -570,7 +575,8 @@ impl Engine {
     }
 
     fn disconnect(&mut self) {
-        (self.connected, self.synced, self.syncing) = (false, false, false);
+        (self.connected, self.synced, self.syncing, self.starting) = (false, false, false, false);
+        self.ahead.clear();
         self.current.clear();
         self.checked.clear();
         self.epoch += 1;
@@ -754,10 +760,8 @@ impl Engine {
                 self.store.save_live(&message, false)?;
                 self.tell(Event::Remembered(message));
             },
-            Command::Rights => if let Some(s) = self.session.clone().filter(|_| !self.rights_asked) {
-                self.rights_asked = true;
-                let api = self.api.clone();
-                self.job(async move { Done::Rights(api.rights(&s).await) });
+            Command::Rights => if let Some(s) = self.session.clone() {
+                self.ask_rights(&s);
             }
             Command::Describe { rid, what, text } => if let (Some(room), Some(s)) = (self.store.room(&rid)?.filter(|r| r.kind != RoomKind::Direct), self.session.clone()) {
                 if let Some(why) = self.cannot_change() {
@@ -1470,8 +1474,19 @@ impl Engine {
             },
             Done::Page { rid, before, epoch, result } => {
                 self.pages.retain(|p| !(p.rid == rid && p.before == before));
-                if before.is_none() && epoch != self.epoch {
-                    return Ok(()); // the connection dropped meanwhile, so messages may be missing after this page
+                // Asked for before the live connection was there, so messages may be missing after this page. For a chat on
+                // screen it is good enough to look at until it is asked for again.
+                if before.is_none() && (epoch != self.epoch || !self.connected) {
+                    match result {
+                        Err(Error::LoggedOut) => return self.trouble(Error::LoggedOut),
+                        Ok(page) if self.open.iter().any(|(s, _)| s.rid == rid) && self.store.room(&rid)?.is_some() => {
+                            self.store.save_loose(&page)?;
+                            self.tell(Event::Messages(rid.clone()));
+                        }
+                        _ => {}
+                    }
+                    self.tell(Event::Loaded { rid, error: None });
+                    return Ok(());
                 }
                 match result {
                     Ok(page) => {
@@ -1525,7 +1540,9 @@ impl Engine {
     fn live_event(&mut self, e: Live) -> Stored {
         match e {
             Live::Ready => {
-                self.connected = true;
+                (self.connected, self.starting) = (true, false);
+                self.epoch += 1; // pages asked for before now may have a gap after them
+                self.ahead.clear();
                 self.follow();
                 if let Some(s) = self.session.clone() {
                     let api = self.api.clone();
@@ -1632,6 +1649,14 @@ impl Engine {
             self.stop_uploads(&why);
             return self.give_up(&why);
         }
+        // What is new in the chats on screen doesn't wait for the chat list, nor for the first live connection.
+        if self.starting || self.connected && !self.synced {
+            for rid in self.open.iter().map(|(s, _)| s.rid.clone()).collect::<Vec<_>>() {
+                if !self.refused.contains(&rid) && self.ahead.insert(rid.clone()) {
+                    self.fetch(&rid, None, Who::User)?;
+                }
+            }
+        }
         if !self.connected {
             return Ok(());
         }
@@ -1656,6 +1681,11 @@ impl Engine {
             self.preferences_asked = true;
             let (api, s) = (self.api.clone(), s.clone());
             self.job(async move { Done::Preferences(api.preferences(&s, Who::Background).await) });
+        }
+        // Menus depend on them, and the first one should not have to wait.
+        if !self.read_only && !self.rights_ahead {
+            self.rights_ahead = true;
+            self.ask_rights(&s);
         }
         let threads: Vec<(String, String)> = self.open.iter().filter_map(|(s, _)| Some((s.rid.clone(), s.thread.clone()?))).filter(|(_, id)| !self.threads.contains(id)).collect();
         for (rid, id) in threads {
@@ -1694,6 +1724,15 @@ impl Engine {
         match next {
             Some(rid) => self.fetch(&rid, None, Who::Background),
             None => Ok(()),
+        }
+    }
+
+    /// Once in a login.
+    fn ask_rights(&mut self, s: &Session) {
+        if !self.rights_asked {
+            self.rights_asked = true;
+            let (api, s) = (self.api.clone(), s.clone());
+            self.job(async move { Done::Rights(api.rights(&s).await) });
         }
     }
 

@@ -423,6 +423,15 @@ impl Store {
         tx.commit()
     }
 
+    /// Stores messages that say nothing about those around them.
+    pub fn save_loose(&mut self, messages: &[Message]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for m in messages {
+            put(&tx, m)?;
+        }
+        tx.commit()
+    }
+
     /// Stores a page of history that ends at `before`, or at the present when `before` is None.
     /// Messages stored for that stretch but missing from the page were deleted on the server.
     pub fn save_page(&mut self, rid: &str, page: &[Message], before: Option<i64>, asked_for: usize) -> Result<()> {

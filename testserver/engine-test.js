@@ -78,6 +78,10 @@ const again = async bot => {
     s.check('and stores the messages', await until(async () => await finds(s, 'badger') && await finds(s, 'lynx'), 20_000)); await s.end();
     await post(stay.id, 'marten'); fresh = await quiet(bot, 'fresh'); await post(fresh.id, 'osprey');
     s = await begin(); s.check('the second start asks only for what changed', said(lists(s)) === 'changes, changes', said(lists(s))); s.check('a missed message and a new chat are there', await until(async () => await finds(s, 'marten') && await finds(s, 'osprey'), 20_000)); s.check('the other chats stay', await finds(s, 'lynx')); await s.end();
+    const doomed = (await post(stay.id, 'stoat')).message; s = await begin(); await until(() => finds(s, 'stoat'), 20_000); await s.end(); await api(bot, 'chat.delete', { roomId: stay.id, msgId: doomed._id }); await post(stay.id, 'heron');
+    s = await begin('logged-in'); s.send('open ' + stay.name); await until(() => finds(s, 'heron')); const seen = Date.now(), on = await s.wait('online');
+    s.check('a chat opened at once shows what was missed before everything else is there', seen < on.t, `${on.t - seen} ms earlier`); s.check('and what was deleted meanwhile goes', await until(async () => !(await finds(s, 'stoat')), 8000)); s.check('without asking again and again', pages(s).filter(e => e.length && e.t < on.t + 5000).length <= 8, `${pages(s).length} pages in all`);
+    await post(stay.id, 'ibis'); s.check('and new messages come', await until(() => finds(s, 'ibis'), 4000)); await s.end();
     const me = (await login(env.TESTER_USERNAME, env.TESTER_PASS)).u; await api(bot, 'channels.kick', { roomId: leave.id, userId: me });
     s = await begin(); s.check('if a chat is gone, the whole list is asked for', lists(s).filter(x => x.whole).length === 1, said(lists(s))); const left = [await finds(s, 'lynx'), await finds(s, 'badger')]; s.check('and the chat goes, with its messages', !left[0] && left[1], `the gone chat: ${left[0]}, the other: ${left[1]}`); await s.end();
   } finally { for (const r of [stay, leave, fresh]) await r?.end().catch(() => {}); fs.rmSync(data, { recursive: true, force: true }); }

@@ -7,13 +7,13 @@ const { open, sleep, env } = require('./window.js'), proxy = require('./fault-pr
 (async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-stale-')); fs.cpSync(filled, data, { recursive: true }); const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec(`UPDATE meta SET value = 'http://127.0.0.1:${port}' WHERE key = 'server'`); db.close();
   const p = await proxy({ port: +port }), front = path.join(data, 'front'); fs.writeFileSync(front, ''); const w = open(exe, { data, size: '1300x820', extra: { RO_ACTIVE: front, RO_EVENTS: +port + 100 } });
-  let py, waiting = [], rest = '', bad = 0, all = 0; const photo = l => new Promise((r, no) => { waiting.push([r, no]); py.stdin.write(l + '\n'); });
+  const made = []; let casey, py, waiting = [], rest = '', bad = 0, all = 0; const photo = l => new Promise((r, no) => { waiting.push([r, no]); py.stdin.write(l + '\n'); });
   try {
     await sleep(1000); await w.login(`http://127.0.0.1:${port}`); await w.until('id:chat-general-chat-team', 15_000);
     py = spawn('python', [path.join(__dirname, 'photo.py'), w.app.pid]); py.stderr.on('data', d => console.log(String(d))); py.on('exit', () => waiting.splice(0).forEach(x => x[1](new Error('the photographer ended'))));
     py.stdout.on('data', d => { rest += d; const l = rest.split(/\r?\n/); rest = l.pop(); l.forEach(x => waiting.shift()?.[0](x)); }); console.log('photo', await photo('take first'));
-    const casey = await login('casey.ashford'), me = await login(env.TESTER_USERNAME, env.TESTER_PASS), stamp = Date.now(), room = async n => (await call(casey, 'channels.create', { name: `stale-${n}-${stamp}`, members: [env.TESTER_USERNAME] })).channel._id;
-    const [a, b] = [await room('a'), await room('b')], say = (rid, text, more) => call(casey, 'chat.postMessage', { roomId: rid, text, ...more }).then(r => r.message);
+    casey = await login('casey.ashford'); const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), stamp = Date.now(), room = async n => (await call(casey, 'channels.create', { name: `stale-${n}-${stamp}`, members: [env.TESTER_USERNAME] })).channel._id, keep = async id => { made.push(await id); return id; };
+    const [a, b] = [await keep(room('a')), await keep(room('b'))], say = (rid, text, more) => call(casey, 'chat.postMessage', { roomId: rid, text, ...more }).then(r => r.message);
     const first = await say(a, 'the first message'); for (let i = 0; i < 25; i++) await say(a, 'line ' + i); await say(b, 'hello there');
     if (!await w.until(`id:chat-stale-a-${stamp}`, 8000)) throw new Error('the chat did not come'); await w.do(`click id:chat-stale-a-${stamp}`, 'wait 800');
     const input = require('net').connect(+port + 100, '127.0.0.1'); await new Promise((r, no) => input.on('connect', r).on('error', no)); input.setNoDelay(true);
@@ -36,5 +36,5 @@ const { open, sleep, env } = require('./window.js'), proxy = require('./fault-pr
     await see('the last message edited', async () => send(`click ${await at('label:Message')}`, 'key up')); await see('not edited after all', () => send('key escape', 'key escape'));
     types.end?.();
   } catch (e) { console.log('STOPPED', e.message.slice(0, 300), w.errors().slice(-400)); bad++; }
-  finally { console.log(`${all} looked at, ${bad} old`); py?.stdin.end(); await Promise.race([w.close(), sleep(1500)]); p.close(); setTimeout(() => process.exit(), 200); }
+  finally { for (const roomId of made) await call(casey, 'channels.delete', { roomId }).catch(() => {}); console.log(`${all} looked at, ${bad} old`); py?.stdin.end(); await Promise.race([w.close(), sleep(1500)]); p.close(); setTimeout(() => process.exit(), 200); }
 })().catch(e => { console.error(e.message); process.exit(1); });

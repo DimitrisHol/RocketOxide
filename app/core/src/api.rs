@@ -516,8 +516,10 @@ impl Api {
     }
 
     pub async fn rights(&self, s: &Session) -> Result<Rights, Error> {
-        let me = self.send(&s.server, Some(s), Call::Me, Who::User, &[], None, || ()).await?;
-        let permissions = self.send(&s.server, Some(s), Call::Permissions, Who::User, &[], None, || ()).await?;
+        let (me, permissions) = tokio::try_join!(
+            self.send(&s.server, Some(s), Call::Me, Who::User, &[], None, || ()),
+            self.send(&s.server, Some(s), Call::Permissions, Who::User, &[], None, || ()),
+        )?;
         Ok(Rights::parse(&me, &permissions))
     }
 

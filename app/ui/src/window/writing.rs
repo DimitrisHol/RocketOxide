@@ -53,24 +53,20 @@ fn put_in(found: &mut Vec<Found>, new: Vec<Found>, chosen: usize) -> usize {
 }
 
 impl ChatWindow {
-    fn text_box(&self, place: Place) -> Option<Entity<TextareaState>> {
+    fn text_box(&self, i: usize, place: Place) -> Option<Entity<TextareaState>> {
         match place {
-            Place::Chat => Some(self.composer.clone()),
-            Place::Thread => self.thread.as_ref().map(|t| t.composer.clone()),
+            Place::Chat => Some(self.panes[i].composer.clone()),
+            Place::Thread => self.panes[i].thread.as_ref().map(|t| t.composer.clone()),
         }
     }
 
-    pub(super) fn is_editing(&self, place: Place) -> bool {
-        self.editing.as_ref().is_some_and(|(_, p)| *p == place)
-    }
-
     pub(super) fn edit(&mut self, id: &str, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(m), Some(input)) = (self.store.message(id).ok().flatten(), self.text_box(place)) else { return };
+        let (Some(m), Some(input)) = (self.store.message(id).ok().flatten(), self.text_box(self.at, place)) else { return };
         self.stop_editing(window, cx);
-        self.names = None;
+        self.here_mut().names = None;
         // Set first, so that this text isn't taken for a new message and kept as one.
         let body = m.body.clone();
-        self.editing = Some((m, place));
+        self.here_mut().editing = Some((m, place));
         input.update(cx, |c, cx| {
             let end = body.len();
             c.set_value(body, window, cx);
@@ -82,11 +78,11 @@ impl ChatWindow {
 
     /// Puts back what was being written before.
     pub(super) fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((_, place)) = self.editing.take() else { return false };
+        let Some((_, place)) = self.here_mut().editing.take() else { return false };
         self.notice = None;
-        let id = match place { Place::Chat => self.open.clone(), Place::Thread => self.thread.as_ref().map(|t| t.id.clone()) };
+        let id = match place { Place::Chat => self.here().open.clone(), Place::Thread => self.here().thread.as_ref().map(|t| t.id.clone()) };
         let text = id.and_then(|id| self.drafts.get(&id).cloned()).unwrap_or_default();
-        if let Some(input) = self.text_box(place) {
+        if let Some(input) = self.text_box(self.at, place) {
             input.update(cx, |c, cx| c.set_value(text, window, cx));
         }
         cx.notify();
@@ -95,8 +91,8 @@ impl ChatWindow {
 
     /// Enter was pressed while editing.
     pub(super) fn save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((m, place)) = &self.editing else { return };
-        let Some(input) = self.text_box(*place) else { return };
+        let Some((m, place)) = &self.here().editing else { return };
+        let Some(input) = self.text_box(self.at, *place) else { return };
         let body = input.read(cx).value().trim().to_owned();
         if body.is_empty() {
             self.say("A message can't be empty. To remove it, use Delete.".into());
@@ -110,10 +106,10 @@ impl ChatWindow {
 
     /// The newest message of one's own in this place, for the Up key.
     pub(super) fn edit_last(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let rows = match place { Place::Chat => &self.rows, Place::Thread => match &self.thread { Some(t) => &t.rows, None => return false } };
+        let rows = match place { Place::Chat => &self.here().rows, Place::Thread => match &self.here().thread { Some(t) => &t.rows, None => return false } };
         let last = rows.iter().rev().find_map(|r| match r { Row::Message { id, mine: true, sending: rows::Sending::Done, .. } => Some(id.clone()), _ => None });
-        let empty = self.text_box(place).is_some_and(|c| c.read(cx).value().is_empty());
-        match last.filter(|_| empty && self.editing.is_none()) {
+        let empty = self.text_box(self.at, place).is_some_and(|c| c.read(cx).value().is_empty());
+        match last.filter(|_| empty && self.here().editing.is_none()) {
             Some(id) => { self.edit(&id, place, window, cx); true }
             None => false,
         }
@@ -122,16 +118,16 @@ impl ChatWindow {
     // ---- @names
 
     /// After every change of the text.
-    pub(super) fn look_for_name(&mut self, place: Place, cx: &mut Context<Self>) {
-        let before = self.names.take();
-        let Some(input) = self.text_box(place) else { return };
+    pub(super) fn look_for_name(&mut self, i: usize, place: Place, cx: &mut Context<Self>) {
+        let before = self.panes[i].names.take();
+        let Some(input) = self.text_box(i, place) else { return };
         let (text, cursor) = (input.read(cx).value(), input.read(cx).cursor());
         if let Some(range) = name_at(&text, cursor) {
             let typed = text[range.start + 1..range.end].to_owned();
-            self.names = Some(Names { place, range, found: self.known(&typed, SHOWN), typed: typed.clone(), chosen: 0 }).filter(|n| !n.found.is_empty() || typed.len() > 1);
+            self.panes[i].names = Some(Names { place, range, found: self.known(&typed, SHOWN), typed: typed.clone(), chosen: 0 }).filter(|n| !n.found.is_empty() || typed.len() > 1);
             self.ask_for_people(typed, cx);
         }
-        if before.is_some() || self.names.is_some() {
+        if before.is_some() || self.panes[i].names.is_some() {
             cx.notify();
         }
     }
@@ -152,7 +148,7 @@ impl ChatWindow {
 
     /// The server knew more people.
     pub(super) fn more_people(&mut self, cx: &mut Context<Self>) {
-        if let Some(found) = self.names.as_ref().map(|n| self.known(&n.typed, SHOWN)) && let Some(n) = &mut self.names {
+        if let Some(found) = self.here().names.as_ref().map(|n| self.known(&n.typed, SHOWN)) && let Some(n) = &mut self.here_mut().names {
             let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.username == p.username));
             (n.found, n.chosen) = (found, kept.unwrap_or(0));
         }
@@ -172,8 +168,8 @@ impl ChatWindow {
     }
 
     fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(n) = self.names.take() else { return };
-        if let (Some(p), Some(input)) = (n.found.get(i), self.text_box(n.place)) {
+        let Some(n) = self.here_mut().names.take() else { return };
+        if let (Some(p), Some(input)) = (n.found.get(i), self.text_box(self.at, n.place)) {
             input.update(cx, |c, cx| {
                 c.set_selected_range(n.range, cx);
                 c.replace(format!("@{} ", p.username), window, cx);
@@ -184,7 +180,7 @@ impl ChatWindow {
     }
 
     fn step_name(&mut self, by: isize, cx: &mut Context<Self>) -> bool {
-        let Some(n) = self.names.as_mut().filter(|n| !n.found.is_empty()) else { return false };
+        let Some(n) = self.here_mut().names.as_mut().filter(|n| !n.found.is_empty()) else { return false };
         n.chosen = (n.chosen as isize + by).rem_euclid(n.found.len() as isize) as usize;
         cx.notify();
         true
@@ -193,31 +189,31 @@ impl ChatWindow {
     // ---- drawing
 
     /// A message box, with what belongs above it. Keys it has no use for go on to the text.
-    pub(super) fn draw_compose(&self, place: Place, input: Textarea, cx: &mut Context<Self>) -> Stateful<Div> {
-        let here = cx.weak_entity();
+    pub(super) fn draw_compose(&self, i: usize, place: Place, input: Textarea, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (here, p) = (cx.weak_entity(), &self.panes[i]);
         let t = cx.theme();
         let (muted, back) = (t.muted_foreground, t.muted.opacity(0.5));
         let bar = |id: &'static str| h_flex().id(id).mb_1().px_3().py_1().gap_2().rounded_md().bg(back).text_xs();
         // Both boxes can be on screen, and must not share the state of their buttons.
         let name = match place { Place::Chat => "write-chat", Place::Thread => "write-thread" };
-        let typing = match place { Place::Chat => self.open.as_ref().and_then(|rid| self.typing_line(rid, None)), Place::Thread => self.thread.as_ref().and_then(|t| self.typing_line(&t.rid, Some(&t.id))) };
+        let typing = match place { Place::Chat => p.open.as_ref().and_then(|rid| self.typing_line(rid, None)), Place::Thread => p.thread.as_ref().and_then(|t| self.typing_line(&t.rid, Some(&t.id))) };
         div().id(name).relative().flex_none().px_5().pt_1().pb_1().key_context("Compose")
             .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) && !this.edit_last(place, window, cx) { cx.propagate() }))
             .on_action(cx.listener(|this, _: &Down, _, cx| if !this.step_name(1, cx) { cx.propagate() }))
-            .on_action(cx.listener(|this, _: &Take, window, cx| match this.names.as_ref().filter(|n| !n.found.is_empty()).map(|n| n.chosen) {
+            .on_action(cx.listener(|this, _: &Take, window, cx| match this.here().names.as_ref().filter(|n| !n.found.is_empty()).map(|n| n.chosen) {
                 Some(i) => this.take_name(i, window, cx),
                 None => cx.propagate(),
             }))
-            .children(self.names.as_ref().filter(|n| n.place == place && !n.found.is_empty()).map(|n| self.draw_names(n, cx)))
-            .children(self.quoting.as_ref().filter(|_| place == Place::Chat && !self.is_editing(place)).map(|m| bar("quoting")
+            .children(p.names.as_ref().filter(|n| n.place == place && !n.found.is_empty()).map(|n| self.draw_names(n, cx)))
+            .children(p.quoting.as_ref().filter(|_| place == Place::Chat && !p.is_editing(place)).map(|m| bar("quoting")
                 .child(icon("reply").xsmall().text_color(muted)).child(div().flex_none().font_semibold().child(m.sender.clone()))
                 .child(div().flex_1().min_w_0().truncate().text_color(muted).child(content::one_line(m)))
-                .child(Button::new("no-quote").ghost().xsmall().icon(IconName::Close).tooltip("Don't quote it (Esc)").on_click(cx.listener(|this, _, _, cx| { this.quoting = None; cx.notify(); })))))
-            .when(self.is_editing(place), |d| d.child(bar("editing").child(icon("pencil").xsmall().text_color(muted))
+                .child(Button::new("no-quote").ghost().xsmall().icon(IconName::Close).tooltip("Don't quote it (Esc)").on_click(cx.listener(|this, _, _, cx| { this.here_mut().quoting = None; cx.notify(); })))))
+            .when(p.is_editing(place), |d| d.child(bar("editing").child(icon("pencil").xsmall().text_color(muted))
                 .child(div().flex_1().child("Editing your message. Enter saves it."))
                 .child(Button::new("no-edit").ghost().xsmall().icon(IconName::Close).tooltip("Leave it as it was (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| { this.stop_editing(window, cx); })))))
-            .children(self.draw_files(place, cx))
+            .children(self.draw_files(i, place, cx))
             .child(h_flex().items_end().gap_1()
                 .child(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
                     .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx))))
@@ -254,7 +250,7 @@ impl ChatWindow {
                     .child(Button::new("keep-message").small().label("Keep it").on_click(cx.listener(|this, _, window, cx| { this.deleting = None; this.focus_chat(window, cx); cx.notify(); })))
                     .child(Button::new("delete-message").small().danger().label("Delete").on_click(cx.listener(move |this, _, window, cx| {
                         this.deleting = None;
-                        if this.editing.as_ref().is_some_and(|(m, _)| m.id == id) {
+                        if this.here().editing.as_ref().is_some_and(|(m, _)| m.id == id) {
                             this.stop_editing(window, cx);
                         }
                         this.engine.send(Command::Delete(id.clone()));

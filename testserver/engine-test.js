@@ -148,7 +148,15 @@ const threads = async (bot, me, admin) => {
     await post('one more answer', { tmid: first }); const sub = async () => (await get(me, 'subscriptions.getOne?roomId=' + room.id)).subscription; await until(async () => (await sub()).tunread?.length);
     s.send('read ' + room.name); s.check('reading a chat also reads its threads', await until(async () => { const x = await sub(); return !x.alert && !x.tunread?.length; }));
     const types = await require('./typing.js')({ t: bot.t, name: 'alex.ashford' }), typing = (on, thread) => s.wait(e => e.e === 'typing' && e.rid === room.id && e.on === on && e.thread === thread && e.who === 'alex.ashford', 3000, t);
-    t = Date.now(); await types.says(room.id, true); const began = await typing(true, null); t = Date.now(); await types.says(room.id, false); s.check('we hear who is writing in the open chat, and when they stop', began && await typing(false, null)); t = Date.now(); await types.says(room.id, true, first); s.check('and in which thread', await typing(true, first)); types.end();
+    t = Date.now(); await types.says(room.id, true); const began = await typing(true, null); t = Date.now(); await types.says(room.id, false); s.check('we hear who is writing in the open chat, and when they stop', began && await typing(false, null)); t = Date.now(); await types.says(room.id, true, first); s.check('and in which thread', await typing(true, first));
+    // Two chats side by side.
+    const two = await quiet(bot, 'beside'), hears = async (id, on) => { t = Date.now(); await types.says(id, on); return s.wait(e => e.e === 'typing' && e.rid === id && e.on === on, 3000, t); };
+    try {
+      await until(async () => s.ask('marks ' + two.name, 'marks').catch(() => null)); s.send(`open ${room.name} ${two.name}`); s.check('two open chats: both have their messages', await until(async () => (await s.ask('last ' + two.name, 'last')).bodies?.includes('first')));
+      await sleep(3500); /* we listen once a chat has been open for 2 s */ s.check('two open chats: we hear who is writing in both', await hears(room.id, true) && await hears(two.id, true) && await hears(room.id, false) && await hears(two.id, false));
+      s.send('open ' + two.name); await sleep(3500); s.check('two open chats: and after closing one only in the other', await hears(two.id, true) && !(await hears(room.id, true)));
+    } finally { await two.end(); }
+    types.end();
     s.p.set('down'); await s.wait('offline', 5000, Date.now() - 1000); t = Date.now(); s.send(`react ${first} :tada: on`); s.check('nothing changes while offline', await refused(t) && await own(first, false));
   } finally { await s.end(); await room.end(); }
 };

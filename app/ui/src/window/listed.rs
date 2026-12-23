@@ -18,18 +18,22 @@ impl ChatWindow {
             }))
             .on_action(cx.listener(|this, _: &WriteMessage, window, cx| this.focus_place(this.writing_place(window, cx), window, cx)))
             .on_action(cx.listener(|this, _: &SendFile, window, cx| this.choose_files(this.writing_place(window, cx), window, cx)))
-            .on_action(cx.listener(|this, _: &HideChat, window, cx| if let Some(rid) = this.open.clone() { this.hide(rid, window, cx) }))
+            .on_action(cx.listener(|this, _: &Split, window, cx| this.split(window, cx)))
+            .on_action(cx.listener(|this, _: &ClosePane, _, cx| this.close_pane(this.at, cx)))
+            .on_action(cx.listener(|this, _: &LeftPane, window, cx| this.step_pane(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &RightPane, window, cx| this.step_pane(1, window, cx)))
+            .on_action(cx.listener(|this, _: &HideChat, window, cx| if let Some(rid) = this.here().open.clone() { this.hide(rid, window, cx) }))
             .on_action(cx.listener(|this, _: &LogOut, window, cx| this.log_out(window, cx)))
     }
 
     /// The message box that has the keyboard, or else the one of the chat.
     fn writing_place(&self, window: &Window, cx: &App) -> Place {
-        let in_thread = self.thread.as_ref().is_some_and(|t| !Self::beside(window) || t.composer.focus_handle(cx).is_focused(window));
+        let in_thread = self.here().thread.as_ref().is_some_and(|t| !self.beside(window) || t.composer.focus_handle(cx).is_focused(window));
         if in_thread { Place::Thread } else { Place::Chat }
     }
 
     fn focus_place(&self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        match (&self.thread, place) {
+        match (&self.here().thread, place) {
             (Some(t), Place::Thread) if !self.read_only => t.composer.update(cx, |c, cx| c.focus(window, cx)),
             _ => self.focus_chat(window, cx),
         }

@@ -36,9 +36,17 @@ impl Config {
     }
 }
 
+/// A chat on screen, and the thread that is open in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    pub rid: String,
+    pub thread: Option<String>,
+}
+
 pub enum Command {
     Login { server: String, user: String, password: String, code: Option<String> },
-    Open(Option<String>),
+    /// The chats on screen. Their messages come first. It replaces the previous list.
+    Open(Vec<Shown>),
     /// The user scrolled past the oldest stored message.
     Older(String),
     /// A new message, or an answer in the thread of another one. `quote` is the id of a message in the same chat.
@@ -51,8 +59,6 @@ pub enum Command {
     FindPeople(String),
     /// Opens the direct chat with someone, and starts it if there is none. Answered with `Event::Direct`.
     Direct(String),
-    /// The thread on screen, which is compared with the server once per connection.
-    Thread(Option<String>),
     /// Send a failed message once more. It keeps its id, so the server can't store it twice.
     Retry(String),
     Discard(String),
@@ -146,11 +152,11 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
         let gate = Arc::new(Gate::new(Some(config.data.join("requests.log"))));
         let engine = Engine {
             store, api: Api::new(gate.clone()), gate, events, remember: config.remember, read_only: config.read_only, session: None, live: None, connected: false, synced: false,
-            syncing: false, cursor: None, open: None, opened_at: Instant::now(), current: HashSet::new(), checked: HashSet::new(),
+            syncing: false, cursor: None, open: vec![], current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
-            rules: None, people: HashSet::new(), thread: None, threads: HashSet::new(),
+            rules: None, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(config.data.clone()), photo: None,
         };
@@ -257,8 +263,8 @@ struct Engine {
     synced: bool,
     syncing: bool,
     cursor: Option<i64>,
-    open: Option<String>,
-    opened_at: Instant,
+    /// The chats on screen, and since when.
+    open: Vec<(Shown, Instant)>,
     /// Chats with nothing missing up to now. The live connection keeps them that way until it drops.
     current: HashSet<String>,
     /// Chats whose newest page was compared with the server on this connection, for edits and deletions.
@@ -287,7 +293,6 @@ struct Engine {
     rules: Option<Rules>,
     /// What was typed when the server was asked for people in this login.
     people: HashSet<String>,
-    thread: Option<String>,
     /// Threads compared with the server on this connection, or being compared.
     threads: HashSet<String>,
     downloads: VecDeque<Download>,
@@ -372,13 +377,13 @@ impl Engine {
             p.abort.abort();
         }
         self.no_picture.clear();
-        (self.rules, self.thread) = (None, None);
+        self.rules = None;
         self.people.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
         self.pages.clear();
         self.cursor = None;
-        self.open = None;
+        self.open.clear();
         self.refused.clear();
         if let Some(s) = self.session.take() {
             if let Ok(c) = credential(&s.server, &s.uid) {
@@ -497,24 +502,27 @@ impl Engine {
                 let api = self.api.clone();
                 self.job(async move { Done::Login(api.login(&server, &user, &password, code.as_deref()).await) });
             }
-            Command::Open(rid) => {
+            Command::Open(shown) => {
                 // A request nobody waits for any more is not sent.
-                self.cancel(|p| p.who == Who::User && Some(&p.rid) != rid.as_ref());
-                self.opened_at = Instant::now();
-                if let Some(rid) = &rid {
-                    self.refused.remove(rid);
+                self.cancel(|p| p.who == Who::User && !shown.iter().any(|s| s.rid == p.rid));
+                let before = std::mem::take(&mut self.open);
+                self.open = shown.into_iter().map(|s| {
+                    let since = before.iter().find(|(b, _)| b.rid == s.rid).map(|(_, since)| *since);
+                    if since.is_none() {
+                        self.refused.remove(&s.rid);
+                    }
+                    (s, since.unwrap_or_else(Instant::now))
+                }).collect();
+                let rids = |l: &[(Shown, Instant)]| l.iter().map(|(s, _)| s.rid.clone()).collect::<Vec<_>>();
+                if rids(&before) != rids(&self.open) {
+                    self.follow();
                 }
-                if let Some(l) = &self.live {
-                    let _ = l.asks.send(Ask::Open(rid.iter().cloned().collect()));
-                }
-                self.open = rid;
             }
             Command::Draft { rid, body } => self.store.set_draft(&rid, &body)?,
             Command::Discard(id) => if let Some(m) = self.store.outgoing(&id)? {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Thread(id) => self.thread = id,
             Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Show(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
@@ -1058,9 +1066,7 @@ impl Engine {
         match e {
             Live::Ready => {
                 self.connected = true;
-                if let (Some(l), Some(rid)) = (&self.live, &self.open) {
-                    let _ = l.asks.send(Ask::Open(vec![rid.clone()]));
-                }
+                self.follow();
                 if let Some(s) = self.session.clone() {
                     let api = self.api.clone();
                     self.job(async move { Done::Presence(api.presence(&s).await) });
@@ -1086,8 +1092,8 @@ impl Engine {
             }
             Live::Deleted { id } => {
                 self.store.delete_message(&id)?;
-                if let Some(rid) = &self.open {
-                    self.tell(Event::Messages(rid.clone()));
+                for (s, _) in &self.open {
+                    self.tell(Event::Messages(s.rid.clone()));
                 }
             }
             Live::Chat(s) => {
@@ -1152,13 +1158,14 @@ impl Engine {
             let (api, s) = (self.api.clone(), s.clone());
             self.job(async move { Done::Rules(api.rules(&s).await) });
         }
-        if let (Some(id), Some(rid)) = (self.thread.clone().filter(|id| !self.threads.contains(id)), self.open.clone()) {
+        let threads: Vec<(String, String)> = self.open.iter().filter_map(|(s, _)| Some((s.rid.clone(), s.thread.clone()?))).filter(|(_, id)| !self.threads.contains(id)).collect();
+        for (rid, id) in threads {
             self.threads.insert(id.clone());
             let (api, s, epoch, first) = (self.api.clone(), s.clone(), self.epoch, self.store.message(&id)?.is_none());
             self.job(async move { let result = api.thread(&s, &id, first).await; Done::Thread { id, rid, epoch, result } });
         }
-        // The chat on screen comes first.
-        if let Some(rid) = self.open.clone() {
+        // The chats on screen come first.
+        for rid in self.open.iter().map(|(s, _)| s.rid.clone()).collect::<Vec<_>>() {
             if !self.current.contains(&rid) && !self.refused.contains(&rid) {
                 self.fetch(&rid, None, Who::User)?;
             }
@@ -1169,9 +1176,9 @@ impl Engine {
             self.progress = progress;
             self.tell(Event::Progress { done: progress.0, total: progress.1 });
         }
-        // Then the open chat's edits and deletions, once it has been open for a moment. Then everything else, newest first.
-        let recheck = self.open.as_ref().filter(|rid| self.current.contains(*rid) && !self.checked.contains(*rid) && !self.refused.contains(*rid)
-            && self.opened_at.elapsed() > Duration::from_secs(2)).and_then(|rid| rooms.iter().find(|r| &r.rid == rid)).filter(|r| self.may_fill(r)).map(|r| r.rid.clone());
+        // Then their edits and deletions, once they have been open for a moment. Then everything else, newest first.
+        let recheck = self.open.iter().filter(|(s, since)| self.current.contains(&s.rid) && !self.checked.contains(&s.rid) && !self.refused.contains(&s.rid)
+            && since.elapsed() > Duration::from_secs(2)).filter_map(|(s, _)| rooms.iter().find(|r| r.rid == s.rid)).find(|r| self.may_fill(r)).map(|r| r.rid.clone());
         if let Some(rid) = &recheck {
             self.cancel(|p| p.who == Who::Background && &p.rid != rid);
         }
@@ -1184,6 +1191,13 @@ impl Engine {
         match next {
             Some(rid) => self.fetch(&rid, None, Who::Background),
             None => Ok(()),
+        }
+    }
+
+    /// Asks to hear who is writing in the chats on screen, and what is deleted there.
+    fn follow(&self) {
+        if let Some(l) = &self.live {
+            let _ = l.asks.send(Ask::Open(self.open.iter().map(|(s, _)| s.rid.clone()).collect()));
         }
     }
 

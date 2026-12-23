@@ -1,5 +1,5 @@
 //! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
-use rocketoxide_core::{avatars::Avatar, engine::{self, Command, Config, Event}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
+use rocketoxide_core::{avatars::Avatar, engine::{self, Command, Config, Event, Shown}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
 use serde_json::{Value, json};
 use std::io::BufRead;
 use std::time::Instant;
@@ -54,13 +54,18 @@ fn main() {
         }
     });
     let store = Store::open(&database).expect("database opens");
+    let mut shown: Vec<Shown> = vec![];
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
         let rid = || store.rooms().unwrap().into_iter().find(|r| r.name == rest).map(|r| r.rid);
         match word {
             "login" => engine.send(Command::Login { server: var("RO_SERVER"), user: var("RO_USER"), password: if rest.is_empty() { var("RO_PASS") } else { rest.into() }, code: None }),
-            "open" => engine.send(Command::Open(rid())),
+            // Several names stand for chats side by side.
+            "open" => {
+                shown = rest.split_whitespace().filter_map(|n| Some(Shown { rid: store.rooms().unwrap().into_iter().find(|r| r.name == n)?.rid, thread: None })).collect();
+                engine.send(Command::Open(shown.clone()));
+            }
             "older" => if let Some(rid) = rid() { engine.send(Command::Older(rid)) },
             // Paths hold no spaces, as the server sends them.
             "pictures" => engine.send(Command::Pictures(rest.split_whitespace().map(|p| Wanted { id: file_id(p).unwrap_or_default(), path: p.into() }).collect())),
@@ -117,7 +122,11 @@ fn main() {
             "find-people" => engine.send(Command::FindPeople(rest.into())),
             "people" => say(json!({"e": "known", "list": store.people(rest, 8).unwrap().iter().map(|p| &p.username).collect::<Vec<_>>()})),
             "direct" => engine.send(Command::Direct(rest.into())),
-            "thread" => engine.send(Command::Thread(Some(rest.into()).filter(|r: &String| !r.is_empty()))),
+            // In the first of them.
+            "thread" => {
+                shown[0].thread = Some(rest.into()).filter(|r: &String| !r.is_empty());
+                engine.send(Command::Open(shown.clone()));
+            }
             "message" => {
                 let m = store.message(rest).unwrap();
                 say(json!({"e": "message", "id": rest, "body": m.as_ref().map(|m| &m.body), "edited": m.as_ref().map(|m| m.edited), "thread": m.as_ref().map(|m| &m.thread), "extra": m.as_ref().map(|m| &m.extra),

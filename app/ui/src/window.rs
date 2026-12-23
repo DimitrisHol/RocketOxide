@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 mod listed;
+mod panes;
 mod picker;
 mod sending;
 mod thread;
@@ -42,6 +43,7 @@ mod typing;
 mod within;
 mod writing;
 
+pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use within::{FindInChat, Newer, Older};
 pub use writing::{Down, Take, Up};
 
@@ -59,6 +61,7 @@ pub fn keys() -> Vec<KeyBinding> {
     ];
     keys.extend(writing::keys());
     keys.extend(within::keys());
+    keys.extend(panes::keys());
     keys
 }
 
@@ -144,29 +147,15 @@ pub struct ChatWindow {
     progress: (usize, usize),
     list_scroll: UniformListScrollHandle,
 
-    open: Option<String>,
-    messages: Vec<Message>,
-    rows: Rc<Vec<Row>>,
-    marked: Option<SharedString>,
-    scroller: Entity<MessageScrollerState>,
-    /// False when showing the surroundings of an old search result that don't reach the present.
-    at_latest: bool,
-    around: bool,
-    asked_older: bool,
-    no_older: bool,
-    loading: Option<Instant>,
-    error: Option<SharedString>,
-
-    thread: Option<thread::Thread>,
-    within: Option<within::Within>,
+    /// What is on screen beside the list, from left to right. Never empty.
+    panes: Vec<panes::Pane>,
+    /// The active one.
+    at: usize,
+    /// There is no room for all of them, so only the active one shows.
+    narrow: bool,
     picker: Option<picker::Picker>,
-    /// The message the next one will quote.
-    quoting: Option<Message>,
-    /// The message being changed, and in which message box.
-    editing: Option<(Message, Place)>,
     /// The user is asked whether to really delete it.
     deleting: Option<Message>,
-    names: Option<writing::Names>,
     /// Files that go with the next message, under the id of its chat or thread.
     attached: HashMap<String, Vec<Attachment>>,
     uploads: Vec<sending::Upload>,
@@ -191,7 +180,6 @@ pub struct ChatWindow {
     chosen: usize,
     found_scroll: UniformListScrollHandle,
 
-    composer: Entity<TextareaState>,
     drafts: HashMap<String, String>,
     unsaved: HashSet<String>,
     notice: Option<(SharedString, Instant)>,
@@ -199,12 +187,6 @@ pub struct ChatWindow {
     read_only: bool,
     /// This window is the one in front.
     active: bool,
-    /// Marks the chat in view as read when it finishes. Dropping it cancels that.
-    reading: Option<(String, Task<()>)>,
-    /// Marked as unread by the user, so it stays that way until they open it again.
-    held: Option<String>,
-    /// The open chat keeps its place in the list: whether that is under "Unread".
-    kept: Option<(String, bool)>,
     /// Chats with a pop-up that may still be on screen.
     popped: HashSet<String>,
     pop_up_limit: popups::Limit,
@@ -231,7 +213,6 @@ impl ChatWindow {
             code_needed: false, busy: false, error: None,
         };
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats and messages (Ctrl+K)"));
-        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true));
         let handle = window.window_handle();
         let this = cx.weak_entity();
         cx.on_system_notification_response(move |answer, cx| {
@@ -242,14 +223,6 @@ impl ChatWindow {
             }).ok();
         });
         let mut subscriptions = vec![
-            cx.subscribe_in(&composer, window, |this, _, e: &InputEvent, window, cx| match e {
-                InputEvent::Change => {
-                    this.keep_draft(cx);
-                    this.look_for_name(Place::Chat, cx);
-                }
-                InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                _ => {}
-            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if pretend_active().is_none() {
                     this.active = window.is_window_active();
@@ -261,7 +234,7 @@ impl ChatWindow {
             }),
             cx.subscribe_in(&search, window, |this, _, e: &InputEvent, window, cx| match e {
                 InputEvent::Change => this.run_search(cx),
-                InputEvent::PressEnter { .. } => this.open_chosen(window, cx),
+                InputEvent::PressEnter { secondary, .. } => this.open_chosen(*secondary, window, cx),
                 _ => {}
             }),
             cx.observe_window_appearance(window, |_, window, cx| themes::apply_saved(window, cx)),
@@ -274,15 +247,14 @@ impl ChatWindow {
             }));
         }
         Self::listen(events, cx);
-        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom));
+        let first = panes::Pane::new(window, cx);
         Self {
             engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
-            list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
-            at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
-            thread: None, within: None, picker: None, quoting: None, editing: None, deleting: None, names: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, search,
+            picker: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
-            found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
-            active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            found_scroll: UniformListScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
+            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -327,7 +299,7 @@ impl ChatWindow {
                         cx.notify();
                     }
                     let over = this.notice.take_if(|(_, until)| *until <= Instant::now()).is_some();
-                    if this.forget_typing() || over || this.loading.is_some() || matches!(this.connection, Connection::Offline { .. }) {
+                    if this.forget_typing() || over || this.panes.iter().any(|p| p.loading.is_some()) || matches!(this.connection, Connection::Offline { .. }) {
                         cx.notify();
                     }
                 });
@@ -351,7 +323,9 @@ impl ChatWindow {
                 self.login.busy = false;
                 self.login.code_needed = code_needed;
                 self.login.error = reason.map(Into::into);
-                self.close_chat(cx);
+                self.panes.truncate(1);
+                self.at = 0;
+                self.close_chat(0, cx);
                 self.found = None;
                 self.drafts.clear();
                 self.unsaved.clear();
@@ -359,8 +333,7 @@ impl ChatWindow {
                 self.files.borrow_mut().forget();
                 avatars::forget(cx);
                 self.pictures.update(cx, |p, cx| p.clear(cx));
-                (self.viewing, self.thread, self.picker, self.quoting) = (None, None, None, None);
-                (self.editing, self.deleting, self.names, self.finding, self.expected) = (None, None, None, None, None);
+                (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
                 self.attached.clear();
                 self.uploads.clear();
                 clear_pop_ups(cx);
@@ -376,11 +349,11 @@ impl ChatWindow {
             Event::Offline { retry_in } => {
                 self.connection = Connection::Offline { until: Instant::now() + retry_in };
                 self.typing.clear();
-                self.loading = None;
+                self.panes.iter_mut().for_each(|p| p.loading = None);
             }
             Event::Stopped(why) => {
                 self.connection = Connection::Stopped(why.into());
-                self.loading = None;
+                self.panes.iter_mut().for_each(|p| p.loading = None);
             }
             Event::Rooms => {
                 self.load_rooms(cx);
@@ -392,10 +365,10 @@ impl ChatWindow {
                 self.expected = Some((rid, None));
                 self.open_expected(cx);
             }
-            Event::Messages(rid) => if self.open.as_ref() == Some(&rid) {
-                self.asked_older = false;
-                self.reload(cx);
-                self.reload_thread(&rid, cx);
+            Event::Messages(rid) => if let Some(i) = self.pane_with(&rid) {
+                self.panes[i].asked_older = false;
+                self.reload(i, cx);
+                self.reload_thread(i, cx);
             },
             Event::Statuses(list) => self.statuses.extend(list),
             Event::Typing { rid, thread, who, on } => self.someone_types(rid, thread, who, on),
@@ -414,13 +387,14 @@ impl ChatWindow {
                 self.expected = None;
                 self.say(why);
             }
-            Event::Loading { rid, wait } => if self.open.as_ref() == Some(&rid) {
-                self.loading = Some(Instant::now() + wait);
+            Event::Loading { rid, wait } => if let Some(i) = self.pane_with(&rid) {
+                self.panes[i].loading = Some(Instant::now() + wait);
             },
-            Event::Loaded { rid, error } => if self.open.as_ref() == Some(&rid) {
-                self.loading = None;
-                self.no_older |= error.is_some();
-                self.error = error.map(Into::into);
+            Event::Loaded { rid, error } => if let Some(i) = self.pane_with(&rid) {
+                let p = &mut self.panes[i];
+                p.loading = None;
+                p.no_older |= error.is_some();
+                p.error = error.map(Into::into);
             },
             Event::Progress { done, total } => self.progress = (done, total),
         }
@@ -469,8 +443,10 @@ impl ChatWindow {
     fn load_rooms(&mut self, cx: &mut Context<Self>) {
         self.rooms = self.store.rooms().unwrap_or_default();
         self.hidden = self.store.hidden().unwrap_or_default();
-        if self.open.as_ref().is_some_and(|rid| !self.rooms.iter().any(|r| &r.rid == rid)) {
-            self.close_chat(cx);
+        for i in (0..self.panes.len()).rev() {
+            if self.panes[i].open.as_ref().is_some_and(|rid| !self.rooms.iter().any(|r| &r.rid == rid)) {
+                self.close_chat(i, cx);
+            }
         }
         self.group();
         self.show_count(cx);
@@ -500,9 +476,9 @@ impl ChatWindow {
 
     fn hide(&mut self, rid: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.rooms.iter().find(|r| r.rid == rid).map(|r| r.display.clone()).filter(|_| !self.read_only) else { return };
-        if self.open.as_ref() == Some(&rid) {
-            self.close_chat(cx);
-            self.focus.focus(window, cx);
+        if let Some(i) = self.pane_with(&rid) {
+            self.close_chat(i, cx);
+            self.focus_chat(window, cx);
         }
         self.say(format!("{name} is hidden until someone writes there. Ctrl+K finds it."));
         self.engine.send(Command::Hide(rid));
@@ -510,7 +486,7 @@ impl ChatWindow {
     }
 
     fn is_unread(&self, r: &Room) -> bool {
-        self.kept.as_ref().filter(|(rid, _)| rid == &r.rid).map_or(r.unread > 0 || r.alert, |(_, unread)| *unread)
+        self.panes.iter().filter_map(|p| p.kept.as_ref()).find(|(rid, _)| rid == &r.rid).map_or(r.unread > 0 || r.alert, |(_, unread)| *unread)
     }
 
     fn group(&mut self) {
@@ -556,130 +532,14 @@ impl ChatWindow {
         }).detach();
     }
 
-    fn close_chat(&mut self, cx: &mut Context<Self>) {
-        self.close_thread();
-        self.close_within();
-        self.save_drafts();
-        (self.quoting, self.editing, self.names) = (None, None, None);
-        self.open = None;
-        (self.held, self.kept, self.reading) = (None, None, None);
-        self.messages.clear();
-        self.rows = Rc::default();
-        self.scroller.update(cx, |s, cx| s.reset(0, cx));
-        self.engine.send(Command::Open(None));
-    }
-
-    fn open_chat(&mut self, rid: String, hit: Option<&Message>, window: &mut Window, cx: &mut Context<Self>) {
-        let started = Instant::now();
-        self.messages = match hit {
-            Some(m) => {
-                let mut v = self.store.before(&rid, m.ts, 50).unwrap_or_default();
-                v.extend(self.store.since(&rid, m.ts, AROUND).unwrap_or_default());
-                v
-            }
-            None => self.store.latest(&rid, SCREEN).unwrap_or_default(),
-        };
-        self.around = hit.is_some();
-        self.at_latest = hit.is_none_or(|m| self.messages.iter().filter(|x| x.ts >= m.ts).count() < AROUND);
-        self.marked = hit.map(|m| m.id.clone().into());
-        (self.asked_older, self.no_older, self.loading, self.error) = (false, false, None, None);
-        self.rows = Rc::new(self.lines(&rid));
-        let database = started.elapsed();
-        let target = self.marked.as_ref().and_then(|id| self.rows.iter().position(|r| matches!(r, Row::Message { id: i, .. } | Row::Reply { id: i, .. } if i == id)));
-        let count = self.rows.len();
-        self.scroller.update(cx, |s, cx| {
-            s.reset(count, cx);
-            if let Some(ix) = target {
-                s.scroll_to_item(ix.saturating_sub(3), cx); // a few lines above it, for context
-            }
-        });
-        self.held = None;
-        if self.open.as_ref() != Some(&rid) {
-            self.close_thread();
-            self.close_within();
-            (self.quoting, self.editing, self.names, self.expected) = (None, None, None, None);
-            self.save_drafts();
-            self.engine.send(Command::Open(Some(rid.clone())));
-            if let Some(room) = self.rooms.iter().find(|r| r.rid == rid) {
-                self.kept = Some((rid.clone(), self.is_unread(room)));
-                let (text, hint) = (self.drafts.get(&rid).cloned().unwrap_or_default(), format!("Message {}", room.display));
-                self.open = Some(rid.clone());
-                self.composer.update(cx, |c, cx| {
-                    c.set_value(text, window, cx);
-                    c.set_placeholder(hint, window, cx);
-                });
-            }
-            self.group();
-        }
-        self.remove_pop_up(&rid, cx);
-        self.open = Some(rid);
-        self.focus_chat(window, cx);
-        self.timing = Some(Timing { what: if hit.is_some() { "open-result" } else { "open-chat" }, started, database, work: started.elapsed() });
-        cx.notify();
-    }
-
-    /// Reads the open chat again after a change, and replaces only the lines that differ.
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        let Some(rid) = self.open.clone() else { return };
-        self.messages = match self.messages.first() {
-            Some(first) if self.around || self.messages.len() >= SCREEN => {
-                self.store.since(&rid, first.ts, if self.at_latest { EVERYTHING } else { self.messages.len() })
-            }
-            _ => self.store.latest(&rid, SCREEN),
-        }.unwrap_or_default();
-        self.show(&rid, cx);
-    }
-
-    fn lines(&self, rid: &str) -> Vec<Row> {
-        let coverage = self.store.room(rid).ok().flatten().and_then(|r| r.coverage);
-        let outbox = if self.at_latest { self.store.outbox(rid).unwrap_or_default().into_iter().filter(|o| o.thread.is_none()).collect() } else { vec![] };
-        rows::build(&self.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox, Place::Chat)
-    }
-
-    fn show(&mut self, rid: &str, cx: &mut Context<Self>) {
-        let new = self.lines(rid);
-        if let Some((old, count)) = rows::difference(&self.rows, &new) {
-            self.scroller.update(cx, |s, cx| {
-                let hold = if s.is_following_tail() { None } else { rows::hold(&self.rows, &new, &old, s.logical_scroll_top()) };
-                s.splice(old, count, cx);
-                if let Some(top) = hold {
-                    s.scroll_to_offset(top, cx);
-                }
-            });
-            self.rows = Rc::new(new);
-            cx.notify();
-        }
-    }
-
-    /// Adds older messages from the database, or asks the server when it holds more than we do.
-    fn load_older(&mut self, cx: &mut Context<Self>) {
-        let (Some(rid), Some(first)) = (self.open.clone(), self.messages.first()) else { return };
-        let started = Instant::now();
-        let mut older = self.store.before(&rid, first.ts + 1, SCREEN).unwrap_or_default();
-        let database = started.elapsed();
-        older.retain(|m| m.ts < first.ts || !self.messages.iter().take_while(|x| x.ts == m.ts).any(|x| x.id == m.id));
-        if !older.is_empty() {
-            older.append(&mut self.messages);
-            self.messages = older;
-            self.show(&rid, cx);
-            self.timing = Some(Timing { what: "older", started, database, work: started.elapsed() });
-            return;
-        }
-        let more = self.store.room(&rid).ok().flatten().and_then(|r| r.coverage).is_none_or(|c| c.has_older);
-        if !more {
-            self.no_older = true;
-        } else if matches!(self.connection, Connection::Online) && !self.asked_older {
-            self.asked_older = true;
-            self.engine.send(Command::Older(rid));
-        }
-    }
-
     fn step_chat(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let order: Vec<usize> = self.items.iter().filter_map(|i| match i { Item::Chat(r) => Some(*r), _ => None }).collect();
+        // One that is open on the other side is passed over.
+        let free = |r: &usize| self.pane_with(&self.rooms[*r].rid).is_none_or(|i| i == self.at);
+        let order: Vec<usize> = self.items.iter().filter_map(|i| match i { Item::Chat(r) => Some(*r), _ => None }).filter(free).collect();
         if order.is_empty() {
             return;
         }
-        let at = order.iter().position(|r| Some(&self.rooms[*r].rid) == self.open.as_ref());
+        let at = order.iter().position(|r| Some(&self.rooms[*r].rid) == self.here().open.as_ref());
         let next = at.map_or(0, |i| (i as isize + by).clamp(0, order.len() as isize - 1) as usize);
         self.open_chat(self.rooms[order[next]].rid.clone(), None, window, cx);
         self.show_in_list();
@@ -687,19 +547,20 @@ impl ChatWindow {
 
     /// Scrolls the chat list to the open chat.
     fn show_in_list(&self) {
-        if let Some(line) = self.items.iter().position(|i| matches!(i, Item::Chat(r) if Some(&self.rooms[*r].rid) == self.open.as_ref())) {
+        if let Some(line) = self.items.iter().position(|i| matches!(i, Item::Chat(r) if Some(&self.rooms[*r].rid) == self.here().open.as_ref())) {
             self.list_scroll.scroll_to_item(line, ScrollStrategy::Center);
         }
     }
 
     // ---- writing, reading and pop-ups
 
-    fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        if self.is_editing(Place::Chat) {
+    fn keep_draft(&mut self, i: usize, cx: &mut Context<Self>) {
+        let p = &self.panes[i];
+        if p.is_editing(Place::Chat) {
             return;
         }
-        let Some(rid) = self.open.clone() else { return };
-        let text = self.composer.read(cx).value().to_string();
+        let Some(rid) = p.open.clone() else { return };
+        let text = p.composer.read(cx).value().to_string();
         self.keep_text(rid, text);
     }
 
@@ -719,13 +580,13 @@ impl ChatWindow {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_editing(Place::Chat) {
+        if self.here().is_editing(Place::Chat) {
             return self.save_edit(window, cx);
         }
-        let Some(rid) = self.open.clone().filter(|_| !self.read_only) else { return };
-        let body = self.composer.read(cx).value().to_string();
+        let Some(rid) = self.here().open.clone().filter(|_| !self.read_only) else { return };
+        let body = self.here().composer.read(cx).value().to_string();
         let (empty, files) = (body.trim().is_empty(), self.has_files(&rid));
-        if empty && files && self.quoting.is_some() {
+        if empty && files && self.here().quoting.is_some() {
             self.say("Write something to go with the quote.".into());
             return cx.notify();
         }
@@ -733,17 +594,17 @@ impl ChatWindow {
             return;
         }
         // A file can carry text but no quote, so that goes first as a message of its own.
-        let quote = self.quoting.take().map(|m| m.id);
+        let quote = self.here_mut().quoting.take().map(|m| m.id);
         if files && quote.is_none() {
             self.send_files(&rid, None, body);
         } else {
             self.engine.send(Command::Send { rid: rid.clone(), body, thread: None, quote });
             self.send_files(&rid, None, String::new());
         }
-        self.composer.update(cx, |c, cx| c.set_value("", window, cx));
-        self.keep_draft(cx);
-        if self.at_latest {
-            self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        self.here().composer.update(cx, |c, cx| c.set_value("", window, cx));
+        self.keep_draft(self.at, cx);
+        if self.here().at_latest {
+            self.here().scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         } else {
             self.open_chat(rid, None, window, cx);
         }
@@ -810,10 +671,10 @@ impl ChatWindow {
             },
             Act::Thread(id) => self.open_thread(id.into(), window, cx),
             Act::Quote(id) => {
-                if self.is_editing(Place::Chat) {
+                if self.here().is_editing(Place::Chat) {
                     self.stop_editing(window, cx);
                 }
-                self.quoting = self.store.message(&id).ok().flatten();
+                self.here_mut().quoting = self.store.message(&id).ok().flatten();
                 self.focus_chat(window, cx);
                 cx.notify();
             }
@@ -834,7 +695,7 @@ impl ChatWindow {
             Act::ShowInFolder(file) => cx.reveal_path(&file),
             Act::Retry(id) => self.engine.send(Command::Retry(id.into())),
             Act::Discard(id) => self.engine.send(Command::Discard(id.into())),
-            Act::UnreadFrom(id) => if let Some(rid) = self.open.clone() { self.mark_unread(rid, Some(id.into()), cx) },
+            Act::UnreadFrom(id) => if let Some(rid) = self.here().open.clone() { self.mark_unread(rid, Some(id.into()), cx) },
         }
     }
 
@@ -842,36 +703,11 @@ impl ChatWindow {
         if self.read_only {
             return;
         }
-        if self.open.as_ref() == Some(&rid) {
-            (self.held, self.kept) = (Some(rid.clone()), Some((rid.clone(), true)));
+        if let Some(i) = self.pane_with(&rid) {
+            (self.panes[i].held, self.panes[i].kept) = (Some(rid.clone()), Some((rid.clone(), true)));
         }
         self.engine.send(Command::Unread { rid, from });
         cx.notify();
-    }
-
-    /// The newest messages of an unread chat are in view, in the window in front.
-    fn looking(&self, cx: &App) -> Option<String> {
-        let rid = self.open.as_ref().filter(|rid| self.held.as_ref() != Some(rid))?;
-        let new = self.rooms.iter().any(|r| &r.rid == rid && (r.unread > 0 || r.mentions > 0 || r.alert));
-        let seen = self.active && self.at_latest && !self.scroller.read(cx).is_scrolled_up();
-        (new && seen && !self.read_only && matches!(self.connection, Connection::Online)).then(|| rid.clone())
-    }
-
-    fn notice_reading(&mut self, cx: &mut Context<Self>) {
-        let now = self.looking(cx);
-        if self.reading.as_ref().map(|(rid, _)| rid) == now.as_ref() {
-            return;
-        }
-        self.reading = now.map(|rid| (rid, cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(LOOKED_AT).await;
-            this.update(cx, |this, cx| {
-                if let Some(rid) = this.looking(cx) {
-                    this.remove_pop_up(&rid, cx);
-                    this.engine.send(Command::Read(rid));
-                }
-                this.reading = None;
-            }).ok();
-        })));
     }
 
     /// Takes away the chat's pop-up, on screen and in Windows' list.
@@ -882,7 +718,7 @@ impl ChatWindow {
     }
 
     fn pop_up(&mut self, n: Notification, cx: &mut Context<Self>) {
-        if self.active && self.open.as_ref() == Some(&n.rid) {
+        if self.in_view(&n.rid) {
             return;
         }
         let n = match self.pop_up_limit.next(Instant::now()) {
@@ -967,10 +803,13 @@ impl ChatWindow {
 
     /// Typing goes to the message box from here on, if there is one.
     fn focus_chat(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only || self.open.is_none() {
+        let p = self.here();
+        if self.read_only || p.open.is_none() {
             self.focus.focus(window, cx);
+        } else if p.thread.is_some() && !self.beside(window) {
+            self.focus_thread(window, cx); // it covers the chat
         } else {
-            self.composer.update(cx, |c, cx| c.focus(window, cx));
+            p.composer.update(cx, |c, cx| c.focus(window, cx));
         }
     }
 
@@ -980,13 +819,13 @@ impl ChatWindow {
             return cx.notify();
         }
         // One thing at a time, the innermost first.
-        if self.names.take().is_some() {
+        if self.here_mut().names.take().is_some() {
             return cx.notify();
         }
         if self.deleting.is_none() && self.picker.is_none() && self.found.is_none() && self.stop_editing(window, cx) {
             return;
         }
-        if self.deleting.take().is_some() || self.picker.take().is_some() || self.found.is_none() && (self.quoting.take().is_some() || self.close_within() || self.close_thread()) {
+        if self.deleting.take().is_some() || self.picker.take().is_some() || self.found.is_none() && (self.here_mut().quoting.take().is_some() || self.close_within() || self.close_thread()) {
             self.focus_chat(window, cx);
             return cx.notify();
         }
@@ -1011,23 +850,33 @@ impl ChatWindow {
         }
     }
 
-    fn open_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `aside` opens it beside the chat that is open now.
+    fn open_chosen(&mut self, aside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(found) = self.found.as_ref().and_then(|f| f.get(self.chosen)) else { return };
         match found {
             Found::Title(_) => {}
             Found::Person(p) => {
                 self.engine.send(Command::Direct(p.username.clone()));
                 self.close_search(window, cx);
+                if aside {
+                    self.aside("", window, cx); // a new chat, so no side shows it yet
+                }
             }
             Found::Chat(r) => {
                 let rid = r.rid.clone();
                 self.close_search(window, cx);
+                if aside {
+                    self.aside(&rid, window, cx);
+                }
                 self.go_to(rid, None, window, cx);
                 self.show_in_list();
             }
             // The results stay, so the next one is one key away.
             Found::Message { hit, .. } => {
                 let m = hit.message.clone();
+                if aside {
+                    self.aside(&m.rid, window, cx);
+                }
                 self.go_to(m.rid.clone(), Some(m), window, cx);
             }
         }
@@ -1035,9 +884,9 @@ impl ChatWindow {
 
     // ---- drawing
 
-    fn dot(&self, r: &Room, cx: &App) -> AnyElement {
+    fn dot(&self, r: &Room, ground: Hsla, cx: &App) -> AnyElement {
         let status = r.other_uid.as_ref().and_then(|u| self.statuses.get(u)).copied().unwrap_or_default();
-        avatars::chat(r, status, cx)
+        avatars::chat(r, status, ground, cx)
     }
 
     fn draw_item(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1046,7 +895,8 @@ impl ChatWindow {
             Item::Title(title) => div().h(px(30.)).px_3().pt_2().text_xs().font_semibold().text_color(t.muted_foreground).child(*title).into_any_element(),
             Item::Chat(r) => {
                 let r = &self.rooms[*r];
-                let (selected, unread) = (self.open.as_ref() == Some(&r.rid), r.unread > 0 || r.alert);
+                let (shown, unread) = (self.pane_with(&r.rid), r.unread > 0 || r.alert);
+                let selected = shown == Some(self.at);
                 let rid = r.rid.clone();
                 let (row_id, over) = (SharedString::from(format!("chat-{}", r.name)), if selected { t.list_active } else { t.list_hover });
                 let hide = (!self.read_only).then(|| {
@@ -1061,16 +911,27 @@ impl ChatWindow {
                 });
                 let row = h_flex().id(row_id.clone()).group(row_id).role(Role::Button).aria_label(r.display.clone())
                     .h(px(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
-                    .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.hover(|d| d.bg(t.list_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_chat(rid.clone(), None, window, cx)))
-                    .child(self.dot(r, cx))
+                    .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
+                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        if e.modifiers().control {
+                            this.aside(&rid, window, cx);
+                        }
+                        this.open_chat(rid.clone(), None, window, cx);
+                    }))
+                    .child(self.dot(r, t.sidebar, cx))
                     .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
                     .child(div().flex_none().relative().children(hide).when(r.unread > 0, |d| d.child(div().px_1p5().rounded_full().text_xs().text_color(t.primary_foreground)
                         .bg(if r.mentions > 0 { t.danger } else { t.primary }).child(r.unread.to_string()))));
                 let (this, rid, marked) = (cx.weak_entity(), r.rid.clone(), r.unread > 0 || r.alert);
                 div().w_full().px_2().child(row.test_support().context_menu(move |menu, _, _| {
-                    let (mark, hide, rid, other) = (this.clone(), this.clone(), rid.clone(), rid.clone());
-                    menu.item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).on_click(move |_, _, cx| {
+                    let (mark, hide, side) = (this.clone(), this.clone(), this.clone());
+                    let (rid, other, third) = (rid.clone(), rid.clone(), rid.clone());
+                    menu.item(PopupMenuItem::new("Open to the side").on_click(move |_, window, cx| {
+                        side.update(cx, |this, cx| {
+                            this.aside(&third, window, cx);
+                            this.open_chat(third.clone(), None, window, cx);
+                        }).ok();
+                    })).item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).on_click(move |_, _, cx| {
                         let rid = rid.clone();
                         mark.update(cx, |this, cx| if marked { this.engine.send(Command::Read(rid)) } else { this.mark_unread(rid, None, cx) }).ok();
                     })).item(PopupMenuItem::new("Hide").on_click(move |_, window, cx| {
@@ -1089,14 +950,14 @@ impl ChatWindow {
         }
         let row = h_flex().id(("found", i)).h(px(48.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(i == self.chosen, |d| d.bg(t.list_active)).when(i != self.chosen, |d| d.hover(|d| d.bg(t.list_hover)))
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 this.chosen = i;
-                this.open_chosen(window, cx);
+                this.open_chosen(e.modifiers().control, window, cx);
             }));
         let row = match f {
             Found::Person(p) => row.child(avatars::person(&p.username, &p.name, 20., cx)).child(v_flex().flex_1().min_w_0()
                 .child(div().truncate().child(p.name.clone())).child(div().text_xs().text_color(t.muted_foreground).truncate().child(p.username.clone()))),
-            Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
+            Found::Chat(r) => row.child(self.dot(r, t.sidebar, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
             Found::Message { line, marks, about, time, .. } => {
                 let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
                 row.child(v_flex().flex_1().min_w_0()
@@ -1118,7 +979,7 @@ impl ChatWindow {
                 .track_scroll(&self.list_scroll),
         };
         let (done, total) = self.progress;
-        v_flex().w(px(300.)).flex_none().h_full().border_r_1().border_color(border).bg(side)
+        v_flex().w(px(panes::LIST)).flex_none().h_full().border_r_1().border_color(border).bg(side)
             .child(div().key_context("ChatSearch").p_2().child(Input::new(&self.search).id("search").small().cleanable(true).aria_label("Search").prefix(Icon::new(IconName::Search).small().text_color(muted))))
             .children(self.draw_connection(cx))
             .child(list.flex_1().min_h_0().pb_2())
@@ -1148,50 +1009,15 @@ impl ChatWindow {
             })))))
     }
 
-    fn tools(&self, place: Place, cx: &mut Context<Self>) -> Tools {
+    fn tools(&self, i: usize, place: Place, cx: &mut Context<Self>) -> Tools {
         let this = cx.weak_entity();
-        let act: OnAct = Rc::new(move |act, window, cx| { this.update(cx, |this, cx| this.act(act, window, cx)).ok(); });
+        let act: OnAct = Rc::new(move |act, window, cx| {
+            this.update(cx, |this, cx| {
+                this.go_to_pane(i, window, cx);
+                this.act(act, window, cx);
+            }).ok();
+        });
         Tools { act, me: self.session.clone().unwrap_or_default(), files: self.files.clone(), pictures: self.pictures.clone(), place }
-    }
-
-    fn draw_chat(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tools = self.tools(Place::Chat, cx);
-        let t = cx.theme();
-        let (muted, border, over) = (t.muted_foreground, t.border, t.link.opacity(0.08));
-        let note: Option<SharedString> = match (&self.notice, &self.error, self.loading) {
-            (Some((n, _)), ..) => Some(n.clone()),
-            (None, Some(e), _) => Some(e.clone()),
-            (None, None, Some(until)) => Some(match until.saturating_duration_since(Instant::now()).as_secs() {
-                0 => "Loading…".into(),
-                s => format!("Loading in {s} s, to go easy on the server").into(),
-            }),
-            _ => None,
-        };
-        let Some(room) = self.open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid)) else {
-            return v_flex().size_full().items_center().justify_center().gap_2().text_color(muted).child("Pick a chat on the left, or press Ctrl+K to search.")
-                .children(note.map(|n| div().text_sm().child(n))).into_any_element();
-        };
-        let (rows, marked) = (self.rows.clone(), self.marked.clone());
-        v_flex().size_full().min_w_0().drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
-            .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| this.drop_files(Place::Chat, files, window, cx)))
-            .child(h_flex().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(border)
-                .child(self.dot(room, cx)).child(div().font_semibold().truncate().child(room.display.clone()))
-                .child(div().flex_1()).children(note.map(|n| div().text_xs().text_color(muted).child(n)))
-                .child(Button::new("find").ghost().small().icon(IconName::Search).tooltip("Search in this chat (Ctrl+F)").on_click(cx.listener(|this, _, window, cx| this.find_in_chat(window, cx)))))
-            .children(self.draw_within(room, cx))
-            .child(div().flex_1().min_h_0().child(
-                MessageScroller::new("messages", self.scroller.clone(), move |i, _, cx| match rows.get(i) {
-                    Some(row) => rows::draw(row, matches!((row, &marked), (Row::Message { id, .. } | Row::Reply { id, .. }, Some(m)) if id == m), &tools, cx),
-                    None => div().into_any_element(),
-                }).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
-            .when(!self.at_latest, |d| d.child(h_flex().flex_none().justify_center().py_1().child(Button::new("newest").small().label("Show newest messages")
-                .on_click(cx.listener(|this, _, window, cx| if let Some(rid) = this.open.clone() { this.open_chat(rid, None, window, cx) })))))
-            .child(if self.read_only {
-                div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only. Nothing is sent, and no chat is marked as read.").into_any_element()
-            } else {
-                self.draw_compose(Place::Chat, Textarea::new(&self.composer).accessibility_id("compose").aria_label("Message"), cx).into_any_element()
-            })
-            .into_any_element()
     }
 
     fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1236,9 +1062,11 @@ impl Render for ChatWindow {
         if self.session.is_none() {
             return self.draw_login(cx);
         }
-        if !self.no_older && !self.asked_older && !self.messages.is_empty() && self.scroller.read(cx).logical_scroll_top().item_ix < 10 {
+        self.follow_keyboard(window, cx);
+        let older: Vec<usize> = (0..self.panes.len()).filter(|i| self.wants_older(*i, cx)).collect();
+        for i in older {
             let this = cx.weak_entity();
-            window.defer(cx, move |_, cx| { this.update(cx, |this, cx| this.load_older(cx)).ok(); });
+            window.defer(cx, move |_, cx| { this.update(cx, |this, cx| this.load_older(i, cx)).ok(); });
         }
         self.notice_reading(cx);
         self.files.borrow_mut().wanted.clear();
@@ -1252,10 +1080,10 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &PreviousResult, _, cx| this.step_result(-1, cx)))
             .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
-            .on_action(cx.listener(|this, _: &MarkUnread, _, cx| if let Some(rid) = this.open.clone() { this.mark_unread(rid, None, cx) }))
+            .on_action(cx.listener(|this, _: &MarkUnread, _, cx| if let Some(rid) = this.here().open.clone() { this.mark_unread(rid, None, cx) }))
+            .on_key_down(cx.listener(|this, e, window, cx| this.typed_nowhere(e, window, cx)))
             .child(self.draw_side(cx))
-            .when(self.thread.is_none() || Self::beside(window), |d| d.child(div().flex_1().h_full().min_w_0().child(self.draw_chat(cx))))
-            .children(self.thread.as_ref().map(|t| self.draw_thread(t, window, cx)))
+            .children(self.draw_panes(window, cx))
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))

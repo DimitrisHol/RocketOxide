@@ -106,7 +106,8 @@ pub fn person(username: &str, name: &str, side: f32, cx: &App) -> AnyElement {
 }
 
 /// The picture of a chat in the lists. Direct chats have the status in the corner.
-pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
+/// `ground` is the colour behind it.
+pub fn chat(room: &Room, status: Status, ground: Hsla, cx: &App) -> AnyElement {
     let t = cx.theme();
     if room.kind != RoomKind::Direct {
         let sign = div().bg(t.muted).text_xs().text_color(t.muted_foreground).child(if room.kind == RoomKind::Channel { "#" } else { "◆" });
@@ -116,10 +117,10 @@ pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
         Status::Online => d.bg(t.success),
         Status::Away => d.bg(t.warning),
         Status::Busy => d.bg(t.danger),
-        Status::Offline => d.bg(t.sidebar).border_1().border_color(t.muted_foreground),
+        Status::Offline => d.bg(ground).border_1().border_color(t.muted_foreground),
     });
     div().relative().flex_none().child(person(&room.name, &room.display, 20., cx))
-        .child(div().absolute().right(px(-3.)).bottom(px(-3.)).size(px(11.)).rounded_full().bg(t.sidebar).flex().items_center().justify_center().child(dot))
+        .child(div().absolute().right(px(-3.)).bottom(px(-3.)).size(px(11.)).rounded_full().bg(ground).flex().items_center().justify_center().child(dot))
         .into_any_element()
 }
 

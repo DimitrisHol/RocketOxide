@@ -17,7 +17,7 @@ const VISIBLE: usize = 5;
 
 pub(super) struct Within {
     pub(super) rid: String,
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     /// The newest first. None until something was typed.
     hits: Option<Vec<Message>>,
     /// What they were found with.
@@ -32,30 +32,31 @@ pub(super) struct Within {
 
 impl ChatWindow {
     pub(super) fn find_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rid) = self.open.clone() else { return self.search.update(cx, |f, cx| f.focus(window, cx)) };
-        if self.within.is_none() {
+        let Some(rid) = self.here().open.clone() else { return self.search.update(cx, |f, cx| f.focus(window, cx)) };
+        if self.here().within.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search in this chat"));
             let typed = cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| match e {
                 InputEvent::Change => this.look_within(cx),
                 InputEvent::PressEnter { shift, .. } => this.step_within(if *shift { -1 } else { 1 }, window, cx),
                 _ => {}
             });
-            self.within = Some(Within { rid, input, hits: None, typed: "".into(), chosen: None, scroll: UniformListScrollHandle::new(), serial: Arc::default(), _typed: typed });
+            self.here_mut().within = Some(Within { rid, input, hits: None, typed: "".into(), chosen: None, scroll: UniformListScrollHandle::new(), serial: Arc::default(), _typed: typed });
         }
         self.focus_within(window, cx);
         cx.notify();
     }
 
     fn focus_within(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(w) = &self.within {
+        if let Some(w) = &self.here().within {
             w.input.update(cx, |f, cx| f.focus(window, cx));
         }
     }
 
     fn look_within(&mut self, cx: &mut Context<Self>) {
-        let Some(w) = &mut self.within else { return };
+        let Some(w) = &mut self.here_mut().within else { return };
         let (started, typed, rid) = (Instant::now(), w.input.read(cx).value().to_string(), w.rid.clone());
         let (current, serial) = (w.serial.clone(), w.serial.fetch_add(1, Ordering::Relaxed) + 1);
+        let same = current.clone();
         if typed.trim().is_empty() {
             (w.hits, w.chosen) = (None, None);
             return cx.notify();
@@ -70,7 +71,7 @@ impl ChatWindow {
                 })
             }).await;
             let Some((hits, typed, database)) = found else { return };
-            this.update(cx, |this, cx| if let Some(w) = this.within.as_mut().filter(|w| w.serial.load(Ordering::Relaxed) == serial) {
+            this.update(cx, |this, cx| if let Some(w) = this.panes.iter_mut().filter_map(|p| p.within.as_mut()).find(|w| Arc::ptr_eq(&w.serial, &same) && w.serial.load(Ordering::Relaxed) == serial) {
                 (w.hits, w.typed, w.chosen) = (Some(hits), typed.into(), None);
                 w.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 this.timing = Some(Timing { what: "find", started, database, work: started.elapsed() });
@@ -81,7 +82,7 @@ impl ChatWindow {
 
     /// Goes to an older or a newer message that was found, and shows it in the chat.
     pub(super) fn step_within(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(w) = &self.within else { return };
+        let Some(w) = &self.here().within else { return };
         let count = w.hits.as_ref().map_or(0, Vec::len);
         let next = match w.chosen { Some(i) => i as isize + by, None => 0 };
         if next >= 0 && (next as usize) < count {
@@ -90,7 +91,7 @@ impl ChatWindow {
     }
 
     fn show_within(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(w) = &mut self.within else { return };
+        let Some(w) = &mut self.here_mut().within else { return };
         let Some(m) = w.hits.as_ref().and_then(|h| h.get(i)).cloned() else { return };
         w.chosen = Some(i);
         w.scroll.scroll_to_item(i, ScrollStrategy::Center);
@@ -100,11 +101,11 @@ impl ChatWindow {
 
     /// True when it was open.
     pub(super) fn close_within(&mut self) -> bool {
-        self.within.take().is_some()
+        self.here_mut().within.take().is_some()
     }
 
-    pub(super) fn draw_within(&self, room: &Room, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let w = self.within.as_ref()?;
+    pub(super) fn draw_within(&self, pane: usize, room: &Room, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let w = self.panes[pane].within.as_ref()?;
         let t = cx.theme();
         let (muted, border) = (t.muted_foreground, t.border);
         let count = w.hits.as_ref().map_or(0, Vec::len);
@@ -135,13 +136,13 @@ impl ChatWindow {
                     cx.notify();
                 }))))
             .when(shown > 0, |d| d.child(div().h(px(LINE * shown as f32)).child(uniform_list("found-in-chat", count,
-                cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(i, cx)).collect::<Vec<_>>())).size_full().track_scroll(&w.scroll))))
+                cx.processor(move |this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(pane, i, cx)).collect::<Vec<_>>())).size_full().track_scroll(&w.scroll))))
             .children(back.map(|b| div().text_xs().text_color(muted).child(b))))
     }
 
-    fn draw_line(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn draw_line(&self, pane: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
-        let Some((w, m)) = self.within.as_ref().and_then(|w| Some((w, w.hits.as_ref()?.get(i)?))) else { return div().into_any_element() };
+        let Some((w, m)) = self.panes.get(pane).and_then(|p| p.within.as_ref()).and_then(|w| Some((w, w.hits.as_ref()?.get(i)?))) else { return div().into_any_element() };
         let (text, marks) = snippet(&m.all_text(), &w.typed);
         let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
         let chosen = w.chosen == Some(i);

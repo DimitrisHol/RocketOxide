@@ -41,16 +41,16 @@ fn pretend_chosen() -> Option<Vec<PathBuf>> {
 
 impl ChatWindow {
     /// The chat and thread a message box writes to.
-    fn target(&self, place: Place) -> Option<(String, Option<String>)> {
-        let rid = self.open.clone()?;
+    fn target(&self, i: usize, place: Place) -> Option<(String, Option<String>)> {
+        let rid = self.panes[i].open.clone()?;
         match place {
             Place::Chat => Some((rid, None)),
-            Place::Thread => self.thread.as_ref().map(|t| (rid, Some(t.id.clone()))),
+            Place::Thread => self.panes[i].thread.as_ref().map(|t| (rid, Some(t.id.clone()))),
         }
     }
 
     pub(super) fn choose_files(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((rid, thread)) = self.target(place) else { return };
+        let Some((rid, thread)) = self.target(self.at, place) else { return };
         let id = thread.unwrap_or(rid);
         if let Some(files) = pretend_chosen() {
             return self.attach_paths(id, files, cx);
@@ -62,7 +62,7 @@ impl ChatWindow {
     }
 
     pub(super) fn drop_files(&mut self, place: Place, files: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((rid, thread)) = self.target(place).filter(|_| !self.read_only) {
+        if let Some((rid, thread)) = self.target(self.at, place).filter(|_| !self.read_only) {
             window.activate_window();
             self.attach_paths(thread.unwrap_or(rid), files.paths().to_vec(), cx);
         }
@@ -70,7 +70,7 @@ impl ChatWindow {
 
     /// True if there was a picture or a file to take. Text goes into the message box as usual.
     pub(super) fn paste(&mut self, place: Place, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        let Some((rid, thread)) = self.target(place).filter(|_| !self.read_only) else { return false };
+        let Some((rid, thread)) = self.target(self.at, place).filter(|_| !self.read_only) else { return false };
         let id = thread.unwrap_or(rid);
         let files: Vec<PathBuf> = item.entries().iter().filter_map(|e| match e { ClipboardEntry::ExternalPaths(p) => Some(p.paths().to_vec()), _ => None }).flatten().collect();
         if !files.is_empty() {
@@ -150,8 +150,8 @@ impl ChatWindow {
     }
 
     /// The files above a message box: those that will go with the next message, and those on their way.
-    pub(super) fn draw_files(&self, place: Place, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some((rid, thread)) = self.target(place) else { return vec![] };
+    pub(super) fn draw_files(&self, i: usize, place: Place, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some((rid, thread)) = self.target(i, place) else { return vec![] };
         let t = cx.theme();
         let (muted, back, danger) = (t.muted_foreground, t.muted.opacity(0.5), t.danger);
         let line = |id: SharedString, name: &str| h_flex().id(id).test_support().mb_1().px_3().py_1().gap_2().rounded_md().bg(back).text_xs()

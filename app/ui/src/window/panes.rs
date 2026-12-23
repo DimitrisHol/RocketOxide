@@ -1,0 +1,480 @@
+//! The chats on screen: one, or two side by side. Each has its own messages, message box, thread and search.
+
+use super::*;
+use gpui_kit::base::TextSelection;
+use rocketoxide_core::engine::Shown;
+
+actions!(panes, [Split, ClosePane, LeftPane, RightPane]);
+
+pub(super) fn keys() -> [KeyBinding; 4] {
+    [KeyBinding::new("ctrl-\\", Split, None), KeyBinding::new("ctrl-w", ClosePane, None), KeyBinding::new("alt-left", LeftPane, None), KeyBinding::new("alt-right", RightPane, None)]
+}
+
+const MOST: usize = 2;
+/// The list of chats.
+pub(super) const LIST: f32 = 300.;
+/// In less room than this only the active side is shown.
+const NARROWEST: f32 = 300.;
+/// In less room than this a thread takes the place of its chat.
+const WITH_THREAD: f32 = 700.;
+
+pub(super) struct Pane {
+    pub(super) open: Option<String>,
+    pub(super) messages: Vec<Message>,
+    pub(super) rows: Rc<Vec<Row>>,
+    pub(super) marked: Option<SharedString>,
+    pub(super) scroller: Entity<MessageScrollerState>,
+    /// False when showing the surroundings of an old search result that don't reach the present.
+    pub(super) at_latest: bool,
+    around: bool,
+    pub(super) asked_older: bool,
+    pub(super) no_older: bool,
+    pub(super) loading: Option<Instant>,
+    pub(super) error: Option<SharedString>,
+
+    pub(super) thread: Option<thread::Thread>,
+    pub(super) within: Option<within::Within>,
+    pub(super) composer: Entity<TextareaState>,
+    /// The message the next one will quote.
+    pub(super) quoting: Option<Message>,
+    /// The message being changed, and in which message box.
+    pub(super) editing: Option<(Message, Place)>,
+    pub(super) names: Option<writing::Names>,
+
+    /// Marks the chat as read when it finishes. Dropping it cancels that.
+    reading: Option<(String, Task<()>)>,
+    /// Marked as unread by the user, so it stays that way until they open it again.
+    pub(super) held: Option<String>,
+    /// The chat keeps its place in the list: whether that is under "Unread".
+    pub(super) kept: Option<(String, bool)>,
+    _typed: Subscription,
+}
+
+impl Pane {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<ChatWindow>) -> Self {
+        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true));
+        let typed = cx.subscribe_in(&composer, window, |this, c, e: &InputEvent, window, cx| {
+            let Some(i) = this.panes.iter().position(|p| &p.composer == c) else { return };
+            match e {
+                InputEvent::Change => {
+                    this.keep_draft(i, cx);
+                    this.look_for_name(i, Place::Chat, cx);
+                }
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.at = i;
+                    this.send(window, cx);
+                }
+                _ => {}
+            }
+        });
+        Self {
+            open: None, messages: vec![], rows: Rc::default(), marked: None, scroller: cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom)),
+            at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None,
+            thread: None, within: None, composer, quoting: None, editing: None, names: None, reading: None, held: None, kept: None, _typed: typed,
+        }
+    }
+
+    pub(super) fn is_editing(&self, place: Place) -> bool {
+        self.editing.as_ref().is_some_and(|(_, p)| *p == place)
+    }
+
+    /// Everything here that can have the keyboard.
+    fn boxes(&self, cx: &App) -> Vec<FocusHandle> {
+        [Some(self.composer.focus_handle(cx)), self.thread.as_ref().map(|t| t.composer.focus_handle(cx)), self.within.as_ref().map(|w| w.input.focus_handle(cx))].into_iter().flatten().collect()
+    }
+}
+
+/// Along the top of the side that the keys go to.
+pub(super) fn active_line(color: Hsla) -> Div {
+    div().absolute().top_0().left_0().right_0().h(px(2.)).bg(color)
+}
+
+impl ChatWindow {
+    /// The side that the keys and the chat list work on.
+    pub(super) fn here(&self) -> &Pane {
+        &self.panes[self.at]
+    }
+
+    pub(super) fn here_mut(&mut self) -> &mut Pane {
+        &mut self.panes[self.at]
+    }
+
+    pub(super) fn pane_with(&self, rid: &str) -> Option<usize> {
+        self.panes.iter().position(|p| p.open.as_deref() == Some(rid))
+    }
+
+    pub(super) fn is_split(&self) -> bool {
+        self.panes.len() > 1
+    }
+
+    fn on_screen(&self, i: usize) -> bool {
+        i == self.at || !self.narrow
+    }
+
+    /// Whether a thread is shown beside its chat and not instead of it.
+    pub(super) fn beside(&self, window: &Window) -> bool {
+        let shown = if self.narrow { 1 } else { self.panes.len() };
+        (f32::from(window.viewport_size().width) - LIST) / shown as f32 >= WITH_THREAD
+    }
+
+    /// Tells the engine what is on screen.
+    pub(super) fn tell_open(&self) {
+        let shown = |p: &Pane| Some(Shown { rid: p.open.clone()?, thread: p.thread.as_ref().map(|t| t.id.clone()) });
+        self.engine.send(Command::Open(self.panes.iter().filter_map(shown).collect()));
+    }
+
+    // ---- two sides
+
+    pub(super) fn go_to_pane(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i != self.at && i < self.panes.len() {
+            self.here_mut().names = None;
+            self.at = i;
+            self.focus_chat(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Makes another side the one where the next chat opens.
+    fn other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.here_mut().names = None;
+        if self.panes.len() < MOST {
+            self.panes.push(Pane::new(window, cx));
+            self.at = self.panes.len() - 1;
+        } else {
+            self.at = (self.at + 1) % self.panes.len();
+        }
+    }
+
+    /// Before opening a chat: beside the one that is open now, if there is one.
+    pub(super) fn aside(&mut self, rid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.here().open.is_some() && self.pane_with(rid).is_none() {
+            self.other_pane(window, cx);
+        }
+    }
+
+    pub(super) fn split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_split() {
+            return self.go_to_pane((self.at + 1) % self.panes.len(), window, cx);
+        }
+        if self.here().open.is_some() {
+            self.other_pane(window, cx);
+        }
+        // The next thing is to say which chat.
+        self.search.update(cx, |f, cx| f.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_pane(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.is_split() {
+            self.close_chat(i, cx);
+            self.group();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn step_pane(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.at.checked_add_signed(by).filter(|i| *i < self.panes.len()) {
+            Some(i) => {
+                self.go_to_pane(i, window, cx);
+                self.show_in_list();
+            }
+            None => cx.propagate(),
+        }
+    }
+
+    /// The side with the keyboard is the active one, however it got there.
+    pub(super) fn follow_keyboard(&mut self, window: &Window, cx: &App) {
+        let has = |p: &Pane| p.boxes(cx).iter().any(|b| b.is_focused(window));
+        if self.is_split() && !has(self.here()) && let Some(i) = self.panes.iter().position(has) {
+            self.at = i;
+        }
+        self.narrow = self.is_split() && f32::from(window.viewport_size().width) < LIST + self.panes.len() as f32 * NARROWEST;
+    }
+
+    /// A click on a message leaves the keyboard with no text box. It goes back to the one beside it, unless
+    /// there is selected text now, which Ctrl+C has to reach.
+    pub(super) fn after_click(&self, place: Place, cx: &Context<Self>) -> impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static {
+        let this = cx.weak_entity();
+        move |_, window, cx| {
+            let this = this.clone();
+            window.defer(cx, move |window, cx| {
+                let selected = TextSelection::has_selection(window, cx);
+                this.update(cx, |this, cx| if !selected && this.nobody_types(window) {
+                    match place { Place::Chat => this.focus_chat(window, cx), Place::Thread => this.focus_thread(window, cx) }
+                }).ok();
+            });
+        }
+    }
+
+    /// A chat is open, and what is typed goes nowhere.
+    fn nobody_types(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) && self.here().open.is_some() && !self.read_only && self.viewing.is_none() && self.deleting.is_none() && self.picker.is_none()
+    }
+
+    /// Letters typed while some text is selected belong to the message.
+    pub(super) fn typed_nowhere(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (key, m) = (&e.keystroke, &e.keystroke.modifiers);
+        let Some(text) = key.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) else { return };
+        if m.control || m.alt || m.platform || !self.nobody_types(window) {
+            return;
+        }
+        self.focus_chat(window, cx);
+        let p = self.here();
+        let input = p.thread.as_ref().filter(|_| !self.beside(window)).map_or(&p.composer, |t| &t.composer);
+        input.update(cx, |c, cx| c.insert(text, window, cx));
+        cx.stop_propagation(); // or it would be typed twice
+    }
+
+    // ---- the chat of one side
+
+    /// Closes the chat, and its side too if there is another one.
+    pub(super) fn close_chat(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.save_drafts();
+        if self.is_split() {
+            let boxes = self.panes.remove(i).boxes(cx);
+            if self.at > i || self.at == self.panes.len() {
+                self.at -= 1;
+            }
+            let (window, this) = (self.window, cx.weak_entity());
+            cx.defer(move |cx| {
+                window.update(cx, |_, window, cx| if boxes.iter().any(|b| b.is_focused(window)) {
+                    this.update(cx, |this, cx| this.focus_chat(window, cx)).ok();
+                }).ok();
+            });
+        } else {
+            let p = &mut self.panes[i];
+            (p.open, p.thread, p.within, p.quoting, p.editing, p.names) = (None, None, None, None, None, None);
+            (p.held, p.kept, p.reading, p.loading, p.error) = (None, None, None, None, None);
+            p.messages.clear();
+            p.rows = Rc::default();
+            p.scroller.update(cx, |s, cx| s.reset(0, cx));
+        }
+        self.tell_open();
+    }
+
+    /// Opens a chat on the active side, or goes to the side that shows it already.
+    pub(super) fn open_chat(&mut self, rid: String, hit: Option<&Message>, window: &mut Window, cx: &mut Context<Self>) {
+        let started = Instant::now();
+        if let Some(i) = self.pane_with(&rid).filter(|i| *i != self.at) {
+            self.here_mut().names = None;
+            self.at = i;
+        }
+        let p = &mut self.panes[self.at];
+        p.messages = match hit {
+            Some(m) => {
+                let mut v = self.store.before(&rid, m.ts, 50).unwrap_or_default();
+                v.extend(self.store.since(&rid, m.ts, AROUND).unwrap_or_default());
+                v
+            }
+            None => self.store.latest(&rid, SCREEN).unwrap_or_default(),
+        };
+        p.around = hit.is_some();
+        p.at_latest = hit.is_none_or(|m| p.messages.iter().filter(|x| x.ts >= m.ts).count() < AROUND);
+        p.marked = hit.map(|m| m.id.clone().into());
+        (p.asked_older, p.no_older, p.loading, p.error) = (false, false, None, None);
+        let rows = Rc::new(self.lines(self.at, &rid));
+        let database = started.elapsed();
+        let p = &mut self.panes[self.at];
+        p.rows = rows;
+        let target = p.marked.as_ref().and_then(|id| p.rows.iter().position(|r| matches!(r, Row::Message { id: i, .. } | Row::Reply { id: i, .. } if i == id)));
+        let count = p.rows.len();
+        p.scroller.update(cx, |s, cx| {
+            s.reset(count, cx);
+            if let Some(ix) = target {
+                s.scroll_to_item(ix.saturating_sub(3), cx); // a few lines above it, for context
+            }
+        });
+        p.held = None;
+        if p.open.as_ref() != Some(&rid) {
+            (p.quoting, p.editing, p.names, p.thread, p.within) = (None, None, None, None, None);
+            p.open = Some(rid.clone());
+            self.expected = None;
+            self.save_drafts();
+            self.tell_open();
+            if let Some(room) = self.rooms.iter().find(|r| r.rid == rid) {
+                let (unread, text, hint) = (self.is_unread(room), self.drafts.get(&rid).cloned().unwrap_or_default(), format!("Message {}", room.display));
+                let p = &mut self.panes[self.at];
+                p.kept = Some((rid.clone(), unread));
+                p.composer.update(cx, |c, cx| {
+                    c.set_value(text, window, cx);
+                    c.set_placeholder(hint, window, cx);
+                });
+            }
+            self.group();
+        }
+        self.remove_pop_up(&rid, cx);
+        self.focus_chat(window, cx);
+        self.timing = Some(Timing { what: if hit.is_some() { "open-result" } else { "open-chat" }, started, database, work: started.elapsed() });
+        cx.notify();
+    }
+
+    /// Reads the chat again after a change, and replaces only the lines that differ.
+    pub(super) fn reload(&mut self, i: usize, cx: &mut Context<Self>) {
+        let p = &mut self.panes[i];
+        let Some(rid) = p.open.clone() else { return };
+        p.messages = match p.messages.first() {
+            Some(first) if p.around || p.messages.len() >= SCREEN => {
+                self.store.since(&rid, first.ts, if p.at_latest { EVERYTHING } else { p.messages.len() })
+            }
+            _ => self.store.latest(&rid, SCREEN),
+        }.unwrap_or_default();
+        self.show(i, &rid, cx);
+    }
+
+    fn lines(&self, i: usize, rid: &str) -> Vec<Row> {
+        let p = &self.panes[i];
+        let coverage = self.store.room(rid).ok().flatten().and_then(|r| r.coverage);
+        let outbox = if p.at_latest { self.store.outbox(rid).unwrap_or_default().into_iter().filter(|o| o.thread.is_none()).collect() } else { vec![] };
+        rows::build(&p.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox, Place::Chat)
+    }
+
+    fn show(&mut self, i: usize, rid: &str, cx: &mut Context<Self>) {
+        let new = self.lines(i, rid);
+        let p = &mut self.panes[i];
+        if let Some((old, count)) = rows::difference(&p.rows, &new) {
+            p.scroller.update(cx, |s, cx| {
+                let hold = if s.is_following_tail() { None } else { rows::hold(&p.rows, &new, &old, s.logical_scroll_top()) };
+                s.splice(old, count, cx);
+                if let Some(top) = hold {
+                    s.scroll_to_offset(top, cx);
+                }
+            });
+            p.rows = Rc::new(new);
+            cx.notify();
+        }
+    }
+
+    /// The user has scrolled close to the first message that is loaded.
+    pub(super) fn wants_older(&self, i: usize, cx: &App) -> bool {
+        let p = &self.panes[i];
+        self.on_screen(i) && !p.no_older && !p.asked_older && !p.messages.is_empty() && p.scroller.read(cx).logical_scroll_top().item_ix < 10
+    }
+
+    /// Adds older messages from the database, or asks the server when it holds more than we do.
+    pub(super) fn load_older(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(p) = self.panes.get_mut(i) else { return };
+        let (Some(rid), Some(first)) = (p.open.clone(), p.messages.first()) else { return };
+        let started = Instant::now();
+        let mut older = self.store.before(&rid, first.ts + 1, SCREEN).unwrap_or_default();
+        let database = started.elapsed();
+        older.retain(|m| m.ts < first.ts || !p.messages.iter().take_while(|x| x.ts == m.ts).any(|x| x.id == m.id));
+        if !older.is_empty() {
+            older.append(&mut p.messages);
+            p.messages = older;
+            self.show(i, &rid, cx);
+            self.timing = Some(Timing { what: "older", started, database, work: started.elapsed() });
+            return;
+        }
+        let more = self.store.room(&rid).ok().flatten().and_then(|r| r.coverage).is_none_or(|c| c.has_older);
+        if !more {
+            p.no_older = true;
+        } else if matches!(self.connection, Connection::Online) && !p.asked_older {
+            p.asked_older = true;
+            self.engine.send(Command::Older(rid));
+        }
+    }
+
+    // ---- reading
+
+    /// The newest messages of an unread chat are in view, in the window in front.
+    fn looking(&self, i: usize, cx: &App) -> Option<String> {
+        let p = &self.panes[i];
+        let rid = p.open.as_ref().filter(|rid| p.held.as_ref() != Some(rid) && self.on_screen(i))?;
+        let new = self.rooms.iter().any(|r| &r.rid == rid && (r.unread > 0 || r.mentions > 0 || r.alert));
+        let seen = self.active && p.at_latest && !p.scroller.read(cx).is_scrolled_up();
+        (new && seen && !self.read_only && matches!(self.connection, Connection::Online)).then(|| rid.clone())
+    }
+
+    pub(super) fn notice_reading(&mut self, cx: &mut Context<Self>) {
+        for i in 0..self.panes.len() {
+            let now = self.looking(i, cx);
+            if self.panes[i].reading.as_ref().map(|(rid, _)| rid) == now.as_ref() {
+                continue;
+            }
+            self.panes[i].reading = now.map(|rid| (rid.clone(), cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(LOOKED_AT).await;
+                this.update(cx, |this, cx| {
+                    let Some(i) = this.pane_with(&rid) else { return };
+                    if this.looking(i, cx).is_some() {
+                        this.remove_pop_up(&rid, cx);
+                        this.engine.send(Command::Read(rid));
+                    }
+                    this.panes[i].reading = None;
+                }).ok();
+            })));
+        }
+    }
+
+    /// The user sees new messages of this chat as they come.
+    pub(super) fn in_view(&self, rid: &str) -> bool {
+        self.active && self.pane_with(rid).is_some_and(|i| self.on_screen(i))
+    }
+
+    // ---- drawing
+
+    pub(super) fn draw_panes(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (border, beside) = (cx.theme().border, self.beside(window));
+        (0..self.panes.len()).filter(|i| self.on_screen(*i)).map(|i| {
+            let thread = self.panes[i].thread.as_ref();
+            // The name keeps what is in one side apart from the same things in the other.
+            h_flex().id(("pane", i)).flex_1().h_full().min_w_0().items_start().when(i > 0 && !self.narrow, |d| d.border_l_1().border_color(border))
+                .capture_any_mouse_down(cx.listener(move |this, _, window, cx| this.go_to_pane(i, window, cx)))
+                .when(thread.is_none() || beside, |d| d.child(div().flex_1().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Chat, cx)).child(self.draw_chat(i, cx))))
+                .children(thread.map(|t| self.draw_thread(i, t, window, cx)))
+                .test_support().into_any_element()
+        }).collect()
+    }
+
+    fn draw_chat(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.panes[i];
+        let (tools, active) = (self.tools(i, Place::Chat, cx), i == self.at);
+        let t = cx.theme();
+        let (muted, border, over, accent) = (t.muted_foreground, t.border, t.link.opacity(0.08), t.link);
+        let note: Option<SharedString> = match (&self.notice, &p.error, p.loading) {
+            (Some((n, _)), ..) if active => Some(n.clone()),
+            (_, Some(e), _) => Some(e.clone()),
+            (_, None, Some(until)) => Some(match until.saturating_duration_since(Instant::now()).as_secs() {
+                0 => "Loading…".into(),
+                s => format!("Loading in {s} s, to go easy on the server").into(),
+            }),
+            _ => None,
+        };
+        let room = p.open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid));
+        let head = h_flex().relative().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(border)
+            .when(self.is_split() && active, |d| d.child(active_line(accent)));
+        let close = self.is_split().then(|| Button::new("close-pane").ghost().small().icon(IconName::Close).tooltip("Close this side (Ctrl+W)")
+            .on_click(cx.listener(move |this, _, _, cx| this.close_pane(i, cx))));
+        let Some(room) = room else {
+            return v_flex().size_full().when(self.is_split(), |d| d.child(head.child(div().flex_1()).children(close)))
+                .child(v_flex().flex_1().items_center().justify_center().gap_2().px_5().text_center().text_color(muted).child("Pick a chat on the left, or press Ctrl+K to search.")
+                    .children(note.map(|n| div().text_sm().child(n)))).into_any_element();
+        };
+        let (rows, marked) = (p.rows.clone(), p.marked.clone());
+        v_flex().size_full().min_w_0().drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
+            .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
+                this.go_to_pane(i, window, cx);
+                this.drop_files(Place::Chat, files, window, cx);
+            }))
+            .child(head.child(self.dot(room, t.background, cx)).child(div().min_w_0().font_semibold().truncate().when(!active, |d| d.text_color(muted)).child(room.display.clone()))
+                .child(div().flex_1()).children(note.map(|n| div().min_w_0().truncate().text_xs().text_color(muted).child(n)))
+                .child(Button::new("find").ghost().small().icon(IconName::Search).tooltip("Search in this chat (Ctrl+F)").on_click(cx.listener(|this, _, window, cx| this.find_in_chat(window, cx))))
+                .when(!self.is_split() || self.narrow, |d| d.child(Button::new("split").ghost().small().icon(icon("columns-2"))
+                    .tooltip(if self.narrow { "Show the other chat. The window is too narrow for both (Alt+Left, Alt+Right)" } else { "Open another chat beside this one (Ctrl+\\)" })
+                    .on_click(cx.listener(|this, _, window, cx| this.split(window, cx)))))
+                .children(close))
+            .children(self.draw_within(i, room, cx))
+            .child(div().flex_1().min_h_0().child(
+                MessageScroller::new("messages", p.scroller.clone(), move |i, _, cx| match rows.get(i) {
+                    Some(row) => rows::draw(row, matches!((row, &marked), (Row::Message { id, .. } | Row::Reply { id, .. }, Some(m)) if id == m), &tools, cx),
+                    None => div().into_any_element(),
+                }).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
+            .when(!p.at_latest, |d| d.child(h_flex().flex_none().justify_center().py_1().child(Button::new("newest").small().label("Show newest messages")
+                .on_click(cx.listener(|this, _, window, cx| if let Some(rid) = this.here().open.clone() { this.open_chat(rid, None, window, cx) })))))
+            .child(if self.read_only {
+                div().flex_none().px_5().py_2().border_t_1().border_color(border).text_xs().text_color(muted).child("Read-only. Nothing is sent, and no chat is marked as read.").into_any_element()
+            } else {
+                self.draw_compose(i, Place::Chat, Textarea::new(&p.composer).accessibility_id("compose").aria_label("Message"), cx).into_any_element()
+            })
+            .into_any_element()
+    }
+}

@@ -1,7 +1,7 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
-use crate::window::{self, CloseSearch, Down, FindInChat, FocusSearch, MarkUnread, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, Take, Timing, Up};
+use crate::window::{self, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, RightPane, Split, Take, Timing, Up};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
@@ -83,6 +83,10 @@ fn table() -> Vec<Entry> {
         entry("Chats", "Search in this chat", FindInChat).also("find messages"),
         entry("Chats", "Previous search result", PreviousResult).at("in search").does(FocusSearch),
         entry("Chats", "Next search result", NextResult).at("in search").does(FocusSearch),
+        entry("Two chats", "Open another chat beside this one", Split).also("split screen side vertical second"),
+        entry("Two chats", "Go to the chat on the left", LeftPane).also("split side switch focus"),
+        entry("Two chats", "Go to the chat on the right", RightPane).also("split side switch focus"),
+        entry("Two chats", "Close this side", ClosePane).also("split screen remove"),
         entry("Messages", "Newer message found", Newer).at("in the search of a chat").does(FindInChat),
         entry("Messages", "Older message found", Older).at("in the search of a chat").does(FindInChat),
         entry("Messages", "Edit your last message", Up).at("in an empty message box").does(EditLast).also("change correct").writes(),
@@ -426,10 +430,12 @@ mod tests {
         }
         assert_eq!(found("shift+enter", false), ["New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
-        let all_ctrl = ["Search chats and messages", "Search in this chat", "Show the shortcuts", "Choose a theme", "Mark a theme as favourite"];
+        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show the shortcuts", "Choose a theme", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
-        assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread"]);
+        assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);
+        assert_eq!(found("ctrl \\", false), ["Open another chat beside this one"]);
+        assert_eq!(found("split", false).len(), 4);
         assert_eq!(found("ctrl+sh", false), ["Show the shortcuts"], "half a key");
         assert_eq!(found("esc", false), ["Close the theme list", "Close, or stop quoting or editing"]);
         assert!(found("ctrl q", false).is_empty());

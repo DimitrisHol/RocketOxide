@@ -38,7 +38,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 5. **Themes.** Omarchy's 24, picked with Ctrl+T or the "Theme" button. "Follow Windows" is the default. Colours that were hard to read are adjusted, and the status dots are always green, amber and red.
 
 6. **Formatting and pictures.** Text looks as it does in the official client, checked against its own parser with 76,000 messages. Pictures show in the chat, larger with a click, and files go to the Downloads folder.
-7. **Threads, quotes and reactions.** A thread opens beside the chat, or instead of it in a narrow window. The chat shows each answer as one line.
+7. **Threads, quotes and reactions.** A thread opens beside the chat, or instead of it in a narrow window. The chat shows each answer as one line. A quote is one line above its answer, with the photo and name of who wrote it, and a click goes there.
 8. **Editing and deleting** your own messages. Deleting asks first. Up at the start of the message box edits the last one, and then the ones before it, as in the official client. A message with unsaved changes is not left that way.
 9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing. Emoji are suggested the same way after a colon and two letters.
 10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
@@ -73,7 +73,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - **Edits, reactions and deletions** show at once, and are taken back with the reason if the server refuses.
 - **Pictures** are fetched only when they are on screen for a moment, and kept on this PC. Nothing is fetched from other websites, so no link previews with pictures.
 - **Profile photos** are asked for only for who is on screen. The server says in the list of who is online, and in the list of chats, who has one and when it changed. Someone it says nothing about is asked for once, and "no photo" is remembered for 7 days. `/avatar` is not part of the API and takes the login as cookies, never in the address.
-- **Text that looks like a command,** such as `/invite`, is not sent, because the server would post it as plain text.
+- **Text that looks like a command,** such as `/invite`, is not sent, because the server would post it as plain text. Only the commands that change nothing but the text work: `/shrug`, `/tableflip`, `/unflip`, `/gimme` and `/lennyface`.
 - **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages, pictures and photos, and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
 
 ### Filling in history

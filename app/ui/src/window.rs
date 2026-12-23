@@ -36,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod arts;
 mod drag;
 mod home;
 mod list;
@@ -621,6 +622,7 @@ impl ChatWindow {
         }
         let Some(rid) = self.here().open.clone().filter(|_| !self.read_only) else { return };
         let body = self.here().composer.read(cx).value().to_string();
+        let body = arts::drawn(&body).unwrap_or(body);
         let (empty, files) = (body.trim().is_empty(), self.has_files(&rid));
         if empty && files && self.here().quoting.is_some() {
             self.say("Write something to go with the quote.".into());
@@ -649,7 +651,7 @@ impl ChatWindow {
     fn refuse_command(&mut self, body: &str, cx: &mut Context<Self>) -> bool {
         let refused = is_command(body);
         if refused {
-            self.say("Commands that start with / don't work here yet. Put a space first to send it as text.".into());
+            self.say("Of the commands that start with /, only /shrug, /tableflip and the like work here. Put a space first to send it as text.".into());
             cx.notify();
         }
         refused

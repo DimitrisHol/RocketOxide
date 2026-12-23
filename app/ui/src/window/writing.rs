@@ -12,7 +12,7 @@ pub fn keys() -> [KeyBinding; 4] {
     [KeyBinding::new("up", Up, here), KeyBinding::new("down", Down, here), KeyBinding::new("enter", Take, here), KeyBinding::new("tab", Take, here)]
 }
 
-/// A name being typed after an @ or a colon, and what it could be.
+/// A name being typed after an @, a colon or a slash, and what it could be.
 pub struct Names {
     place: Place,
     /// Where the sign and the letters after it are.
@@ -25,12 +25,13 @@ pub struct Names {
 enum Name {
     Person(Person),
     Emoji(&'static Emoji),
+    Art(&'static arts::Art),
 }
 
 impl Name {
     /// What it is called on the server.
     fn id(&self) -> &str {
-        match self { Self::Person(p) => &p.username, Self::Emoji(e) => e.name }
+        match self { Self::Person(p) => &p.username, Self::Emoji(e) => e.name, Self::Art(a) => a.command }
     }
 }
 
@@ -219,6 +220,9 @@ impl ChatWindow {
             let typed = text[range.start + 1..range.end].to_owned();
             let found: Vec<_> = emoji::search(&typed).into_iter().filter(|e| !e.new).take(EMOJI_SHOWN).map(Name::Emoji).collect();
             self.panes[i].names = (!found.is_empty()).then_some(Names { place, range, typed, found, chosen: 0 });
+        } else {
+            let found: Vec<_> = arts::suggested(&text, cursor).into_iter().map(Name::Art).collect();
+            self.panes[i].names = (!found.is_empty()).then(|| Names { place, range: 0..cursor, typed: text.to_string(), found, chosen: 0 });
         }
         if before.is_some() || self.panes[i].names.is_some() {
             cx.notify();
@@ -245,7 +249,7 @@ impl ChatWindow {
 
     /// The server knew more people.
     pub(super) fn more_people(&mut self, cx: &mut Context<Self>) {
-        let people = |n: &&Names| !matches!(n.found.first(), Some(Name::Emoji(_)));
+        let people = |n: &&Names| !matches!(n.found.first(), Some(Name::Emoji(_) | Name::Art(_)));
         if let Some(found) = self.here().names.as_ref().filter(people).map(|n| self.known_names(&n.typed)) && let Some(n) = &mut self.here_mut().names {
             let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.id() == p.id()));
             (n.found, n.chosen) = (found, kept.unwrap_or(0));
@@ -256,7 +260,7 @@ impl ChatWindow {
     fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(n) = self.here_mut().names.take() else { return };
         if let (Some(name), Some(input)) = (n.found.get(i), self.text_box(self.at, n.place)) {
-            let text = match name { Name::Person(p) => format!("@{} ", p.username), Name::Emoji(e) => format!(":{}: ", e.name) };
+            let text = match name { Name::Person(p) => format!("@{} ", p.username), Name::Emoji(e) => format!(":{}: ", e.name), Name::Art(a) => format!("/{} ", a.command) };
             input.update(cx, |c, cx| {
                 c.set_selected_range(n.range, cx);
                 c.replace(text, window, cx);
@@ -330,6 +334,7 @@ impl ChatWindow {
                 .map(|d| match name {
                     Name::Person(p) => d.child(avatars::person(&p.username, &p.name, 20., cx)).child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())),
                     Name::Emoji(e) => d.child(div().w(unit(24.)).flex_none().text_lg().child(e.shown)).child(div().min_w_0().truncate().child(format!(":{}:", e.name))),
+                    Name::Art(a) => d.child(div().flex_1().child(format!("/{}", a.command))).child(div().flex_none().text_color(muted).child(a.shown)),
                 }).test_support()
                 .on_click(cx.listener(move |this, _, window, cx| this.take_name(i, window, cx))))))
     }

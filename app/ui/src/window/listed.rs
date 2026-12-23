@@ -26,6 +26,7 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &WriteMessage, window, cx| this.focus_place(this.writing_place(window, cx), window, cx)))
             .on_action(cx.listener(|this, _: &SendFile, window, cx| this.choose_files(this.writing_place(window, cx), window, cx)))
             .on_action(cx.listener(|this, _: &ToggleList, _, cx| this.toggle_list(cx)))
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| this.show_settings(window, cx)))
             .on_action(cx.listener(|this, _: &UnreadFirst, _, cx| this.turn_unread_first(cx)))
             .on_action(cx.listener(|this, _: &ByType, _, cx| this.turn_by_type(cx)))
             .on_action(cx.listener(|this, _: &Split, window, cx| this.split(window, cx)))

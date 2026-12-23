@@ -33,7 +33,12 @@ fn saved(cx: &App) -> usize {
 
 /// The drawing of the chosen icon that is still clear when it is small.
 pub fn drawing(cx: &App) -> Option<Cow<'static, [u8]>> {
-    cx.asset_source().load(ICONS[saved(cx)].2).ok().flatten()
+    cx.asset_source().load(path(cx)).ok().flatten()
+}
+
+/// The same, to draw it in a window.
+pub fn path(cx: &App) -> &'static str {
+    ICONS[saved(cx)].2
 }
 
 type Pair = [(u32, isize); 2];

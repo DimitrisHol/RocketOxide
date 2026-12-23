@@ -34,7 +34,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 1. **Send messages.** Enter sends, Shift+Enter starts a new line. Unsent text stays with its chat, also after a restart.
 2. **Mark as read.** A chat counts as read after one second in view: newest messages on screen, in the window in front. Passing by with Alt+Down marks nothing.
 3. **Mark as unread.** Alt+U, a right click on the chat, or "Mark as unread from here" on a message. It stays unread until you open the chat again.
-4. **Pop-ups and a count.** The server decides what pops up, from your own notification settings there. The unread count is in the window's title and on the taskbar button.
+4. **Pop-ups and a count.** The server decides what pops up, from your own notification settings there. They show the photo of who wrote, with the app's icon on its corner. The settings offer six looks: the plain one is drawn by Windows, and the five with a backdrop by the app itself, because Windows puts nothing behind the text. Those are in Windows' list too, and stay away when Windows has pop-ups turned off or a full-screen program runs. The unread count is in the window's title and on the taskbar button.
 5. **Themes.** Omarchy's 24, picked with Ctrl+T or the "Theme" button. "Follow Windows" is the default. Colours that were hard to read are adjusted, and the status dots are always green, amber and red.
 
 6. **Formatting and pictures.** Text looks as it does in the official client, checked against its own parser with 76,000 messages. Pictures show in the chat, larger with a click, and files go to the Downloads folder.
@@ -107,7 +107,7 @@ This covers what the app keeps on the PC. The connection is already encrypted (H
 - **Key:** random, made on the first start and kept in the file `key` in the data folder, which Windows locks to your account on this PC (DPAPI, as browsers do for their passwords). The Credential Manager protects its entries the same way, but a file is gone together with the folder, and tests can never touch your key. There is no extra password. If Windows can't unlock it any more, for example after the folder was copied to another PC, the app says so, sets the old database aside, starts empty and downloads again. Only drafts and unsent messages are gone.
 - **Moving over:** on the first start the app writes an encrypted copy, compares it with the original, and only then deletes the original. If anything fails, it says so, keeps using the original, and tries again at the next start.
 - **Pictures and profile photos:** encrypted one by one (AES-256-GCM) with a second key made from the first, and decrypted in memory to be shown. The file names of photos don't tell whose they are.
-- **Not covered:** files you save to Downloads, the text of pop-ups that Windows keeps itself, `requests.log` and `settings.txt`, which hold no messages, and the disk space that the old, readable files used until something else is written there.
+- **Not covered:** files you save to Downloads, the text of pop-ups that Windows keeps itself, the photo beside it while the pop-up is on screen or in Windows' list, `requests.log` and `settings.txt`, which hold no messages, and the disk space that the old, readable files used until something else is written there.
 
 Tried with a copy of the 42,221 test messages (22 MB), typical times:
 

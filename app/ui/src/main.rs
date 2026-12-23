@@ -2,6 +2,7 @@
 
 mod actions;
 mod avatars;
+mod banners;
 mod content;
 mod files;
 mod format;
@@ -35,6 +36,11 @@ fn trial_time() -> Duration {
     Duration::from_secs(test.unwrap_or(300))
 }
 
+/// The window with the chats. When it closes, the app ends.
+struct Main(WindowId);
+
+impl Global for Main {}
+
 /// A window that a test drives stays behind the others and leaves the keyboard alone: someone may be working on this PC.
 fn driven() -> bool {
     cfg!(feature = "driver") && std::env::var_os("GPUI_KIT_DRIVER").is_some() && std::env::var_os("GPUI_KIT_DRIVER_FOREGROUND").is_none()
@@ -56,7 +62,8 @@ fn main() {
         cx.set_app_identity(popups::APP, "RocketOxide");
         window::clear_pop_ups(cx);
         actions::bind_keys(cx);
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        // One of our pop-ups may close without the app.
+        cx.on_window_closed(|cx, id| if cx.try_global::<Main>().is_some_and(|m| m.0 != id) { banners::closed(id, cx) } else { cx.quit() }).detach();
         let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -74,6 +81,7 @@ fn main() {
                     taskbar::to_the_back(window);
                 }
                 window::minimize_on_key(window, cx);
+                cx.set_global(Main(window.window_handle().window_id()));
                 cx.new(|cx| window::ChatWindow::new(engine, events, store, search, files::Files::new(vault.folder().to_owned()), read_only, window, cx))
             }).detach_and_log_err(cx),
             Err(e) => {

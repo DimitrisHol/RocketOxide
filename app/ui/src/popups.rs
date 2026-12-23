@@ -10,14 +10,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::Data::Xml::Dom::{XmlDocument, XmlElement};
 use windows::Foundation::TypedEventHandler;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+use windows::UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
 use windows::core::{HSTRING, PCWSTR, Result, h, w};
 
 /// The name Windows files our pop-ups under.
 pub const APP: &str = "RocketOxide";
 /// The tag of the one pop-up that stands for many. The others are tagged with their chat.
 pub const MANY: &str = "many";
+/// And of the one the user tries in the settings.
+pub const TEST: &str = "test";
 
 /// Pixels of a side of the picture. Windows shows it at 48 to 60 on a normal screen, and at three times that on the sharpest.
 pub const SIDE: u32 = 192;
@@ -94,11 +98,12 @@ pub struct PopUp {
 }
 
 impl PopUp {
-    /// The one with the same `tag` has to be gone by then.
-    pub fn show(tag: &str, title: &str, text: &str, picture: Option<PathBuf>, clicked: impl Fn() + Send + 'static) -> Result<Self> {
+    /// The one with the same `tag` has to be gone by then. A `listed` one is only in Windows' list, because ours is on screen.
+    pub fn show(tag: &str, title: &str, text: &str, picture: Option<PathBuf>, listed: bool, clicked: impl Fn() + Send + 'static) -> Result<Self> {
         let mut new = Self { toast: None, picture };
         let toast = ToastNotification::CreateToastNotification(&document(title, text, new.picture.as_deref())?)?;
         toast.SetTag(&HSTRING::from(tag.chars().take(64).collect::<String>()))?; // Windows takes no more
+        toast.SetSuppressPopup(listed)?;
         toast.Activated(&TypedEventHandler::new(move |_, _| { clicked(); Ok(()) }))?;
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP))?.Show(&toast)?;
         new.toast = Some(toast);
@@ -124,6 +129,20 @@ impl Drop for PopUp {
             let _ = std::fs::remove_file(file); // else on the next start
         }
     }
+}
+
+/// Whether one of our own may appear now. Windows decides about its pop-ups itself: they can be turned off, and none
+/// appears over a presentation or a full-screen program.
+pub fn allowed() -> bool {
+    let on = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP)).and_then(|n| n.Setting()).is_ok_and(|s| s == NotificationSetting::Enabled);
+    // SAFETY: a plain question.
+    on && unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS)
+}
+
+/// The sound Windows makes for its pop-ups.
+pub fn sound() {
+    // SAFETY: the name is a constant, and playing goes on without us.
+    let _ = unsafe { PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
 }
 
 fn document(title: &str, text: &str, picture: Option<&Path>) -> Result<XmlDocument> {

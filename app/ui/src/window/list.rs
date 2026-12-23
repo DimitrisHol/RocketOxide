@@ -81,14 +81,22 @@ impl ChatWindow {
 
     /// Beside the search: what the list shows first.
     pub(super) fn list_options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let this = cx.weak_entity();
-        Button::new("list-options").ghost().small().icon(icon("list-filter")).tooltip("Arrange the chat list").dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
-            let choice = |name: &'static str, on: bool, turn: fn(&mut Self, &mut Context<Self>)| {
-                let this = this.clone();
-                PopupMenuItem::new(name).checked(on).on_click(move |_, _, cx| { this.update(cx, turn).ok(); })
-            };
-            menu.item(choice("Unread chats at the top", unread_first(cx), Self::turn_unread_first)).item(choice("Group by type", by_type(cx), Self::turn_by_type))
-        })
+        let this = cx.entity();
+        // Stays open, so that the switches and the list behind it show what they do.
+        Popover::new("list-options-menu").anchor(Anchor::TopLeft)
+            .trigger(Button::new("list-options").ghost().small().icon(icon("list-filter")).tooltip("Arrange the chat list"))
+            .content(move |_, _, cx| this.update(cx, |this, cx| div().w(unit(230.)).child(this.list_switches(cx))))
+    }
+
+    pub(super) fn list_switches(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let row = |id: &'static str, sign: &str, name: &'static str, on: bool, turn: fn(&mut Self, &mut Context<Self>)| h_flex().h(unit(30.)).gap_2().text_sm()
+            .child(icon(sign).size(unit(16.)).text_color(muted))
+            .child(div().id((id, 0usize)).flex_1().cursor_pointer().child(name).on_click(cx.listener(move |this, _, _, cx| turn(this, cx))))
+            .child(Switch::new(id).small().checked(on).accessibility_label(name).accessibility_id(id).on_click(cx.listener(move |this, _, _, cx| turn(this, cx))));
+        v_flex()
+            .child(row("switch-unread-first", "arrow-up-to-line", "Unread chats at the top", unread_first(cx), Self::turn_unread_first))
+            .child(row("switch-by-type", "layers", "Group by type", by_type(cx), Self::turn_by_type))
     }
 
     /// In the first chat on screen, where it stays whether the list is there or not.

@@ -2,6 +2,7 @@
 
 use crate::actions;
 use crate::avatars;
+use crate::banners;
 use crate::content::{self, Tools};
 use crate::files::{self, Files, Look};
 use crate::format::{short, snippet};
@@ -17,6 +18,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Si
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{popover::Popover, switch::Switch};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{VirtualListScrollHandle, h_flex, tooltip::Tooltip, v_flex, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -46,6 +48,7 @@ mod list;
 mod listed;
 mod members;
 mod menu;
+mod options;
 mod panes;
 mod picker;
 mod search;
@@ -56,6 +59,7 @@ mod within;
 mod writing;
 
 pub use list::{ByType, ToggleList, UnreadFirst};
+pub use options::ShowSettings;
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use members::ShowMembers;
 pub use within::{FindInChat, Newer, Older};
@@ -77,6 +81,7 @@ pub fn keys() -> Vec<KeyBinding> {
     keys.extend(writing::keys());
     keys.extend(within::keys());
     keys.extend(members::keys());
+    keys.extend(options::keys());
     keys.extend(panes::keys());
     keys.extend(list::keys());
     keys
@@ -175,6 +180,7 @@ pub struct ChatWindow {
     /// The chat list was hidden by the user.
     list_hidden: bool,
     picker: Option<picker::Picker>,
+    page: Option<options::Page>,
     menu: Option<menu::Menu>,
     /// Where the chat that is being dragged would land.
     target: Option<drag::Target>,
@@ -259,7 +265,7 @@ impl ChatWindow {
                 if pretend_active().is_none() {
                     window.activate_window();
                 }
-                this.update(cx, |this, cx| if this.session.is_some() && rid != popups::MANY { this.open_chat(rid, None, window, cx) }).ok();
+                this.update(cx, |this, cx| if this.session.is_some() && rid != popups::MANY && rid != popups::TEST { this.open_chat(rid, None, window, cx) }).ok();
             }).ok();
         }).detach();
         let mut subscriptions = vec![
@@ -291,7 +297,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
-            picker: None, menu: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            picker: None, page: None, menu: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -376,6 +382,7 @@ impl ChatWindow {
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
                 self.menu = None;
+                self.page = None;
                 self.attached.clear();
                 self.uploads.clear();
                 clear_pop_ups(cx);
@@ -760,8 +767,8 @@ impl ChatWindow {
 
     /// Takes away the chat's pop-up, on screen and in Windows' list.
     fn remove_pop_up(&mut self, rid: &str, cx: &mut Context<Self>) {
-        if let Some((_, Some(old))) = self.popped.remove(rid) {
-            hide_pop_up(old, cx);
+        if let Some((_, old)) = self.popped.remove(rid) {
+            hide_pop_up(rid, old, cx);
         }
     }
 
@@ -775,43 +782,49 @@ impl ChatWindow {
             Show::Many => Notification { rid: popups::MANY.into(), title: "More new messages".into(), text: "Several chats have new messages.".into(), from: None },
             Show::Nothing => return,
         };
+        self.make_pop_up(n, cx);
+        if std::env::var_os("RO_POPUPS").is_none() {
+            let window = self.window;
+            cx.defer(move |cx| { window.update(cx, |_, window, _| window.request_attention()).ok(); });
+        }
+    }
+
+    fn make_pop_up(&mut self, n: Notification, cx: &mut Context<Self>) {
         // Tests read this file instead of filling the screen with pop-ups.
-        if let Some(file) = std::env::var_os("RO_POPUPS") {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
-                let _ = writeln!(f, "{} | {} | {}", n.rid, n.title, n.text);
-            }
+        let test = std::env::var_os("RO_POPUPS");
+        if let Some(mut f) = test.as_ref().and_then(|file| std::fs::OpenOptions::new().create(true).append(true).open(file).ok()) {
+            let _ = writeln!(f, "{} | {} | {}", n.rid, n.title, n.text);
         }
         self.pop_up_number += 1;
         let number = self.pop_up_number;
-        if let Some((_, Some(old))) = self.popped.insert(n.rid.clone(), (number, None)) {
-            hide_pop_up(old, cx);
+        if let Some((_, old)) = self.popped.insert(n.rid.clone(), (number, None)) {
+            hide_pop_up(&n.rid, old, cx);
         }
-        let (vault, icon, svg) = (avatars::vault(cx), looks::drawing(cx), cx.svg_renderer());
+        let (vault, icon, svg, design) = (avatars::vault(cx), looks::drawing(cx), cx.svg_renderer(), banners::chosen(cx));
         let (from, clicks) = (n.from.clone(), self.pop_up_clicks.clone());
         cx.spawn(async move |this, cx| {
-            let picture = cx.background_executor().spawn(async move { pop_up_picture(number, &from?, &vault?, &icon?, &svg) }).await;
+            let made = cx.background_executor().spawn(async move { pop_up_picture(number, &from?, &vault?, &icon?, &svg) }).await;
+            let (file, picture) = made.map_or((None, None), |(file, picture)| (file, Some(picture)));
             let wanted = |this: &Self| this.popped.get(&n.rid).is_some_and(|(at, _)| *at == number);
             // Read by now, or there is a newer one.
-            if !this.read_with(cx, |this, _| wanted(this)).unwrap_or(false) {
-                return drop(PopUp::pretend(picture));
+            if test.is_some() || !this.read_with(cx, |this, _| wanted(this)).unwrap_or(false) {
+                return drop(PopUp::pretend(file));
             }
-            let rid = n.rid.clone();
-            let shown = if std::env::var_os("RO_POPUPS").is_some() { Ok(PopUp::pretend(picture)) } else {
-                PopUp::show(&n.rid, &n.title, &n.text, picture, move || { clicks.send(rid.clone()).ok(); })
-            };
-            match shown {
-                Ok(new) => this.update(cx, |this, cx| match this.popped.get_mut(&n.rid).filter(|(at, _)| *at == number) {
-                    Some((_, place)) => *place = Some(new),
-                    None => hide_pop_up(new, cx),
-                }).ok(),
-                Err(e) => { eprintln!("a pop-up was not shown: {e}"); None }
-            };
+            let clicked = || { let (clicks, rid) = (clicks.clone(), n.rid.clone()); move || { clicks.send(rid.clone()).ok(); } };
+            let ours = design != banners::DESIGNS[0].0;
+            // One to try needs no place in the list.
+            let shown = if ours && n.rid == popups::TEST { Ok(PopUp::pretend(file)) } else { PopUp::show(&n.rid, &n.title, &n.text, file, ours, clicked()) };
+            if ours && popups::allowed() {
+                popups::sound();
+                let new = banners::New { tag: n.rid.clone(), design, title: n.title.clone().into(), text: n.text.clone().into(), picture, clicked: Box::new(clicked()) };
+                cx.update(|cx| banners::show(new, cx));
+            }
+            let shown = shown.inspect_err(|e| eprintln!("a pop-up was not shown: {e}")).ok();
+            this.update(cx, |this, cx| match this.popped.get_mut(&n.rid).filter(|(at, _)| *at == number) {
+                Some((_, place)) => *place = shown,
+                None => hide_pop_up(&n.rid, shown, cx),
+            }).ok();
         }).detach();
-        if std::env::var_os("RO_POPUPS").is_some() {
-            return;
-        }
-        let window = self.window;
-        cx.defer(move |cx| { window.update(cx, |_, window, _| window.request_attention()).ok(); });
     }
 
     /// Typing goes to the message box from here on, if there is one.
@@ -836,7 +849,7 @@ impl ChatWindow {
         if self.searching {
             return self.end_search(window, cx);
         }
-        if self.viewing.take().is_some() {
+        if self.close_settings(cx) || self.viewing.take().is_some() {
             self.focus_chat(window, cx);
             return cx.notify();
         }
@@ -907,7 +920,9 @@ impl ChatWindow {
             .child(h_flex().p_2().gap_1().child(div().flex_1().min_w_0().child(self.search_button(cx))).child(self.list_options(cx)))
             .children(self.draw_connection(cx))
             .child(list.flex_1().min_h_0().pb_2())
-            .child(div().flex_none().px_2().pt_1().border_t_1().border_color(border).child(self.draw_profile(cx)))
+            .child(div().flex_none().px_2().pt_1().border_t_1().border_color(border).child(h_flex().gap_1()
+                .child(div().flex_1().min_w_0().child(self.draw_profile(cx)))
+                .child(Button::new("settings").ghost().small().icon(icon("settings")).tooltip("Settings (Ctrl+,)").accessibility_label("Settings").on_click(cx.listener(|this, _, window, cx| this.show_settings(window, cx))))))
             .child(h_flex().flex_none().px_3().pb_1().gap_2().text_xs().text_color(muted)
                 .child(div().flex_1().min_w_0().truncate().when(done < total && !self.leaving, |d| d.child(format!("Stored {done} of {total}"))))
                 .child(themes::button(&self.themes))
@@ -1046,6 +1061,7 @@ impl Render for ChatWindow {
                 .child(h_flex().flex_1().w_full().min_h_0().items_start().children(self.draw_panes(window, cx))))
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
+            .children(self.page.as_ref().map(|p| self.draw_settings(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .children(self.draw_menu())
             .children(self.searching.then(|| self.draw_search(window, cx)))
@@ -1076,6 +1092,7 @@ pub fn minimize_on_key(window: &Window, cx: &mut App) {
 }
 
 pub fn clear_pop_ups(cx: &mut App) {
+    banners::clear(cx);
     let _ = std::fs::remove_dir_all(popups::folder(&crate::data_folder())); // only their pictures
     if std::env::var_os("RO_POPUPS").or_else(|| std::env::var_os("RO_DATA")).is_some() {
         return; // a test, and Windows has one list for all copies of the app
@@ -1086,21 +1103,22 @@ pub fn clear_pop_ups(cx: &mut App) {
     }).detach();
 }
 
-fn hide_pop_up(old: PopUp, cx: &App) {
+fn hide_pop_up(rid: &str, old: Option<PopUp>, cx: &mut App) {
+    banners::hide(rid, cx);
     // Outside of any update, like everything that asks Windows.
-    cx.spawn(async move |_| if let Err(e) = old.hide() {
+    cx.spawn(async move |_| if let Some(Err(e)) = old.map(PopUp::hide) {
         eprintln!("a pop-up was not removed: {e}");
     }).detach();
 }
 
-/// The picture for a message of `from`, as a file of its own, because Windows may still show the one before.
-fn pop_up_picture(number: u64, from: &(String, String), vault: &Vault, icon: &[u8], svg: &SvgRenderer) -> Option<PathBuf> {
+/// The picture for a message of `from`: for a window, and as a file of its own, because Windows may still show the one before.
+fn pop_up_picture(number: u64, from: &(String, String), vault: &Vault, icon: &[u8], svg: &SvgRenderer) -> Option<(Option<PathBuf>, Arc<RenderImage>)> {
     let photo = avatars::stored(vault, &from.0, popups::SIDE);
-    let (picture, folder) = (popups::picture(photo, &from.1, std::str::from_utf8(icon).ok()?, svg)?, popups::folder(vault.folder()));
-    std::fs::create_dir_all(&folder).ok()?;
+    let (mut picture, folder) = (popups::picture(photo, &from.1, std::str::from_utf8(icon).ok()?, svg)?, popups::folder(vault.folder()));
     let file = folder.join(format!("{number}.png"));
-    picture.save(&file).ok()?;
-    Some(file)
+    let saved = std::fs::create_dir_all(&folder).is_ok() && picture.save(&file).is_ok();
+    picture.pixels_mut().for_each(|p| p.0.swap(0, 2)); // the toolkit draws BGRA
+    Some((saved.then_some(file), Arc::new(RenderImage::new(vec![image::Frame::new(picture)]))))
 }
 
 /// Lets a test say whether the window is in front: it is while the file RO_ACTIVE names exists.

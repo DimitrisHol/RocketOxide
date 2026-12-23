@@ -272,7 +272,7 @@ impl ChatWindow {
 
     /// A chat is open, and what is typed goes nowhere.
     fn nobody_types(&self, window: &Window) -> bool {
-        (!self.here().has_panel() || self.beside(window)) && self.focus.is_focused(window) && self.here().open.is_some() && !self.read_only && self.viewing.is_none() && self.deleting.is_none() && self.picker.is_none()
+        (!self.here().has_panel() || self.beside(window)) && self.focus.is_focused(window) && self.here().open.is_some() && !self.read_only && self.viewing.is_none() && self.deleting.is_none() && self.page.is_none() && self.about.is_none() && self.leaving_role.is_none() && self.picker.is_none()
     }
 
     /// Letters typed while some text is selected belong to the message.
@@ -556,7 +556,7 @@ impl ChatWindow {
                 this.drop_files(Place::Chat, files, window, cx);
             }))
             .child(head.child(self.dot(room, cx)).child(div().min_w_0().font_semibold().truncate().when(!active, |d| d.text_color(muted)).child(room.display.clone()))
-                .child(div().flex_1()).children(note.map(|n| div().id("notice").role(Role::Status).aria_label(n.clone()).min_w_0().truncate().text_xs().text_color(muted).child(n).test_support()))
+                .child(self.draw_topic(room, cx)).children(note.map(|n| div().id("notice").role(Role::Status).aria_label(n.clone()).min_w_0().truncate().text_xs().text_color(muted).child(n).test_support()))
                 .when(!self.read_only, |d| d.child(star(room.favourite, cx).on_click({
                     let (rid, on) = (room.rid.clone(), !room.favourite);
                     cx.listener(move |this, _, _, _| this.engine.send(Command::Favourite { rid: rid.clone(), on }))
@@ -577,6 +577,7 @@ impl ChatWindow {
                     .tooltip(if self.narrow { "Show the other chat. The window is too narrow for both (Alt+Left, Alt+Right)" } else { "Open another chat beside this one (Ctrl+\\)" })
                     .on_click(cx.listener(|this, _, window, cx| this.split(window, cx)))))
                 .children(close))
+            .children(self.draw_announcement(i, room, cx))
             .children(self.draw_within(i, room, cx))
             .child(div().flex_1().min_h_0().child(
                 MessageScroller::new("messages", p.scroller.clone(), p.drawer(Place::Chat, p.rows.clone(), tools)).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))

@@ -58,7 +58,11 @@ The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its 
 
 `/shrug`, `/tableflip`, `/unflip`, `/gimme` and `/lennyface` work as in the official client, and typing `/` shows them. Other commands are not sent.
 
-Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. Right-click a chat in the list to hide it, and for more. The button beside the search puts unread chats at the top, or shows all chats in one list, newest first. **Ctrl+,** or the wheel beside your name opens the settings: how pop-ups look, with a button to try them. A hidden chat comes back with its next message, or when you search for it and open it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
+Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. Right-click a chat in the list to hide it, and for more. Right-click a message to pin it (channels, groups and teams, if the server lets you) or star it (direct chats). The pin or bookmark button at the top of a chat lists them; click one to go to it.
+
+Channels, groups and teams show their announcement under the top bar and their topic beside the name. Right-click the chat to change them, or someone in the members list to change their roles, if the server lets you.
+
+The button beside the search puts unread chats at the top, or shows all chats in one list, newest first. **Ctrl+,** or the wheel beside your name opens the settings: how pop-ups look, with a button to try them. A hidden chat comes back with its next message, or when you search for it and open it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
 
 ## Test server
 

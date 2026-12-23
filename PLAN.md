@@ -165,6 +165,8 @@ Every request goes through one limiter inside the app:
 | Allowed calls | Short fixed list. Anything else is refused inside the app. |
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
 | Messages of a chat | At most 8 requests in 10 seconds, of the 10 the server allows each login. Others behind the same address keep their share. |
+| Pinned and starred messages | Asked for only when their list is opened: the newest 50, at most once a minute. After that they follow the live changes. |
+| What the user may do | Two requests per login, and only once it matters: when a menu, the pinned messages or the members are opened. The newer call for members with their roles is not used, because it can write on the server. |
 | Pictures and files | A lane of their own, so they never hold up a chat: 2 at a time and at most 20 a minute, of which 18 for pictures |
 | Profile photos | A lane of their own: 1 at a time, at most 60 a minute, always in the background and behind whatever the user waits for. Only for what is on screen, at most 1 MB each. Logging out deletes them. |
 | Sending files | One at a time, in a lane of its own, at most 5 a minute. The size is checked against the server's limit first, and nothing is sent again by itself. |

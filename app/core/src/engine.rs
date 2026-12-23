@@ -6,7 +6,7 @@ use crate::api::{Api, Error, Lists, Miss, Session, allow_trial, file_url};
 use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage, Wanted, picture_file};
 use crate::gate::{Call, FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
-use crate::model::{Message, Notification, Person, RoomInfo, RoomKind, Rules, Status};
+use crate::model::{Detail, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
 use crate::store::{self, Marks, Outgoing, Room, Store};
 use crate::vault::Vault;
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
@@ -78,6 +78,12 @@ pub enum Command {
     Keep { message: Box<Message>, on: bool },
     /// Stores a message that came with `Event::Kept`, so that the chat can show it. Answered with `Event::Remembered`.
     Remember(Box<Message>),
+    /// What the user may do in chats. Asked of the server once per login, and answered with `Event::Rights`.
+    Rights,
+    /// Changes the topic or the announcement of a chat. An empty text removes it.
+    Describe { rid: String, what: Detail, text: String },
+    /// Gives someone a role in a chat, or takes it away. Shown with `Event::Role`.
+    Role { rid: String, uid: String, role: Role, on: bool },
     /// Opens the direct chat with someone, and starts it if there is none. Answered with `Event::Direct`.
     Direct(String),
     /// Send a failed message once more. It keeps its id, so the server can't store it twice.
@@ -127,8 +133,13 @@ pub enum Event {
     /// Someone else started writing in the open chat, or in the thread of a message there, or stopped.
     Typing { rid: String, thread: Option<String>, who: String, on: bool },
     Notification(Notification),
-    /// Who is in this chat and how they are, and how many there are if that is more. Or why it is not known.
-    Members { rid: String, result: Result<(Vec<(Person, Status)>, usize), String> },
+    /// Who is in this chat. Or why it is not known.
+    Members { rid: String, result: Result<Roster, String> },
+    /// Someone has this role in the chat now, or no longer. It is sent again the other way if the server says no.
+    Role { rid: String, uid: String, role: Role, on: bool },
+    /// Somebody's roles in this chat have changed, so what `Members` said is old.
+    RolesChanged(String),
+    Rights(Rights),
     /// The pinned or starred messages of this chat, newest first, and how many there are. Or why they are not known.
     Kept { rid: String, result: Result<(Vec<Message>, usize), String> },
     /// A message as it is now, for a list of pinned or starred ones.
@@ -209,7 +220,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
-            rules: None, people: HashSet::new(), threads: HashSet::new(),
+            rules: None, rights_asked: false, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(own.clone()), photo: None, vault: own,
         };
@@ -240,7 +251,10 @@ enum Done {
     /// A hidden chat was asked for.
     Shown { rid: String, result: Result<(), Error> },
     Favourite { rid: String, on: bool, result: Result<(), Error> },
-    Members { rid: String, result: Result<(Vec<(Person, Status)>, usize), Error> },
+    Members { rid: String, result: Result<Roster, Error> },
+    Rights(Result<Rights, Error>),
+    Described { rid: String, what: Detail, before: String, text: String, result: Result<(), Error> },
+    Role { rid: String, uid: String, role: Role, on: bool, result: Result<(), Error> },
     Kept { rid: String, star: bool, result: Result<(Vec<Message>, usize), Error> },
     /// A pin or a star was changed, or not. `before` is how the message was.
     Keep { before: Box<Message>, stored: bool, star: bool, on: bool, result: Result<(), Error> },
@@ -356,6 +370,8 @@ struct Engine {
     not_now: HashMap<String, String>,
     /// The server's settings, once they are asked for in this login.
     rules: Option<Rules>,
+    /// The user's rights were asked for in this login.
+    rights_asked: bool,
     /// What was typed when the server was asked for people in this login.
     people: HashSet<String>,
     /// Threads compared with the server on this connection, or being compared.
@@ -467,6 +483,7 @@ impl Engine {
         }
         self.no_picture.clear();
         self.rules = None;
+        self.rights_asked = false;
         self.people.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
@@ -613,7 +630,7 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
@@ -659,6 +676,35 @@ impl Engine {
                 // Alone, like the first message of a thread: nothing is known about what is around it.
                 self.store.save_live(&message, false)?;
                 self.tell(Event::Remembered(message));
+            },
+            Command::Rights => if let Some(s) = self.session.clone().filter(|_| !self.rights_asked) {
+                self.rights_asked = true;
+                let api = self.api.clone();
+                self.job(async move { Done::Rights(api.rights(&s).await) });
+            }
+            Command::Describe { rid, what, text } => if let (Some(room), Some(s)) = (self.store.room(&rid)?.filter(|r| r.kind != RoomKind::Direct), self.session.clone()) {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                let before = room.detail(what).to_owned();
+                self.store.describe(&rid, what, &text)?;
+                self.tell(Event::Rooms);
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.describe(&s, &rid, room.kind == RoomKind::Group, what, &text).await;
+                    Done::Described { rid, what, before, text, result }
+                });
+            },
+            Command::Role { rid, uid, role, on } => if let (Some(room), Some(s)) = (self.store.room(&rid)?.filter(|r| r.kind != RoomKind::Direct), self.session.clone()) {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                self.tell(Event::Role { rid: rid.clone(), uid: uid.clone(), role, on });
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.set_role(&s, &rid, room.kind == RoomKind::Group, &uid, role, on).await;
+                    Done::Role { rid, uid, role, on, result }
+                });
             },
             Command::Direct(username) => {
                 if let Some(why) = self.cannot_change() {
@@ -1197,6 +1243,32 @@ impl Engine {
                 self.unchanged(&format!("Your favourites were not changed. {e}"))?;
                 self.trouble(e)?;
             }
+            Done::Rights(Ok(rights)) => self.tell(Event::Rights(rights)),
+            Done::Rights(Err(e)) => {
+                self.rights_asked = false; // the next time it is needed
+                self.trouble(e)?;
+            }
+            Done::Described { result: Ok(()), .. } => {}
+            Done::Described { rid, what, before, text, result: Err(e) } => {
+                // Unless it has been changed again meanwhile.
+                if self.store.room(&rid)?.is_some_and(|r| r.detail(what) == text) {
+                    self.store.describe(&rid, what, &before)?;
+                    self.tell(Event::Rooms);
+                }
+                let name = match what { Detail::Topic => "topic", Detail::Announcement => "announcement" };
+                self.unchanged(&format!("The {name} was not changed. {e}"))?;
+                self.trouble(e)?;
+            }
+            Done::Role { result: Ok(()), .. } => {}
+            Done::Role { rid, uid, role, on, result: Err(e) } => {
+                self.tell(Event::Role { rid, uid, role, on: !on });
+                self.unchanged(&if e.to_string().contains("error-remove-last-owner") {
+                    "A chat needs an owner. Make someone else an owner first.".to_owned()
+                } else {
+                    format!("The role was not changed. {e}")
+                })?;
+                self.trouble(e)?;
+            }
             Done::Members { rid, result: Ok(all) } => self.tell(Event::Members { rid, result: Ok(all) }),
             Done::Members { rid, result: Err(e) } => {
                 self.tell(Event::Members { rid, result: Err(format!("The members could not be loaded. {e}")) });
@@ -1303,6 +1375,9 @@ impl Engine {
                     self.pinned_elsewhere(&m.rid, *ts, author)?;
                 }
                 self.tell(Event::Changed(Box::new(m.clone())));
+                if matches!(m.system.as_deref(), Some("subscription-role-added" | "subscription-role-removed" | "new-owner" | "owner-removed" | "new-moderator" | "moderator-removed" | "new-leader" | "leader-removed")) {
+                    self.tell(Event::RolesChanged(m.rid.clone()));
+                }
                 self.tell(Event::Messages(m.rid));
                 self.tell(Event::Rooms);
             }
@@ -1318,7 +1393,7 @@ impl Engine {
                 self.store.save_subscriptions(std::slice::from_ref(&s))?;
                 if new {
                     // Its first message may have arrived before we knew the chat, so have its history fetched.
-                    self.store.save_rooms(&[RoomInfo { rid: s.rid, last_ts: Some(now_ms()), uids: vec![], last_message: None, team: None }], "")?;
+                    self.store.save_rooms(&[RoomInfo { rid: s.rid, last_ts: Some(now_ms()), uids: vec![], last_message: None, team: None, topic: None, announcement: None }], "")?;
                 }
                 self.tell(Event::Rooms);
             }

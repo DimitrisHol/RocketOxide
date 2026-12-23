@@ -12,7 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Styled
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rocketoxide_core::files::Progress;
-use rocketoxide_core::markup::{Block, Marker, Rich, Target, parse};
+use rocketoxide_core::markup::{Block, Marker, Rich, Span, Style, Target, parse};
 use rocketoxide_core::model::{Card, Extra, File, Message, Picture};
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -146,6 +146,41 @@ fn rich(r: &Rich, n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Text that is written like a message, as it is shown in one.
+pub fn text(written: &str, tools: &Tools, cx: &App) -> Vec<AnyElement> {
+    blocks(&parse(written), &mut 0, tools, cx)
+}
+
+/// The same in a single line, where its links still work.
+pub fn line(written: &str, tools: &Tools, cx: &App) -> AnyElement {
+    let all = parse(&written.split_whitespace().collect::<Vec<_>>().join(" "));
+    rich(&joined(&all), &mut 0, tools, cx)
+}
+
+fn joined(all: &[Block]) -> Rich {
+    fn add(out: &mut Rich, r: &Rich) {
+        let at = out.text.len();
+        out.text.push_str(&r.text);
+        out.spans.extend(r.spans.iter().map(|s| Span { range: s.range.start + at..s.range.end + at, style: s.style.clone() }));
+    }
+    fn walk(out: &mut Rich, all: &[Block]) {
+        for b in all {
+            match b {
+                Block::Text(r) | Block::Heading(_, r) => add(out, r),
+                Block::Code { text, .. } | Block::BigEmoji(text) => out.text.push_str(text),
+                Block::Quote(inner) => walk(out, inner),
+                Block::List(items) => for i in items {
+                    match i.marker { Marker::Number(n) => out.text.push_str(&format!("{n}. ")), _ => out.text.push_str("• ") }
+                    add(out, &i.text);
+                },
+            }
+        }
+    }
+    let mut out = Rich::default();
+    walk(&mut out, all);
+    out
+}
+
 /// The quoted messages, each as one line above the answer, with a line to the photo of who answers. A click goes there.
 pub fn quotes(c: &Content, tools: &Tools, cx: &App) -> Vec<AnyElement> {
     let t = cx.theme();
@@ -167,7 +202,7 @@ pub fn quotes(c: &Content, tools: &Tools, cx: &App) -> Vec<AnyElement> {
 /// What a bot attached.
 fn card(c: &Card, text: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
     let t = cx.theme();
-    let link = |text: &str| Rich { text: text.to_owned(), spans: vec![rocketoxide_core::markup::Span { range: 0..text.len(), style: rocketoxide_core::markup::Style { target: Some(Target::Link(c.link.clone())), ..Default::default() } }] };
+    let link = |text: &str| Rich { text: text.to_owned(), spans: vec![Span { range: 0..text.len(), style: Style { target: Some(Target::Link(c.link.clone())), ..Default::default() } }] };
     *n += 1;
     v_flex().id(("card", *n)).test_support().pl_3().py_0p5().gap_0p5().border_l_2().border_color(t.border)
         .when(!c.author.is_empty(), |d| d.child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(SharedString::from(c.author.clone()))))
@@ -306,6 +341,13 @@ fn file(i: usize, f: &File, tools: &Tools, cx: &App) -> AnyElement {
 mod tests {
     use super::*;
     use core::prelude::v1::test; // not the toolkit's own #[test]
+
+    #[test]
+    fn a_text_in_one_line_keeps_its_links_where_they_are() {
+        let r = joined(&parse("- Read [the plan](https://example.com/p) and https://example.com"));
+        let links: Vec<_> = r.spans.iter().filter(|s| s.style.target.is_some()).map(|s| &r.text[s.range.clone()]).collect();
+        assert_eq!((r.text.as_str(), links), ("• Read the plan and https://example.com", vec!["the plan", "https://example.com"]));
+    }
 
     #[test]
     fn pictures_fit_and_keep_their_shape() {

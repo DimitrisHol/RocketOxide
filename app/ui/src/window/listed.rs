@@ -37,6 +37,7 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &FavouriteChat, _, _| if let Some(r) = this.rooms.iter().find(|r| Some(&r.rid) == this.here().open.as_ref()) {
                 this.engine.send(Command::Favourite { rid: r.rid.clone(), on: !r.favourite });
             }))
+            .on_action(cx.listener(|this, _: &DescribeChat, window, cx| if let Some(rid) = this.here().open.clone() { this.describe_chat(&rid, window, cx) }))
             .on_action(cx.listener(|this, _: &Bigger, _, cx| this.zoom(Some(1), cx)))
             .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(Some(-1), cx)))
             .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(None, cx)))

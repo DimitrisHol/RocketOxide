@@ -12,10 +12,19 @@ pub(super) struct Menu {
     _closed: Subscription,
 }
 
+/// What a menu is about that may get more lines once it is known what the user may do.
+#[derive(Clone)]
+pub(super) enum Subject {
+    Chat(String),
+    Member { rid: String, uid: String },
+    Message { id: String, place: Place },
+}
+
 type Do = fn(&mut ChatWindow, String, &mut Window, &mut Context<ChatWindow>);
 
 impl ChatWindow {
-    fn show_menu(&mut self, at: Point<Pixels>, items: Vec<PopupMenuItem>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_menu(&mut self, at: Point<Pixels>, items: Vec<PopupMenuItem>, window: &mut Window, cx: &mut Context<Self>) {
+        self.unsure = None;
         let this = cx.weak_entity();
         // Once the click is over, because it can move the keyboard too.
         window.defer(cx, move |window, cx| {
@@ -37,6 +46,19 @@ impl ChatWindow {
         });
     }
 
+    /// Makes the open menu once more, now that it is known what the user may do.
+    pub(super) fn menu_again(&mut self, cx: &mut Context<Self>) {
+        let Some((subject, at)) = self.unsure.take().filter(|_| self.menu.is_some()) else { return };
+        let (window, this) = (self.window, cx.weak_entity());
+        cx.defer(move |cx| {
+            window.update(cx, |_, window, cx| this.update(cx, |this, cx| match subject {
+                Subject::Chat(rid) => this.chat_menu(&rid, at, window, cx),
+                Subject::Member { rid, uid } => this.member_menu(&rid, &uid, at, window, cx),
+                Subject::Message { id, place } => this.message_menu(&id, place, at, window, cx),
+            }).ok()).ok();
+        });
+    }
+
     fn item(&self, label: &'static str, icon: impl Into<Icon>, id: &str, what: Do, cx: &Context<Self>) -> PopupMenuItem {
         let (this, id) = (cx.weak_entity(), id.to_owned());
         PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| { this.update(cx, |this, cx| what(this, id.clone(), window, cx)).ok(); })
@@ -54,7 +76,8 @@ impl ChatWindow {
         } else {
             ("Add to favourites", IconName::Star, |this, rid, _, _| this.engine.send(Command::Favourite { rid, on: true }))
         };
-        let items = vec![
+        let (group, describes) = (r.kind != RoomKind::Direct, r.kind != RoomKind::Direct && self.may_describe(r));
+        let mut items = vec![
             self.item("Open to the side", icon("columns-2"), rid, |this, rid, window, cx| {
                 this.aside(&rid, window, cx);
                 this.open_chat(rid, None, window, cx);
@@ -63,7 +86,14 @@ impl ChatWindow {
             self.item(favourite.0, favourite.1, rid, favourite.2, cx),
             self.item("Hide", IconName::EyeOff, rid, |this, rid, window, cx| this.hide(rid, window, cx), cx),
         ];
+        if describes {
+            items.insert(3, self.item("Topic and announcement", icon("megaphone"), rid, |this, rid, window, cx| this.describe_chat(&rid, window, cx), cx));
+        }
         self.show_menu(at, items, window, cx);
+        if group && self.rights.is_none() {
+            self.need_rights();
+            self.unsure = Some((Subject::Chat(rid.to_owned()), at));
+        }
     }
 
     pub(super) fn message_menu(&mut self, id: &str, place: Place, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -78,8 +108,9 @@ impl ChatWindow {
             self.item("Quote as text", icon("text-quote"), id, as_text, cx).disabled(wordless),
             self.item("React", icon("smile-plus"), id, |this, id, window, cx| this.pick(id, window, cx), cx),
         ];
-        if let Some(m) = message.filter(|_| !self.read_only) {
-            let star = self.stars(&m.rid);
+        // Everyone may star, and only some may pin.
+        let star = message.as_ref().is_some_and(|m| self.stars(&m.rid));
+        if let Some(m) = message.filter(|m| self.may_keep(&m.rid)) {
             let (label, mark, what): (_, _, Do) = match (star, m.is_kept(star, &self.me)) {
                 (false, false) => ("Pin", "pin", |this, id, _, _| this.keep(&id, true)),
                 (false, true) => ("Unpin", "pin-off", |this, id, _, _| this.keep(&id, false)),
@@ -89,6 +120,10 @@ impl ChatWindow {
             items.push(self.item(label, icon(mark), id, what, cx));
         }
         self.show_menu(at, items, window, cx);
+        if !star && self.rights.is_none() {
+            self.need_rights();
+            self.unsure = Some((Subject::Message { id: id.to_owned(), place }, at));
+        }
     }
 
     pub(super) fn draw_menu(&self) -> Option<impl IntoElement> {

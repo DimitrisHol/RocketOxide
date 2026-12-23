@@ -1,7 +1,7 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
-use crate::window::{self, ByType, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, ShowSettings, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
+use crate::window::{self, ByType, ClosePane, CloseSearch, DescribeChat, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, ShowSettings, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
 use crate::zoom::{self, Bigger, NormalSize, Smaller, unit};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -84,6 +84,7 @@ fn table() -> Vec<Entry> {
         entry("Chats", "Mark this chat as unread", MarkUnread).writes(),
         entry("Chats", "Add this chat to the favourites, or remove it", FavouriteChat).also("star favorite pin").writes(),
         entry("Chats", "Hide this chat", HideChat).also("remove close").writes(),
+        entry("Chats", "Topic and announcement", DescribeChat).also("about subject header channel group team"),
         entry("Chats", "Search in this chat", FindInChat).also("find messages"),
         entry("Chats", "Show or hide who is in this chat", ShowMembers).also("members people users list group channel team"),
         entry("Chats", "Previous search result", PreviousResult).at("in search").does(FocusSearch),
@@ -468,7 +469,7 @@ mod tests {
         assert_eq!(shortcuts(&map, &Take), ["Enter", "Tab"]);
         assert!(shortcuts(&map, &SendFile).is_empty());
         for e in table() {
-            let none = ["Send a file", "Add this chat to the favourites, or remove it", "Hide this chat", "Unread chats at the top, or in their place", "Group the chats by type, or show them in one list", "Log out"];
+            let none = ["Send a file", "Add this chat to the favourites, or remove it", "Hide this chat", "Unread chats at the top, or in their place", "Group the chats by type, or show them in one list", "Topic and announcement", "Log out"];
             assert!(!shortcuts(&map, &*e.bound).is_empty() || none.contains(&e.name), "{} has lost its shortcut", e.name);
         }
     }

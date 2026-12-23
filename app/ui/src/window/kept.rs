@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::format::when;
+use rocketoxide_core::model::Right;
 
 /// The list of one chat, as far as the server has told. Changes that arrive later are put into it.
 pub(super) struct Kept {
@@ -32,10 +33,18 @@ impl ChatWindow {
         self.rooms.iter().any(|r| r.rid == rid && r.kind == RoomKind::Direct)
     }
 
+    /// Whether the user may pin and unpin there. Stars are everyone's own.
+    pub(super) fn may_keep(&self, rid: &str) -> bool {
+        !self.read_only && self.rooms.iter().find(|r| r.rid == rid).is_some_and(|r| r.kind == RoomKind::Direct || self.may(Right::PinMessage, r))
+    }
+
     /// Opens the panel, or closes it.
     pub(super) fn show_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.close_kept() {
             let Some(rid) = self.here().open.clone() else { return };
+            if !self.stars(&rid) {
+                self.need_rights();
+            }
             self.close_thread();
             self.close_members();
             self.here_mut().kept = Some(ScrollHandle::new());
@@ -140,7 +149,7 @@ impl ChatWindow {
                     .child(div().min_w_0().truncate().text_sm().font_semibold().child(m.sender.clone()))
                     .child(div().flex_none().text_xs().text_color(t.muted_foreground).child(when(m.ts)))
                     .child(div().flex_1())
-                    .when(!self.read_only, |d| d.child(Button::new(SharedString::from(format!("unkeep-{}", m.id))).ghost().xsmall().icon(icon(remove)).tooltip(tip)
+                    .when(self.may_keep(&m.rid), |d| d.child(Button::new(SharedString::from(format!("unkeep-{}", m.id))).ghost().xsmall().icon(icon(remove)).tooltip(tip)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation(); // or the line would open the message
                             this.keep(&id, false);
@@ -159,8 +168,10 @@ impl ChatWindow {
         let body = match known {
             Some(Kept { messages: Some(all), total, .. }) if all.is_empty() && *total == 0 => vec![note(if star {
                 "No starred messages yet. To add one, right-click a message and choose Star."
-            } else {
+            } else if self.may_keep(&room.rid) {
                 "No pinned messages yet. To add one, right-click a message and choose Pin."
+            } else {
+                "No pinned messages yet."
             }.into()).into_any_element()],
             Some(Kept { messages: Some(all), total, .. }) => {
                 let more = (*total > all.len()).then(|| note(format!("The newest {} of {total}", all.len()).into()).into_any_element());

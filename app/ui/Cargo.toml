@@ -11,8 +11,8 @@ driver = ["gpui-kit/driver-in-release"]
 [dependencies]
 rocketoxide-core = { path = "../core" }
 gpui-kit = "1"
-# Already part of the toolkit. Makes pasted pictures small.
-image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+# Already part of the toolkit. Makes pasted pictures and profile photos small.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 jiff = "1"
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = ["UI_Notifications", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }

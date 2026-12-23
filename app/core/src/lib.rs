@@ -1,4 +1,5 @@
 pub mod api;
+pub mod avatars;
 pub mod emoji;
 pub mod engine;
 pub mod files;

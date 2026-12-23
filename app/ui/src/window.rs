@@ -1,5 +1,6 @@
 //! The one window: login, chat list, messages, writing and search.
 
+use crate::avatars;
 use crate::content::{self, Tools};
 use crate::files::{self, Files, Look};
 use crate::format::{short, snippet};
@@ -343,6 +344,7 @@ impl ChatWindow {
                 self.unsaved.clear();
                 self.popped.clear();
                 self.files.borrow_mut().forget();
+                avatars::forget(cx);
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.thread, self.picker, self.quoting) = (None, None, None, None);
                 (self.editing, self.deleting, self.names, self.finding, self.expected) = (None, None, None, None, None);
@@ -384,6 +386,7 @@ impl ChatWindow {
             Event::Statuses(list) => self.statuses.extend(list),
             Event::Notification(n) => self.pop_up(n, cx),
             Event::Picture { id, error } => self.files.borrow_mut().arrived(id, error),
+            Event::Avatar(who) => avatars::changed(&who, cx),
             Event::Download { path, state } => {
                 match &state {
                     Progress::Running { .. } => {}
@@ -974,18 +977,8 @@ impl ChatWindow {
     // ---- drawing
 
     fn dot(&self, r: &Room, cx: &App) -> AnyElement {
-        let t = cx.theme();
-        if r.kind != RoomKind::Direct {
-            return div().w(px(14.)).flex_none().text_center().text_color(t.muted_foreground).child(if r.kind == RoomKind::Channel { "#" } else { "◆" }).into_any_element();
-        }
         let status = r.other_uid.as_ref().and_then(|u| self.statuses.get(u)).copied().unwrap_or_default();
-        let dot = div().size(px(9.)).rounded_full();
-        div().w(px(14.)).flex_none().flex().justify_center().child(match status {
-            Status::Online => dot.bg(t.success),
-            Status::Away => dot.bg(t.warning),
-            Status::Busy => dot.bg(t.danger),
-            Status::Offline => dot.border_1().border_color(t.muted_foreground),
-        }).into_any_element()
+        avatars::chat(r, status, cx)
     }
 
     fn draw_item(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1029,7 +1022,7 @@ impl ChatWindow {
                 this.open_chosen(window, cx);
             }));
         let row = match f {
-            Found::Person(p) => row.child(div().w(px(14.)).flex_none().text_center().text_color(t.muted_foreground).child("+")).child(v_flex().flex_1().min_w_0()
+            Found::Person(p) => row.child(avatars::person(&p.username, &p.name, 20., cx)).child(v_flex().flex_1().min_w_0()
                 .child(div().truncate().child(p.name.clone())).child(div().text_xs().text_color(t.muted_foreground).truncate().child(p.username.clone()))),
             Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
             Found::Message { line, marks, about, time, .. } => {
@@ -1189,6 +1182,7 @@ impl Render for ChatWindow {
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .child(self.themes.clone())
+            .child(avatars::watch(self.engine.clone()))
             // By now every picture on screen has been looked for.
             .child({
                 let (files, this) = (self.files.clone(), cx.weak_entity());

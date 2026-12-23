@@ -1,5 +1,5 @@
 //! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
-use rocketoxide_core::{engine::{self, Command, Config, Event}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
+use rocketoxide_core::{avatars::Avatar, engine::{self, Command, Config, Event}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
 use serde_json::{Value, json};
 use std::io::BufRead;
 use std::time::Instant;
@@ -34,6 +34,10 @@ fn main() {
                 Event::Loaded { rid, error } => json!({"e": "loaded", "rid": rid, "error": error}),
                 Event::Progress { done, total } => json!({"e": "progress", "done": done, "total": total}),
                 Event::Picture { id, error } => json!({"e": "picture", "id": id, "error": error}),
+                Event::Avatar(who) => match who {
+                    Avatar::Person(name) => json!({"e": "avatar", "person": name}),
+                    Avatar::Room(rid) => json!({"e": "avatar", "room": rid}),
+                },
                 Event::Download { path, state } => match state {
                     File::Running { received, total } => json!({"e": "download", "path": path, "received": received, "total": total}),
                     File::Done(file) => json!({"e": "downloaded", "path": path, "file": file}),
@@ -59,6 +63,11 @@ fn main() {
             "older" => if let Some(rid) = rid() { engine.send(Command::Older(rid)) },
             // Paths hold no spaces, as the server sends them.
             "pictures" => engine.send(Command::Pictures(rest.split_whitespace().map(|p| Wanted { id: file_id(p).unwrap_or_default(), path: p.into() }).collect())),
+            // People by username, rooms by "#" and their name.
+            "avatars" => engine.send(Command::Avatars(rest.split_whitespace().map(|w| match w.strip_prefix('#') {
+                Some(name) => Avatar::Room(store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid),
+                None => Avatar::Person(w.into()),
+            }).collect())),
             // download <folder>|<path>|<name>
             "download" => {
                 let mut part = rest.splitn(3, '|');

@@ -284,6 +284,8 @@ impl ChatWindow {
         let (here, p) = (cx.weak_entity(), &self.panes[i]);
         let t = cx.theme();
         let (muted, back) = (t.muted_foreground, t.muted.opacity(0.5));
+        // Buttons are level with the last line of the box: its padding and border stay the same whatever the size of the text.
+        let line = |button: Button| h_flex().flex_none().py(px(9.)).child(h_flex().h(rems(1.25)).child(button));
         let bar = |id: &'static str| h_flex().id(id).mb_1().px_3().py_1().gap_2().rounded_md().bg(back).text_xs();
         // Both boxes can be on screen, and must not share the state of their buttons.
         let name = match place { Place::Chat => "write-chat", Place::Thread => "write-thread" };
@@ -316,10 +318,10 @@ impl ChatWindow {
                     .on_click(cx.listener(|this, _, window, cx| { this.stop_editing(window, cx); })))))
             .children(self.draw_files(i, place, cx))
             .child(h_flex().items_end().gap_1()
-                .child(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
-                    .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx))))
+                .child(line(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx)))))
                 .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false))))
-                .child(send))
+                .child(line(send)))
             // Always there, so that nothing moves when someone starts.
             .child(div().id("typing").h(unit(16.)).pl(unit(36.)).text_xs().line_height(unit(16.)).truncate().text_color(muted)
                 .when_some(typing, |d, text| d.role(Role::Status).aria_label(text.clone()).child(text)).test_support())

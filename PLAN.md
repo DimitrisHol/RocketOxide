@@ -43,12 +43,17 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing.
 10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
 11. **Profile photos** of people, channels and private groups, in the chat list, the messages and the suggestions. Without one there are initials, or `#` and `◆`.
+12. **Hiding chats,** with the × in the list or a right click. The next message brings a chat back, as in the official client.
+13. **Who is typing,** above the message box. The app doesn't tell others when you type.
+14. **Search in one chat** with Ctrl+F. It looks at the stored messages, and says how far back they go.
+15. **All actions and shortcuts** in one list with Ctrl+Shift+P. It finds them by name or by shortcut. A test fails if a shortcut is missing there.
+16. **Two chats side by side,** each with its own message box, thread and search. The keys go to the side with the line on top. Both count as read while they are in view. Below 900 pixels only that side shows. The code allows for more than two.
 
 **After that:** commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 
 ## How it works
 
-- **One live connection for everything.** The server sends the complete text of each new message in any of your chats over one subscription. The open chat and the background chats work the same way.
+- **One live connection for everything.** The server sends the complete text of each new message in any of your chats over one subscription. The open chats and the background chats work the same way. For the chats on screen the app also listens for deletions and for who is typing, once they have been open for 2 seconds.
 - **Every message goes into SQLite first.** If that chat is open, it is also drawn on screen.
 - **Opening a chat** reads from SQLite. The server is asked only if something is missing.
 - **After being offline,** the app asks which chats changed and fetches only those.
@@ -130,7 +135,7 @@ Every request goes through one limiter inside the app:
 | Profile photos | A lane of their own: 1 at a time, at most 20 a minute, always in the background and behind whatever the user waits for. Only for what is on screen, at most 1 MB each. Logging out deletes them. |
 | Sending files | One at a time, in a lane of its own, at most 5 a minute. The size is checked against the server's limit first, and nothing is sent again by itself. |
 | Pop-ups | When many chats write at once, one summary instead of a pile, so Windows stays usable |
-| Changes | Sending, editing, marking as read or unread, looking for people and starting a chat: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |
+| Changes | Sending, editing, marking as read or unread, hiding or showing a chat, looking for people and starting a chat: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |
 | Connections | One live connection. Only one copy of the app runs per data folder. |
 | Reconnecting | A lost live connection is retried by itself, waiting longer each time, up to 60 seconds, with a random part |
 | Automatic stop | A "too many requests" reply pauses everything for at least the time the server asks. For ordinary requests, three server errors in a row stop the app until you press "Try again". |

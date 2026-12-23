@@ -2,7 +2,7 @@
 
 A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in SQLite on your PC, so opening a stored chat and searching don't wait for the server.
 
-**Status:** works against the test server on this PC: reading, searching, writing, pictures and files, threads, reactions, unread marks and pop-ups. It refuses every other address.
+**Status:** works against the test server on this PC: reading, searching, writing, pictures and files, threads, reactions, unread marks, pop-ups and two chats side by side. It refuses every other address.
 
 | Folder | What it is |
 |---|---|
@@ -33,6 +33,10 @@ With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder
 | Up, Down, Enter | Pick a search result and open it |
 | Esc | Close a search, a thread, a picture or a list, or stop quoting or editing |
 | Alt+Up, Alt+Down | Previous or next chat |
+| Ctrl+\ | Open a second chat beside this one |
+| Alt+Left, Alt+Right | Go to the chat on the left or right |
+| Ctrl+W | Close one of the two |
+| Ctrl+Enter in the search, Ctrl+click in the chat list | Open that chat beside this one |
 | Enter, Shift+Enter | Send, or start a new line |
 | Up in an empty message box | Edit your last message |
 | @ and some letters, then Enter or Tab | Complete a name |
@@ -43,7 +47,7 @@ With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder
 
 The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read. Most icons come with the toolkit, and the others are from [Lucide](https://lucide.dev), under its [licence](app/ui/icons/LICENSE).
 
-Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
+Move the mouse over a message to react, answer in a thread, quote, edit, delete, or copy it. Move it over a chat in the list to hide that chat, or right-click for more. A hidden chat comes back with its next message, or when you search for it and open it. To start a direct chat with someone new, search for their name. To send files, use the paperclip, drop them on the chat, or paste a picture.
 
 ## Test server
 
@@ -66,6 +70,7 @@ docker compose up -d
 | `window-test.js` | Clicks and types through the real window |
 | `long-run.js` | Leaves the window open for hours and writes down memory use and lost messages |
 | `window.js` | Used by `window-test.js` to drive the window |
+| `typing.js` | Used by the tests: pretends that someone is writing |
 | `dump.js` | Prints one user's chats and messages, for the `fill` example |
 | `read-check.js` | Checks that reading history doesn't mark a chat as read |
 | `privacy-test.js` | Checks that `tester` can't see other people's private chats |
@@ -92,7 +97,7 @@ cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions` and `avatars`. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions`, `avatars` and `split`. Run `using` alone, because it measures time. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

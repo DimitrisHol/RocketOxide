@@ -28,13 +28,14 @@ module.exports = ({ port, oneWay = 67 }) => {
     });
   });
   server.on('upgrade', (q, c, head) => {
-    p.log.push({ t: Date.now(), path: 'websocket' }); live.add(c); c.on('close', () => live.delete(c));
+    p.log.push({ t: Date.now(), path: 'websocket' }); live.add(c); c.on('close', () => live.delete(c)); c.on('end', () => c.end()); // Node would keep its half open
     const s = net.connect(3000, '127.0.0.1', () => { s.write(`GET ${q.url} HTTP/1.1\r\n` + q.rawHeaders.reduce((o, h, i) => o + h + (i % 2 ? '\r\n' : ': '), '') + '\r\n'); if (head.length) s.write(head); });
     const pipe = (x, y) => { x.on('data', d => later(() => y.writable && y.write(d))); x.on('close', () => y.destroy()); x.on('error', () => y.destroy()); };
     pipe(c, s); pipe(s, c);
   });
   // "down": every connection is cut at once, as when the server or the network is gone.
   server.on('connection', c => { if (p.mode === 'down') { p.log.push({ t: Date.now(), path: 'refused' }); return c.destroy(); } sockets.add(c); c.on('close', () => sockets.delete(c)); });
+  p.connected = () => live.size;
   p.dropLive = () => live.forEach(c => c.destroy());
   p.set = m => { p.mode = m; if (m === 'down') sockets.forEach(c => c.destroy()); };
   p.count = (since = 0, f = () => true) => p.log.filter(e => e.t >= since && f(e)).length;

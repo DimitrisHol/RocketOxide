@@ -6,12 +6,14 @@ use crate::model::{Message, Person, RoomInfo, RoomKind, Rules, Status, Subscript
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Until both the user and the server's admin agree, the app refuses every other address.
+/// The app refuses every other address, except the one of a trial.
 const ALLOWED_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
+/// The one real server this run may talk to. Only [`allow_trial`] sets it, and nothing changes it afterwards.
+static TRIAL: OnceLock<Url> = OnceLock::new();
 pub const PAGE: usize = 100;
 const AVATAR_TIME: Duration = Duration::from_secs(30);
 /// A file may take any time to leave, but not this long without a byte moving.
@@ -54,12 +56,25 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// For a trial on a real server, which is always read-only and ends by itself, see `engine.rs`.
+pub(crate) fn allow_trial(address: &str) -> Result<(), Error> {
+    let url = Url::parse(address.trim()).ok().filter(|u| u.scheme() == "https" && u.host_str().is_some() && u.username().is_empty() && u.password().is_none() && u.path() == "/" && u.query().is_none());
+    TRIAL.set(url.ok_or_else(|| Error::Rejected("The address for a trial has to be like https://chat.example.com".into()))?).map_err(|_| Error::Rejected("There is a trial already.".into()))
+}
+
 pub fn check_server(address: &str) -> Result<Url, Error> {
+    check(address, TRIAL.get())
+}
+
+fn check(address: &str, trial: Option<&Url>) -> Result<Url, Error> {
     let address = address.trim().trim_end_matches('/');
     let full = if address.contains("://") { address.to_owned() } else { format!("https://{address}") };
     let url = Url::parse(&full).map_err(|_| Error::Rejected("That is not a valid server address.".into()))?;
     match url.host_str() {
         Some(h) if ALLOWED_HOSTS.contains(&h) && matches!(url.scheme(), "http" | "https") => Ok(url),
+        // The origin is the scheme, the host and the port, so never without encryption.
+        Some(_) if trial.is_some_and(|t| t.origin() == url.origin()) => Ok(url),
+        _ if trial.is_some() => Err(Error::Rejected("This trial only connects to the server it was set up for.".into())),
         _ => Err(Error::Rejected("This version only connects to the test server on this PC.".into())),
     }
 }
@@ -512,6 +527,21 @@ mod tests {
         for no in ["chat.example.com", "https://chat.example.com", "http://localhost.example.com", "http://localhost@example.com", "ftp://localhost", "file:///c:/", ""] {
             assert!(check_server(no).is_err(), "{no}");
         }
+    }
+
+    #[test]
+    fn a_trial_allows_one_address_more() {
+        let trial = Url::parse("https://chat.example.com").unwrap();
+        for ok in ["https://chat.example.com", "chat.example.com", " https://chat.example.com/ ", "https://chat.example.com:443", "http://localhost:3000"] {
+            assert!(check(ok, Some(&trial)).is_ok(), "{ok}");
+        }
+        for no in ["http://chat.example.com", "https://chat.example.com:8443", "https://example.com", "https://chat.example.com.evil.com", "https://chat.example.com@evil.com", "https://www.chat.example.com", "wss://chat.example.com"] {
+            assert!(check(no, Some(&trial)).is_err(), "{no}");
+        }
+        for no in ["http://chat.example.com", "chat.example.com", "https://someone@chat.example.com", "https://chat.example.com/path", "https://chat.example.com?x", ""] {
+            assert!(allow_trial(no).is_err(), "{no}");
+        }
+        assert!(TRIAL.get().is_none());
     }
 
     #[test]

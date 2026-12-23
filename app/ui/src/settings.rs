@@ -23,6 +23,11 @@ impl Settings {
         self.values.get("read_only").is_some_and(|v| v == "yes")
     }
 
+    /// A line `trial = https://chat.example.com`: one try on that server, read-only and for a few minutes.
+    pub fn trial(&self) -> Option<&str> {
+        self.values.get("trial").map(String::as_str).filter(|v| !v.is_empty())
+    }
+
     pub fn get<'a>(key: &str, cx: &'a App) -> Option<&'a str> {
         cx.try_global::<Self>()?.values.get(key).map(String::as_str)
     }

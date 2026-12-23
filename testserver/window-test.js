@@ -1,5 +1,5 @@
 // Clicks and types through the real window against the LOCAL test server.
-// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes actions avatars keys split]
+// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes actions trial avatars keys split]
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, shots] = process.argv, results = [];
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
@@ -175,6 +175,18 @@ const themes = async () => {
   } catch (e) { check('themes: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-themes').catch(() => {}); }
   await w.close(); p.close();
 };
+// A first try on a real server. The address is made up, and the login goes to the local server.
+const trial = async () => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-window-')); fs.writeFileSync(path.join(data, 'settings.txt'), 'trial = https://chat.example.com\n');
+  const w = open(exe, { data, extra: { RO_TRIAL_SECONDS: '10' } }), p = await proxy({ port: 3241 }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`);
+  try {
+    await sleep(1000); check('trial: the login page has its address', (await w.do('find label:Server')).elements?.[0]?.value === 'https://chat.example.com'); await shot('trial-login');
+    await w.login('http://127.0.0.1:3241'); await w.until('id:chat-general-chat-team', 15_000); await w.do('click id:chat-general-chat-team', 'wait 1500'); check('trial: there is nothing to write in', !(await w.has('label:Message')) && await w.has('id:chat-general-chat-team')); await shot('trial');
+    let gone = null; for (let i = 0; i < 80 && gone === null; i++) { await sleep(250); if (p.log.some(e => e.path === 'logout' && e.status === 200) && !p.connected()) gone = i; } await sleep(500); check('trial: it leaves the server by itself', gone !== null); await shot('trial-over'); check('trial: and offers no other try', !(await w.has('id:resume')));
+    const t = Date.now(); await w.do('key alt-down', 'wait 500', 'key alt-down', 'wait 2500'); check('trial: the stored chats can still be read, without a request', p.count(t) === 0 && count(data) > 0, `${count(data)} messages`);
+  } catch (e) { check('trial: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-trial').catch(() => {}); }
+  await w.close(); p.close(); fs.rmSync(data, { recursive: true, force: true });
+};
 // The list of actions and their shortcuts. Sends nothing.
 const actions = async () => {
   const p = await proxy({ port: 3228 }), data = copy(), file = path.join(data, 'notes.txt'); fs.writeFileSync(file, 'some notes');
@@ -306,4 +318,4 @@ const split = async () => {
 // All parts use the same account. The second group posts messages, which would move the chat list under the first one's mouse. The last one measures time, so it runs alone.
 // The stored history has to be this user's, or the app rightly throws it away.
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions }, { talking, pictures, sending, avatars, keys }, { split }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions, trial }, { talking, pictures, sending, avatars, keys }, { split }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

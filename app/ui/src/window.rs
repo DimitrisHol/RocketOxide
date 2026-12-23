@@ -8,6 +8,7 @@ use crate::format::{short, snippet};
 use crate::icons::icon;
 use crate::popups::{self, Show};
 use crate::rows::{self, Act, OnAct, Place, Row};
+use crate::settings::Settings;
 use crate::taskbar;
 use crate::themes;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
@@ -19,7 +20,7 @@ use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
-use rocketoxide_core::engine::{Command, Event, Handle};
+use rocketoxide_core::engine::{Command, Event, Handle, TRIAL_OVER};
 use rocketoxide_core::files::{Attachment, Progress, Wanted};
 use rocketoxide_core::markup::Target;
 use rocketoxide_core::model::{File, Message, Notification, Person, RoomKind, Status};
@@ -192,6 +193,8 @@ pub struct ChatWindow {
     notice: Option<(SharedString, Instant)>,
 
     read_only: bool,
+    /// The address of the server this trial is for.
+    trial: Option<String>,
     /// This window is the one in front.
     active: bool,
     /// Chats with a pop-up that may still be on screen.
@@ -210,7 +213,8 @@ pub struct ChatWindow {
 
 impl ChatWindow {
     pub fn new(engine: Handle, events: UnboundedReceiver<Event>, store: Store, search_store: Store, files: Files, read_only: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let server = store.meta("server").ok().flatten().unwrap_or_else(|| "http://localhost:3000".into());
+        let trial = Settings::get("trial", cx).map(str::to_owned);
+        let server = store.meta("server").ok().flatten().or(trial.clone()).unwrap_or_else(|| "http://localhost:3000".into());
         let user = store.meta("username").ok().flatten().unwrap_or_default();
         let login = Login {
             server: cx.new(|cx| InputState::new(window, cx).default_value(server)),
@@ -260,7 +264,7 @@ impl ChatWindow {
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: list::was_hidden(cx), peek: false, search,
             picker: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
-            found_scroll: UniformListScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
+            found_scroll: UniformListScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
@@ -725,7 +729,8 @@ impl ChatWindow {
     }
 
     fn pop_up(&mut self, n: Notification, cx: &mut Context<Self>) {
-        if self.in_view(&n.rid) {
+        // During a trial the official client is there for these.
+        if self.in_view(&n.rid) || self.trial.is_some() {
             return;
         }
         let n = match self.pop_up_limit.next(Instant::now()) {
@@ -1011,7 +1016,7 @@ impl ChatWindow {
                 0 => "Offline. Connecting…".to_owned(),
                 s => format!("Offline. Trying again in {s} s."),
             }.into(), false),
-            Connection::Stopped(why) => (why.clone(), true),
+            Connection::Stopped(why) => (why.clone(), why.as_ref() != TRIAL_OVER),
         };
         Some(h_flex().mx_2().mb_1().px_2().py_1().gap_2().rounded_md().text_xs().bg(t.warning.opacity(0.18)).child(div().flex_1().min_w_0().child(text))
             .when(stopped, |d| d.child(Button::new("resume").xsmall().label("Try again").on_click(cx.listener(|this, _, _, cx| {
@@ -1062,7 +1067,10 @@ impl ChatWindow {
                 .children(self.login.error.clone().map(|e| div().text_sm().text_color(t.danger).child(e)))
                 .child(Button::new("log-in").primary().label(if self.login.busy { "Logging in…" } else { "Log in" }).disabled(self.login.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx))))
-                .child(div().text_xs().text_color(t.muted_foreground).child("This version only connects to the test server on this PC.")),
+                .child(div().text_xs().text_color(t.muted_foreground).child(match &self.trial {
+                    Some(server) => format!("A trial with {server}. It only reads, and it leaves the server by itself after 5 minutes."),
+                    None => "This version only connects to the test server on this PC.".into(),
+                })),
         ).child(self.themes.clone()).into_any_element()
     }
 }

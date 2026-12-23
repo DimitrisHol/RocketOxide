@@ -141,6 +141,7 @@ Every request goes through one limiter inside the app:
 | Reconnecting | A lost live connection is retried by itself, waiting longer each time, up to 60 seconds, with a random part |
 | Automatic stop | A "too many requests" reply pauses everything for at least the time the server asks. For ordinary requests, three server errors in a row stop the app until you press "Try again". |
 | Login | A failed login is never retried automatically |
+| First try on a real server | Only the address in `settings.txt`, only encrypted and only reading. After 5 minutes the app logs out, closes the connection and lets nothing through any more. |
 | Log | Every request is recorded in `requests.log`, next to the database, without message text or tokens |
 
 ## Test server (running)
@@ -157,10 +158,9 @@ In the `testserver` folder. Rocket.Chat 8.5.5, with rate limits on.
 2. ~~Install Rust and the C++ build tools~~ done
 3. ~~Build version 1 against the test server~~ done
 4. Test the bad cases. Server down, slow, refusing requests and the connection dropping are covered by `testserver/engine-test.js`. Running for hours is `testserver/long-run.js`.
-5. Try it read-only on a real server for 5 minutes, with the admin's yes, then read the request log together
+5. Try it read-only on a real server for 5 minutes, then read the request log together. The admin has said yes to this. The app has a trial for it: one address, only reading, and it logs out by itself.
 6. Sending, read marks and pop-ups: work against the test server. On a real server only after step 5.
 
 ## Open questions
 
-- Does the admin agree to step 5?
 - Rocket.Chat's default limit of 10 requests a minute per endpoint is counted per network address. If a server sees a whole network as one address, everyone in it shares that allowance. The app stays under the defaults either way.

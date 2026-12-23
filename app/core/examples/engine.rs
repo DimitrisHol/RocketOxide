@@ -1,12 +1,13 @@
 //! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
-use rocketoxide_core::{avatars::Avatar, engine::{self, Command, Config, Event, Shown}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
+use rocketoxide_core::{avatars::Avatar, engine::{self, Command, Config, Event, Shown, Trial}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
 use serde_json::{Value, json};
 use std::io::BufRead;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn main() {
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
-    let config = Config { data: var("RO_DATA").into(), remember: false, read_only: std::env::var_os("RO_READ_ONLY").is_some() };
+    let config = Config { data: var("RO_DATA").into(), remember: false, read_only: std::env::var_os("RO_READ_ONLY").is_some(),
+        trial: std::env::var("RO_TRIAL_SECONDS").ok().map(|s| Trial { server: "https://chat.example.com".into(), time: Duration::from_secs(s.parse().expect("a number")) }) };
     let database = config.database();
     let started = Instant::now();
     let say = move |mut v: Value| {

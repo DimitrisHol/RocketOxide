@@ -1,7 +1,6 @@
 //! Hiding the chat list, so that the chats get its room. It comes back by itself for a search.
 
 use super::*;
-use crate::settings::Settings;
 
 actions!(list, [ToggleList]);
 

@@ -1,5 +1,5 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files threads uploads avatars]
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly trial files threads uploads avatars]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
@@ -97,6 +97,17 @@ const writing = async (bot, me) => {
 const readonly = async (bot, me) => {
   const s = await start('readonly', 3220, { RO_READ_ONLY: '1' }), stamp = Date.now(), dm = (await api(bot, 'im.create', { username: env.TESTER_USERNAME })).room; s.send('login'); await s.wait('online'); await sleep(500); s.send('open general-chat-team'); s.send(`say general-chat-team never ${stamp}`); s.send('read bree.ashford'); await sleep(3000);
   const l = (await get(bot, 'channels.history?roomName=general-chat-team&count=20')).messages; s.check('read-only sends nothing and marks nothing', !l.some(m => m.msg.includes('never ' + stamp)) && (await s.ask('marks bree.ashford', 'marks')).unread > 0 && !(await s.ask('outbox general-chat-team', 'outbox')).list.length); await s.end();
+};
+// A first try on a real server: it only reads, and leaves by itself.
+const trial = async (bot, me) => {
+  const s = await start('trial', 3240, { RO_TRIAL_SECONDS: '12' }), stamp = Date.now(); s.send('login'); const on = await s.wait('online'); await sleep(500); s.send('open general-chat-team'); await until(async () => (await s.ask('last general-chat-team', 'last')).n > 1);
+  for (const x of ['say general-chat-team trial ' + stamp, 'read bree.ashford', 'hide bree.ashford', 'find-people bre', 'avatars alex.ashford']) s.send(x); await sleep(3000);
+  const l = (await get(bot, 'channels.history?roomName=general-chat-team&count=20')).messages; s.check('a trial sends nothing and marks nothing', !l.some(m => m.msg.includes('trial ' + stamp)) && (await s.ask('marks bree.ashford', 'marks')).unread > 0 && !(await s.ask('outbox general-chat-team', 'outbox')).list.length);
+  const over = await s.wait('stopped', 15_000); s.check('it ends by itself', /trial is over/.test(over?.why) && Math.abs(over.t - on.t - 12_000) < 3000, over && `after ${((over.t - on.t) / 1000).toFixed(1)} s`);
+  s.check('and ends the login on the server', await until(() => s.p.log.some(e => e.path === 'logout' && e.status === 200))); s.check('and the live connection', await until(() => !s.p.connected()));
+  const t = Date.now(); for (const x of ['resume', 'open it-help', 'older general-chat-team', 'avatars bree.ashford', 'login']) s.send(x); await sleep(4000); s.check('after that nothing brings it back', s.p.count(t) === 0, s.p.log.filter(e => e.t >= t).map(e => e.path).join(' '));
+  const paths = [...new Set(s.p.log.map(e => e.path.replace(/^(.avatar).*/, '$1')))], reads = ['login', 'websocket', 'subscriptions.get', 'rooms.get', 'users.presence', 'settings.public', 'channels.history', 'groups.history', 'im.history', '/avatar', 'logout'];
+  s.check('it only asked for what it reads', paths.every(p => reads.includes(p)), `${s.p.log.length} requests: ${paths.join(' ')}`); s.check('and changed nothing over the live connection', !/sendMessage|updateMessage|readMessages|unreadMessages|hideRoom|spotlight|createDirect/.test(fs.readFileSync(path.join(s.data, 'requests.log'), 'utf8'))); await s.end();
 };
 const threads = async (bot, me, admin) => {
   const room = await quiet(bot, 'threads'), post = async (text, extra = {}) => (await api(bot, 'chat.postMessage', { roomId: room.id, text, ...extra })).message._id;
@@ -347,7 +358,7 @@ const avatars = async (bot, admin) => {
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), trial: () => trial(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

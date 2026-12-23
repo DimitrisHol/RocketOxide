@@ -2,7 +2,7 @@
 //! The window never waits for it. It reads the same database directly.
 
 use crate::avatars::{self, Avatar, Photos, Told};
-use crate::api::{Api, Error, Lists, Miss, Session, file_url, history_call};
+use crate::api::{Api, Error, Lists, Miss, Session, allow_trial, file_url, history_call};
 use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage, Wanted, picture_file};
 use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
@@ -28,7 +28,19 @@ pub struct Config {
     pub remember: bool,
     /// Never send, and never mark anything on the server.
     pub read_only: bool,
+    /// A first try on a real server.
+    pub trial: Option<Trial>,
 }
+
+/// The app is read-only then, keeps no login, and leaves the server for good when the time is over.
+pub struct Trial {
+    /// The only address it may talk to, besides this PC.
+    pub server: String,
+    pub time: Duration,
+}
+
+/// What `Event::Stopped` says then. Trying again is not possible.
+pub const TRIAL_OVER: &str = "The trial is over. The app has left the server and won't contact it again.";
 
 impl Config {
     pub fn database(&self) -> PathBuf {
@@ -132,6 +144,9 @@ impl Handle {
 }
 
 pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<dyn std::error::Error>> {
+    if let Some(t) = &config.trial {
+        allow_trial(&t.server)?;
+    }
     std::fs::create_dir_all(&config.data)?;
     // Held until the program ends, so there is never a second live connection from this PC.
     let lock = std::fs::File::create(config.data.join("running.lock"))?;
@@ -151,7 +166,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
         let _lock = lock;
         let gate = Arc::new(Gate::new(Some(config.data.join("requests.log"))));
         let engine = Engine {
-            store, api: Api::new(gate.clone()), gate, events, remember: config.remember, read_only: config.read_only, session: None, live: None, connected: false, synced: false,
+            store, api: Api::new(gate.clone()), gate, events, remember: config.remember && config.trial.is_none(), read_only: config.read_only || config.trial.is_some(), trial: config.trial.map(|t| t.time), ends: None, session: None, live: None, connected: false, synced: false,
             syncing: false, cursor: None, open: vec![], current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
@@ -256,6 +271,9 @@ struct Engine {
     events: UnboundedSender<Event>,
     remember: bool,
     read_only: bool,
+    /// How long a trial may last, and when this one ends.
+    trial: Option<Duration>,
+    ends: Option<Instant>,
     session: Option<Session>,
     live: Option<LiveLink>,
     connected: bool,
@@ -327,8 +345,31 @@ impl Engine {
                 Some((generation, done)) = self.jobs.next(), if !self.jobs.is_empty() => if generation == self.generation { self.finished(done)? },
                 _ = tick.tick() => {}
             }
+            if self.ends.is_some_and(|t| t <= Instant::now()) {
+                self.end_trial()?;
+            }
             self.pump()?;
         }
+    }
+
+    /// The messages stay, to look at them. The server only hears that this login is over.
+    fn end_trial(&mut self) -> Stored {
+        self.ends = None;
+        self.trial = None;
+        self.gate.note("trial", "over", Duration::ZERO, 0);
+        self.gate.close(TRIAL_OVER);
+        self.disconnect();
+        self.live = None;
+        self.stop_files(TRIAL_OVER);
+        self.tell(Event::Stopped(TRIAL_OVER.to_owned()));
+        if let Some(s) = self.session.clone() {
+            let api = self.api.clone();
+            self.job(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(10), api.logout(&s)).await;
+                Done::Nothing
+            });
+        }
+        Ok(())
     }
 
     fn tell(&self, e: Event) {
@@ -355,6 +396,7 @@ impl Engine {
     }
 
     fn begin(&mut self, s: Session) {
+        self.ends = self.ends.or(self.trial.map(|t| Instant::now() + t)); // a second login gets no second trial
         let (asks, asked) = unbounded_channel();
         let (out, events) = unbounded_channel();
         tokio::task::spawn_local(live::run(s.clone(), self.gate.clone(), asked, out));
@@ -531,6 +573,7 @@ impl Engine {
                     self.tell(Event::Messages(rid));
                 }
             }
+            Command::FindPeople(_) if self.trial.is_some() => {}
             Command::FindPeople(typed) => if self.cannot_change().is_none() && !self.people.contains(&typed) && self.gate.may_write(Write::People) {
                 self.ask(Change::People, Write::People, json!([typed, [], {"users": true, "rooms": false}]));
                 self.people.insert(typed);
@@ -680,6 +723,9 @@ impl Engine {
             Command::Resume => {
                 self.gate.resume();
                 self.not_now.clear();
+                if let Some(why) = self.gate.stopped() {
+                    return Ok(self.tell(Event::Stopped(why))); // for good
+                }
                 self.tell(if self.synced { Event::Online } else { Event::Connecting });
             }
             Command::Logout => {

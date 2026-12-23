@@ -144,6 +144,8 @@ struct State {
     paused_until: Option<Instant>,
     errors: u32,
     stopped: Option<String>,
+    /// Stopped for good. Only ending the login is still possible.
+    closed: bool,
 }
 
 pub struct Gate {
@@ -237,7 +239,7 @@ impl Gate {
             let slot = lane.clone().acquire_owned().await.expect("never closed");
             let wait = {
                 let mut s = self.state.lock().unwrap();
-                if let Some(why) = &s.stopped {
+                if let Some(why) = s.stopped.as_ref().filter(|_| !(s.closed && call == Call::Logout)) {
                     return Err(why.clone());
                 }
                 let now = Instant::now();
@@ -304,9 +306,20 @@ impl Gate {
         self.state.lock().unwrap().stopped.clone()
     }
 
+    /// Lets nothing through any more, whatever the user presses.
+    pub fn close(&self, why: &str) {
+        let mut s = self.state.lock().unwrap();
+        (s.stopped, s.closed) = (Some(why.to_owned()), true);
+        drop(s);
+        self.changed.notify_waiters();
+    }
+
     /// Only for the user's own "try again". The per-minute counts are kept.
     pub fn resume(&self) {
         let mut s = self.state.lock().unwrap();
+        if s.closed {
+            return;
+        }
         s.stopped = None;
         s.errors = 0;
     }
@@ -377,6 +390,17 @@ mod tests {
             n += count_within(&gate, call, Who::Background, Duration::from_secs(1)).await;
         }
         assert_eq!(n, BACKGROUND_TOTAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn once_closed_only_logging_out_is_possible() {
+        let gate = Gate::new(None);
+        gate.close("over");
+        gate.resume();
+        assert_eq!(gate.enter(Call::Rooms, Who::User).await.unwrap_err(), "over");
+        assert_eq!(gate.enter(Call::Login, Who::User).await.unwrap_err(), "over");
+        assert!(!gate.may_write(Write::Read));
+        assert!(gate.enter(Call::Logout, Who::User).await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]

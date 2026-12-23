@@ -15,9 +15,10 @@ mod window;
 mod words;
 
 use gpui_kit::*;
-use rocketoxide_core::engine::{self, Config};
+use rocketoxide_core::engine::{self, Config, Trial};
 use rocketoxide_core::store::Store;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Tests point this at a folder of their own.
 fn data_folder() -> PathBuf {
@@ -26,11 +27,18 @@ fn data_folder() -> PathBuf {
     })
 }
 
+/// Five minutes. Tests don't wait that long.
+fn trial_time() -> Duration {
+    let test = if cfg!(feature = "driver") { std::env::var("RO_TRIAL_SECONDS").ok().and_then(|s| s.parse().ok()) } else { None };
+    Duration::from_secs(test.unwrap_or(300))
+}
+
 fn main() {
     let settings = settings::Settings::load(&data_folder());
     // Set in settings.txt, or for one start only with --read-only.
-    let read_only = settings.read_only() || std::env::args().any(|a| a == "--read-only");
-    let config = Config { data: data_folder(), remember: std::env::var_os("RO_FORGET_LOGIN").is_none(), read_only };
+    let trial = settings.trial().map(|server| Trial { server: server.to_owned(), time: trial_time() });
+    let read_only = trial.is_some() || settings.read_only() || std::env::args().any(|a| a == "--read-only");
+    let config = Config { data: data_folder(), remember: std::env::var_os("RO_FORGET_LOGIN").is_none(), read_only, trial };
     let (database, data) = (config.database(), config.data.clone());
     let started = engine::start(config).and_then(|(handle, events)| Ok((handle, events, Store::open(&database)?, Store::open(&database)?)));
 

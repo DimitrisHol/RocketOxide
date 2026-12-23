@@ -14,7 +14,7 @@ We write our own small app. No fork: Rustket is 540,000 lines, and version 1 nee
 ## Rules
 
 1. A real server must not be harmed. If speed and server safety conflict, safety wins.
-2. The new app only talks to the test server until we both agree it is ready, and the real server's admin has said yes.
+2. The new app talked only to the test server until we both agreed it was ready and the real server's admin had said yes. That was on 23 December 2026. The automatic tests still use only the test server.
 
 ## Version 1
 

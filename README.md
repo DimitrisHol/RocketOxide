@@ -2,7 +2,7 @@
 
 A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in SQLite on your PC, so opening a stored chat and searching don't wait for the server.
 
-**Status:** works against the test server on this PC: reading, searching, writing, pictures and files, threads, reactions, unread marks, pop-ups and two chats side by side. It refuses every other address.
+**Status:** usable every day: reading, searching, writing, pictures and files, threads, reactions, unread marks, pop-ups and two chats side by side.
 
 | Folder | What it is |
 |---|---|
@@ -26,7 +26,7 @@ The database, fetched pictures, profile photos and `requests.log` are in `%LOCAL
 
 With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder, the app sends nothing and marks nothing as read.
 
-A line `trial = https://chat.example.com` there allows that one server too, for a first try that its admin has agreed to. The app is read-only then, shows no pop-ups and keeps no login. Five minutes after logging in it logs out by itself and contacts the server no more. The stored messages stay, to look at them.
+A line `trial = https://chat.example.com` there is for a first try on that server. The app is read-only then, shows no pop-ups and keeps no login. Five minutes after logging in it logs out by itself and contacts the server no more. The stored messages stay, to look at them.
 
 | Keys | What they do |
 |---|---|

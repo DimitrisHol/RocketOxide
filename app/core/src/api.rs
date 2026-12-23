@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// The app refuses every other address, except the one of a trial.
+/// Only these may be reached without encryption.
 const ALLOWED_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
 /// The one real server this run may talk to. Only [`allow_trial`] sets it, and nothing changes it afterwards.
 static TRIAL: OnceLock<Url> = OnceLock::new();
@@ -73,9 +73,9 @@ fn check(address: &str, trial: Option<&Url>) -> Result<Url, Error> {
     match url.host_str() {
         Some(h) if ALLOWED_HOSTS.contains(&h) && matches!(url.scheme(), "http" | "https") => Ok(url),
         // The origin is the scheme, the host and the port, so never without encryption.
-        Some(_) if trial.is_some_and(|t| t.origin() == url.origin()) => Ok(url),
+        Some(_) if url.scheme() == "https" && trial.is_none_or(|t| t.origin() == url.origin()) => Ok(url),
         _ if trial.is_some() => Err(Error::Rejected("This trial only connects to the server it was set up for.".into())),
-        _ => Err(Error::Rejected("This version only connects to the test server on this PC.".into())),
+        _ => Err(Error::Rejected("The address has to start with https://".into())),
     }
 }
 
@@ -516,11 +516,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_this_pc_is_allowed() {
-        for ok in ["http://localhost:3000", "http://127.0.0.1:3100/"] {
+    fn only_encrypted_or_on_this_pc() {
+        for ok in ["http://localhost:3000", "http://127.0.0.1:3100/", "chat.example.com", "https://chat.example.com"] {
             assert!(check_server(ok).is_ok(), "{ok}");
         }
-        for no in ["chat.example.com", "https://chat.example.com", "http://localhost.example.com", "http://localhost@example.com", "ftp://localhost", "file:///c:/", ""] {
+        for no in ["http://chat.example.com", "http://localhost.example.com", "http://localhost@example.com", "ftp://localhost", "file:///c:/", ""] {
             assert!(check_server(no).is_err(), "{no}");
         }
     }

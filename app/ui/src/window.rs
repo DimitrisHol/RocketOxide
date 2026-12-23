@@ -214,10 +214,10 @@ pub struct ChatWindow {
 impl ChatWindow {
     pub fn new(engine: Handle, events: UnboundedReceiver<Event>, store: Store, search_store: Store, files: Files, read_only: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let trial = Settings::get("trial", cx).map(str::to_owned);
-        let server = store.meta("server").ok().flatten().or(trial.clone()).unwrap_or_else(|| "http://localhost:3000".into());
+        let server = store.meta("server").ok().flatten().or(trial.clone()).unwrap_or_default();
         let user = store.meta("username").ok().flatten().unwrap_or_default();
         let login = Login {
-            server: cx.new(|cx| InputState::new(window, cx).default_value(server)),
+            server: cx.new(|cx| InputState::new(window, cx).placeholder("https://chat.example.com").default_value(server)),
             user: cx.new(|cx| InputState::new(window, cx).default_value(user)),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
             code: cx.new(|cx| InputState::new(window, cx)),
@@ -1067,10 +1067,8 @@ impl ChatWindow {
                 .children(self.login.error.clone().map(|e| div().text_sm().text_color(t.danger).child(e)))
                 .child(Button::new("log-in").primary().label(if self.login.busy { "Logging in…" } else { "Log in" }).disabled(self.login.busy)
                     .on_click(cx.listener(|this, _, window, cx| this.log_in(window, cx))))
-                .child(div().text_xs().text_color(t.muted_foreground).child(match &self.trial {
-                    Some(server) => format!("A trial with {server}. It only reads, and it leaves the server by itself after 5 minutes."),
-                    None => "This version only connects to the test server on this PC.".into(),
-                })),
+                .children(self.trial.as_ref().map(|server| div().text_xs().text_color(t.muted_foreground)
+                    .child(format!("A trial with {server}. It only reads, and it leaves the server by itself after 5 minutes.")))),
         ).child(self.themes.clone()).into_any_element()
     }
 }

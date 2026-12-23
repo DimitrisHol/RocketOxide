@@ -322,18 +322,23 @@ fn file(i: usize, f: &File, tools: &Tools, cx: &App) -> AnyElement {
         Some(Progress::Done(_)) => "Downloaded".into(),
         None => f.size.map(size).unwrap_or_default(),
     };
-    let button = match state {
-        Some(Progress::Running { .. }) => None,
+    let download = |id: &'static str, label: &'static str| {
+        let (act, wanted) = (act.clone(), wanted.clone());
+        Button::new((id, i)).ghost().xsmall().label(label).on_click(move |_, window, cx| act(Act::Download(wanted.clone()), window, cx))
+    };
+    let buttons = match state {
+        Some(Progress::Running { .. }) => vec![],
         Some(Progress::Done(file)) => {
             let (act, file) = (act.clone(), file.clone());
-            Some(Button::new(("show-file", i)).ghost().xsmall().label("Show in folder").on_click(move |_, window, cx| act(Act::ShowInFolder(file.clone()), window, cx)))
+            let show = Button::new(("show-file", i)).ghost().xsmall().label("Show in folder").on_click(move |_, window, cx| act(Act::ShowInFolder(file.clone()), window, cx));
+            vec![show, download("download-again", "Download again")]
         }
-        _ => Some(Button::new(("download", i)).ghost().xsmall().icon(IconName::ArrowDown).label("Download").on_click(move |_, window, cx| act(Act::Download(wanted.clone()), window, cx))),
+        _ => vec![download("download", "Download").icon(IconName::ArrowDown)],
     };
     h_flex().self_start().max_w(px(LARGEST.0)).px_3().py_1p5().gap_2().rounded_md().border_1().border_color(t.border)
         .child(Icon::new(IconName::File).small().text_color(t.muted_foreground))
         .child(div().min_w_0().truncate().child(SharedString::from(f.name.clone())))
-        .child(div().flex_none().text_xs().text_color(t.muted_foreground).child(about)).children(button)
+        .child(div().flex_none().text_xs().text_color(t.muted_foreground).child(about)).children(buttons)
         .into_any_element()
 }
 

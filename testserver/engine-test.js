@@ -3,7 +3,7 @@
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
-const exe = process.argv[2], sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
+const exe = process.argv[2], peek = require('./peek.js')(exe), sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
 // The checks look at the server often, so each look comes from a made-up address. Only the app itself must stay within the limit.
 const elsewhere = () => ({ 'x-real-ip': `10.${[0, 0, 0].map(() => Math.random() * 250 | 0).join('.')}` });
 const api = async (a, ep, body) => { const r = await fetch(`http://127.0.0.1:3000/api/v1/${ep}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...elsewhere(), ...(a && { 'X-Auth-Token': a.t, 'X-User-Id': a.u }) }, body: JSON.stringify(body) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(`${ep}: HTTP ${r.status} ${j.error || ''}`); return j; };
@@ -192,7 +192,7 @@ const files = async (bot, admin) => {
     const hidden = await put(admin, secret, 'hidden.png', 'image/png', samples.png(600, 400, 7));
     const thumbs = pics.map(p => p.thumb ?? p.path), id = p => p.split('/')[2];
     const asked = (s, p, since = 0) => s.p.count(since, e => e.path === p), fileAsks = (s, since = 0) => s.p.log.filter(e => e.t >= since && e.path.startsWith('/file-upload/'));
-    const stored = (s, p) => path.join(s.data, 'pictures', id(p)), atOnce = list => Math.max(0, ...list.map(e => list.filter(x => x.t <= e.t && !(x.done <= e.t)).length));
+    const stored = (s, p) => peek.read(s.data, 'picture', id(p)), atOnce = list => Math.max(0, ...list.map(e => list.filter(x => x.t <= e.t && !(x.done <= e.t)).length));
     const pictured = (s, p, since = 0, ms = 10_000) => s.wait(e => e.e === 'picture' && e.id === id(p), ms, since);
     const download = (s, folder, p, name, since = Date.now()) => { s.send(`download ${folder}|${p}|${name}`); return s.wait(e => (e.e === 'downloaded' || e.e === 'download-failed') && e.path === p, 20_000, since); };
     const folder = () => fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-downloads-'));
@@ -204,7 +204,7 @@ const files = async (bot, admin) => {
     for (const p of thumbs.slice(12, 16)) await pictured(s, p, t);
     await sleep(700); const dropped = thumbs.slice(0, 12).filter(p => asked(s, p)).length;
     s.check('a list replaced at once drops what was not asked for', dropped <= 2 && thumbs.slice(12, 16).every(p => asked(s, p) === 1), `${dropped} of the 12 dropped ones were already on their way`);
-    const same = async p => Buffer.from(await (await fetch('http://127.0.0.1:3000' + p, { headers: { 'X-Auth-Token': me.t, 'X-User-Id': me.u } })).arrayBuffer()).equals(fs.readFileSync(stored(s, p)));
+    const same = async p => Buffer.from(await (await fetch('http://127.0.0.1:3000' + p, { headers: { 'X-Auth-Token': me.t, 'X-User-Id': me.u } })).arrayBuffer()).equals(stored(s, p) ?? Buffer.alloc(0));
     const me = await login(env.TESTER_USERNAME, env.TESTER_PASS);
     s.check('pictures arrive as the thumbnails on the server', pics[0].thumb && (await Promise.all(thumbs.slice(12, 16).map(same))).every(Boolean));
     const before = fileAsks(s).length; t = Date.now(); s.send('pictures ' + thumbs.slice(12, 16).join(' ')); await sleep(1000); s.check('a stored picture is not asked for again', fileAsks(s).length === before && !s.events.some(e => e.e === 'picture' && e.t >= t));
@@ -221,7 +221,7 @@ const files = async (bot, admin) => {
 
     // ---- second run: refusals, a slow and a cut download, server errors
     s = await start('files', 3231); s.send('login'); await s.wait('online');
-    const twice = async (p, why) => { const t = Date.now(); s.send('pictures ' + p); const e = await pictured(s, p, t); s.send('pictures'); s.send('pictures ' + p); await sleep(600); return { ok: why.test(e?.error) && asked(s, p) === 1 && !fs.existsSync(stored(s, p)), detail: e?.error }; };
+    const twice = async (p, why) => { const t = Date.now(); s.send('pictures ' + p); const e = await pictured(s, p, t); s.send('pictures'); s.send('pictures ' + p); await sleep(600); return { ok: why.test(e?.error) && asked(s, p) === 1 && stored(s, p) === null, detail: e?.error }; };
     let r = await twice(hidden.path, /does not let you/); s.check('a file of a chat I am not in is refused, and not asked for again', r.ok, r.detail);
     r = await twice(fake.path, /not a picture/); s.check('what is not a picture is not kept', r.ok, r.detail);
     s.p.shape = ({ a }) => { a.writeHead(302, { location: 'http://other.invalid/x' }); a.end(); return true; };
@@ -333,7 +333,7 @@ const avatars = async (bot, admin) => {
   const { png, call } = samples, stamp = Date.now(), data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-test-')), folder = path.join(data, 'avatars'), made = [], rooms = [];
   const user = async name => { const username = `${name}-${stamp}`, { user } = await api(admin, 'users.create', { username, name: username, email: username + '@example.com', password: 'x' + Math.random(), verified: true }); made.push(user._id); return { name: username, id: user._id }; };
   const give = async (who, seed) => { const form = new FormData(); form.append('userId', who.id); form.append('image', new Blob([png(300, 200, seed)], { type: 'image/png' }), 'photo.png'); await call(admin, 'users.setAvatar', form); };
-  const stored = (letter, name) => { try { const all = fs.readFileSync(path.join(folder, letter + Buffer.from(name).toString('hex'))); return all.subarray(all.indexOf(10) + 1); } catch { return null; } };
+  const stored = (letter, name) => peek.read(data, letter === 'u' ? 'person' : 'room', name);
   const photo = b => b?.length > 100 && b.subarray(1, 4).toString() !== 'svg', none = b => b?.length === 0;
   const asked = (s, name, since = 0) => s.p.count(since, e => e.path === name), all = (s, since = 0) => s.p.log.filter(e => e.t >= since && e.path.startsWith('/avatar/'));
   const ready = async () => { const s = await start('avatars', 3217, { RO_DATA: data }); s.send('login'); await s.wait('online'); await s.wait('statuses'); return s; };

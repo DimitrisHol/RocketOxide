@@ -5,7 +5,7 @@ const { open, env, sleep } = require('./window.js'), proxy = require('./fault-pr
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
 const stats = l => { const s = [...l].sort((a, b) => a - b); return l.length ? `typical ${s[s.length >> 1].toFixed(1)} ms, slowest ${s.at(-1).toFixed(1)} ms, ${l.length} times` : 'never'; };
 const api = async (a, ep, body) => (await fetch(`http://127.0.0.1:3000/api/v1/${ep}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(a && { 'X-Auth-Token': a.t, 'X-User-Id': a.u }) }, body: JSON.stringify(body) })).json();
-const count = d => { const db = new DatabaseSync(path.join(d, 'chat.sqlite'), { readOnly: true }); try { return db.prepare('SELECT count(*) n FROM message').get().n; } finally { db.close(); } };
+const { count, readable } = require('./peek.js')(exe);
 // Only this test's own server address: a login for any other one may be the user's.
 const saved = () => execFileSync('cmdkey', ['/list']).toString().split('\n').filter(l => l.includes('at http://localhost:3100.RocketOxide')).length;
 const copy = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-window-')); fs.cpSync(filled, d, { recursive: true }); return d; };
@@ -32,6 +32,7 @@ const using = async () => {
     p.set('down'); await sleep(1800); await shot('offline'); const o = w.timings().length; await w.do('key alt-down', 'wait 200', 'key alt-down', 'wait 200'); check('chats open while offline', w.timings().slice(o).filter(x => x.what === 'open-chat' && x.work < 30).length === 2);
     p.set('error'); const stopped = await w.until('id:resume', 60_000); check('server trouble shows a "Try again" button', stopped !== null, `after ${(stopped / 1000).toFixed(0)} s`); await shot('stopped');
     p.set('ok'); const again = Date.now(); await w.do('click id:resume'); let up = null; while (up === null && Date.now() - again < 65_000) { await sleep(200); if (p.log.some(e => e.path === 'rooms.get' && e.t > again && e.status === 200)) up = Date.now() - again; } await sleep(500); check('and that button works', up !== null && !(await w.has('id:resume')), `after ${(up / 1000).toFixed(0)} s`); await shot('recovered');
+    const seen = readable(w.data); check('nothing that is stored can be read from the files', !seen.length, seen.join(', '));
     check('messages are stored before logging out', count(w.data) > 42_000); await w.do('click id:log-out', 'wait 200'); check('one click on "Log out" only asks', count(w.data) > 42_000); await w.do('click id:log-out'); check('logging out shows the login page', await w.until('label:Password') !== null); await sleep(1500);
     check('and deletes every stored message', count(w.data) === 0); for (let i = 0; i < 50 && !p.log.some(e => e.path === 'logout' && e.status); i++) await sleep(200); check('and ends the login on the server', p.log.some(e => e.path === 'logout' && e.status === 200));
   } catch (e) { check('ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure').catch(() => {}); }
@@ -139,6 +140,7 @@ const pictures = async () => {
     const before = fetched(); await w.do('click id:picture-0', 'wait 200'); check('pictures: a click shows it large', await w.has('id:picture-large')); check('pictures: and fetches the full one', await until(() => fetched() > before)); await sleep(500); await shot('picture-large');
     await w.do('click id:save-picture'); check('files: the picture is saved as it was sent', await until(() => here('wide.png')?.equals(bytes))); await w.do('key escape', 'wait 200'); check('pictures: Esc closes it', !(await w.has('id:picture-large')));
     await w.do('click label:Download'); check('files: a file with a Greek name is saved byte for byte', await until(() => here('σημειώσεις.txt')?.equals(text))); check('files: then it can be shown in its folder', await until(() => w.has('label:"Show in folder"'))); await shot('downloaded');
+    const seen = readable(data).filter(f => !f.startsWith('downloads')); check('pictures: none can be read from the files', !seen.length && fs.readdirSync(path.join(data, 'pictures')).length > 1, seen.join(', '));
     const asked = fetched(); await w.do('key alt-down', 'wait 300', 'click id:chat-' + name, 'wait 800'); check('pictures: coming back fetches nothing again', fetched() === asked, `${fetched() - asked} fetched`); check('files: nothing unfinished is left', fs.readdirSync(folder).length === 2, fs.readdirSync(folder).join(', '));
   } catch (e) { check('pictures: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-pictures').catch(() => {}); }
   await w.close(); p.close(); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
@@ -250,6 +252,7 @@ const avatars = async () => {
     let n = w.timings().length; for (let i = 0; i < 20; i++) await w.do('key alt-down', 'wait 60'); const opens = w.timings().slice(n).filter(x => x.what === 'open-chat'); check('avatars: switching chats stays under 30 ms of work', opens.length > 10 && opens.every(x => x.work < 30), stats(opens.map(x => x.work)));
     await quiet(); w.app.stdin.write('quit\n'); await sleep(1500); const had = asked().length, paths = asked().map(e => e.path);
     await start(); check('avatars: stored ones show at the next start', await w.until(`id:photo-casey.ashford within=${first}`, 5000) !== null); await sleep(4000); const again = asked().slice(had).filter(e => paths.includes(e.path)); check('avatars: and none is asked for again', !again.length, again.map(e => e.path).join(' '));
+    const seen = readable(data); check('avatars: neither a photo nor whose it is can be read from the files', !seen.length && fs.readdirSync(folder).length > 0, seen.join(', '));
     await w.do('click id:log-out', 'wait 200', 'click id:log-out'); check('avatars: logging out deletes the folder', await until(() => !fs.existsSync(folder)));
     check('avatars: server never said "too many"', !p.log.some(e => e.status === 429));
   } catch (e) { check('avatars: ran to the end', false, e.message + ' ' + w?.errors().slice(-400)); await shot('failure-avatars').catch(() => {}); }

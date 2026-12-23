@@ -9,7 +9,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Styled
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rocketoxide_core::markup::Target;
-use rocketoxide_core::model::{File, Message};
+use rocketoxide_core::model::{Card, Extra, File, Message};
 use rocketoxide_core::store::{Coverage, Outgoing};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -76,15 +76,16 @@ pub enum Place {
     Thread,
 }
 
-/// `me` is the user's own username, and `outbox` their messages that the server has not confirmed.
-pub fn build(messages: &[Message], coverage: Option<Coverage>, me: &str, outbox: &[Outgoing], place: Place) -> Vec<Row> {
+/// `me` is the user's own username, and `outbox` their messages that the server has not confirmed. `author` finds the username
+/// and the name of who wrote a quoted message.
+pub fn build(messages: &[Message], coverage: Option<Coverage>, me: &str, outbox: &[Outgoing], place: Place, author: &dyn Fn(&Card) -> (String, String)) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len() + 16);
     let mut last: Option<&Message> = None;
     let my_name = messages.iter().rev().find(|m| m.username == me).map_or(me, |m| &m.sender);
     let newest = messages.last().map_or(0, |m| m.ts);
     let mine: Vec<(Message, Sending)> = outbox.iter().map(|o| (Message {
         id: o.id.clone(), rid: o.rid.clone(), ts: o.made.max(newest), username: me.to_owned(), sender: my_name.to_owned(), body: o.body.clone(),
-        updated_at: o.made, thread: o.thread.clone(), ..Message::default()
+        updated_at: o.made, thread: o.thread.clone(), extra: Extra { cards: quote(messages, o).into_iter().collect(), ..Extra::default() }, ..Message::default()
     }, o.error.as_ref().map_or(Sending::OnItsWay, |e| Sending::Failed(e.clone().into())))).collect();
     for (m, sending) in messages.iter().map(|m| (m, &Sending::Done)).chain(mine.iter().map(|(m, s)| (m, s))) {
         let new_day = last.is_none_or(|l| !same_day(l.ts, m.ts));
@@ -102,14 +103,20 @@ pub fn build(messages: &[Message], coverage: Option<Coverage>, me: &str, outbox:
                 id, time, thread: m.thread.clone().unwrap_or_default().into(), sender: m.sender.clone().into(), text: content::one_line(m).into(),
             },
             None => Row::Message {
-                id, time, sender: m.sender.clone().into(), content: Rc::new(Content::new(m)),
+                id, time, sender: m.sender.clone().into(), content: Rc::new(Content::new(m, author)),
                 mine: m.username == me, sending: sending.clone(), user: m.username.clone().into(),
-                first: new_day || gap || last.is_none_or(|l| l.system.is_some() || (place == Place::Chat && l.thread.is_some()) || l.username != m.username || m.ts - l.ts > TOGETHER),
+                first: new_day || gap || m.extra.quotes().next().is_some() || last.is_none_or(|l| l.system.is_some() || (place == Place::Chat && l.thread.is_some()) || l.username != m.username || m.ts - l.ts > TOGETHER),
             },
         });
         last = Some(m);
     }
     rows
+}
+
+/// The quote as the server will add it, so that nothing moves once it has.
+fn quote(messages: &[Message], o: &Outgoing) -> Option<Card> {
+    let m = messages.iter().find(|m| Some(&m.id) == o.quote.as_ref())?;
+    Some(Card { quoted: Some(m.id.clone()), author: m.username.clone(), text: m.all_text(), ..Card::default() })
 }
 
 /// The part that differs: which old rows to replace, and with how many new ones.
@@ -169,9 +176,10 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
             };
             // Beside the time, or beside the text of a message that shows no time.
             let edited = || content.edited.then(|| div().id("edited").flex_none().text_xs().text_color(muted).child("(Edited)").test_support());
-            let line = h_flex().id(id.clone()).test_support().group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
+            let line = v_flex().id(id.clone()).test_support().group("message").relative().px_5().py(px(2.)).when(*first, |d| d.pt_2())
                 .when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
-                .child(if *first {
+                .children(content::quotes(content, tools, cx))
+                .child(h_flex().items_start().gap_3().child(if *first {
                     side.child(avatars::person(user, sender, 32., cx))
                 } else {
                     side.pt(unit(3.)).text_right().text_size(unit(10.)).text_color(muted).invisible().group_hover("message", |d| d.visible()).child(time.clone())
@@ -184,7 +192,7 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                         h_flex().gap_2().text_xs().text_color(t.danger).child(why)
                             .child(Button::new("retry").xsmall().label("Try again").on_click(on(Act::Retry)))
                             .child(Button::new("discard").ghost().xsmall().label("Delete").on_click(on(Act::Discard)))))
-                    .children(content::reactions(id, content, tools, cx)).children((tools.place == Place::Chat).then(|| content::replies(id, content, tools, cx)).flatten()))
+                    .children(content::reactions(id, content, tools, cx)).children((tools.place == Place::Chat).then(|| content::replies(id, content, tools, cx)).flatten())))
                 .child(h_flex().absolute().top_0().right_4().rounded_md().border_1().border_color(t.border).bg(t.background).invisible().group_hover("message", |d| d.visible())
                     .when(*sending == Sending::Done, |d| d.child(tool("react", icon("smile-plus"), "Add a reaction").on_click(on(Act::Pick))).when(tools.place == Place::Chat, |d| d.child(tool("answer", icon("message-square-text"), "Reply in a thread").on_click(on(Act::Thread))))
                         .child(tool("quote", icon("reply"), "Quote in a reply").on_click(on(Act::Quote)))
@@ -212,6 +220,10 @@ mod tests {
         Message { id: id.into(), rid: "r".into(), ts, username: who.into(), sender: who.into(), body: id.into(), updated_at: ts, ..Message::default() }
     }
 
+    fn author(c: &Card) -> (String, String) {
+        (c.author.clone(), c.author.to_uppercase())
+    }
+
     fn firsts(rows: &[Row]) -> Vec<bool> {
         rows.iter().filter_map(|r| match r { Row::Message { first, .. } => Some(*first), _ => None }).collect()
     }
@@ -225,7 +237,7 @@ mod tests {
     #[test]
     fn messages_group_by_person_and_time() {
         let t = 1_700_000_000_000;
-        let rows = build(&[msg("a", t, "bo"), msg("b", t + 1000, "bo"), msg("c", t + 2000, "al"), msg("d", t + 2000 + TOGETHER + 1, "al")], None, "me", &[], Place::Chat);
+        let rows = build(&[msg("a", t, "bo"), msg("b", t + 1000, "bo"), msg("c", t + 2000, "al"), msg("d", t + 2000 + TOGETHER + 1, "al")], None, "me", &[], Place::Chat, &author);
         assert_eq!(firsts(&rows), [true, false, true, true]);
         assert!(matches!(rows[0], Row::Day(_)));
     }
@@ -234,7 +246,7 @@ mod tests {
     fn a_gap_is_shown_where_history_is_missing() {
         let t = 1_700_000_000_000;
         let c = Some(Coverage { from: t + 500, to: t + 9000, has_older: true });
-        let rows = build(&[msg("a", t, "bo"), msg("b", t + 1000, "bo")], c, "me", &[], Place::Chat);
+        let rows = build(&[msg("a", t, "bo"), msg("b", t + 1000, "bo")], c, "me", &[], Place::Chat, &author);
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Gap)).count(), 1);
         assert_eq!(firsts(&rows), [true, true]);
     }
@@ -243,21 +255,35 @@ mod tests {
     fn answers_in_threads_are_one_line_in_the_chat_and_whole_in_the_thread() {
         let t = 1_700_000_000_000;
         let all = [msg("a", t, "bo"), Message { thread: Some("a".into()), body: "first\n\nsecond".into(), ..msg("b", t + 1000, "bo") }, msg("c", t + 2000, "bo")];
-        let chat = build(&all, None, "me", &[], Place::Chat);
+        let chat = build(&all, None, "me", &[], Place::Chat, &author);
         assert!(matches!(&chat[2], Row::Reply { thread, text, .. } if thread == "a" && text == "first second"));
         assert_eq!(firsts(&chat), [true, true]);
-        assert_eq!(firsts(&build(&all, None, "me", &[], Place::Thread)), [true, false, false]);
+        assert_eq!(firsts(&build(&all, None, "me", &[], Place::Thread, &author)), [true, false, false]);
+    }
+
+    #[test]
+    fn a_quote_starts_anew_with_its_author_and_is_there_before_the_server_has_it() {
+        let t = 1_700_000_000_000;
+        let card = Card { quoted: Some("a".into()), author: "bo".into(), text: "a".into(), ..Card::default() };
+        let all = [msg("a", t, "bo"), msg("b", t + 1000, "me"), Message { extra: Extra { cards: vec![card], ..Extra::default() }, ..msg("c", t + 2000, "me") }, msg("d", t + 3000, "me")];
+        let sent = build(&all[..3], None, "me", &[], Place::Chat, &author);
+        assert_eq!(firsts(&build(&all, None, "me", &[], Place::Chat, &author)), [true, true, true, false]);
+        let Row::Message { content, .. } = &sent[3] else { panic!() };
+        assert_eq!(content.quoted, [("bo".into(), "BO".into())]);
+        let out = [Outgoing { id: "c".into(), rid: "r".into(), body: "c".into(), made: t + 2000, error: None, thread: None, quote: Some("a".into()) }];
+        let waiting = build(&all[..2], None, "me", &out, Place::Chat, &author);
+        assert!(matches!(&waiting[3], Row::Message { content: c, first: true, .. } if c == content));
     }
 
     #[test]
     fn a_message_looks_the_same_once_it_is_confirmed() {
         let t = 1_700_000_000_000;
         let out = |error: Option<&str>| [Outgoing { id: "b".into(), rid: "r".into(), body: "b".into(), made: t + 1000, error: error.map(Into::into), thread: None, quote: None }];
-        let waiting = build(&[msg("a", t, "me")], None, "me", &out(None), Place::Chat);
-        let sent = build(&[msg("a", t, "me"), msg("b", t + 1000, "me")], None, "me", &[], Place::Chat);
+        let waiting = build(&[msg("a", t, "me")], None, "me", &out(None), Place::Chat, &author);
+        let sent = build(&[msg("a", t, "me"), msg("b", t + 1000, "me")], None, "me", &[], Place::Chat, &author);
         let done: Vec<Row> = waiting.iter().cloned().map(|r| match r { Row::Message { id, sender, time, content, first, mine, user, .. } => Row::Message { id, sender, time, content, first, mine, user, sending: Sending::Done }, r => r }).collect();
         assert!(waiting != sent && done == sent);
-        let failed = build(&[], None, "me", &out(Some("offline")), Place::Chat);
+        let failed = build(&[], None, "me", &out(Some("offline")), Place::Chat, &author);
         assert!(matches!(&failed[1], Row::Message { sending: Sending::Failed(why), sender, .. } if why == "offline" && sender == "me"));
     }
 
@@ -265,7 +291,7 @@ mod tests {
     fn older_messages_leave_the_view_where_it_is() {
         let t = 1_700_000_000_000;
         let all: Vec<Message> = (0..30).map(|i| msg(&format!("m{i}"), t + i * 1000, "bo")).collect();
-        let (old, new) = (build(&all[20..], None, "me", &[], Place::Chat), build(&all, None, "me", &[], Place::Chat));
+        let (old, new) = (build(&all[20..], None, "me", &[], Place::Chat, &author), build(&all, None, "me", &[], Place::Chat, &author));
         let (replaced, _) = difference(&old, &new).unwrap();
         let place = |r: &[Row], id: &str| r.iter().position(|r| r.id().is_some_and(|i| i == id)).unwrap();
         let at = |item_ix, y: f32| ListOffset { item_ix, offset_in_item: px(y) };
@@ -273,7 +299,7 @@ mod tests {
         assert_eq!(hold(&old, &new, &replaced, at(0, 5.)).map(|o| (o.item_ix, o.offset_in_item)), Some((place(&new, "m20"), px(0.))), "from the date to its first message");
         assert_eq!(hold(&old, &new, &replaced, at(1, 7.)).map(|o| (o.item_ix, o.offset_in_item)), Some((place(&new, "m20"), px(7.))), "in the middle of a message that is drawn anew");
         assert!(hold(&old, &new, &replaced, at(4, 0.)).is_none(), "the list keeps these itself");
-        let newer = build(&all[20..29], None, "me", &[], Place::Chat);
+        let newer = build(&all[20..29], None, "me", &[], Place::Chat, &author);
         assert!(hold(&newer, &old, &difference(&newer, &old).unwrap().0, at(0, 0.)).is_none(), "a new message at the end moves nothing");
     }
 

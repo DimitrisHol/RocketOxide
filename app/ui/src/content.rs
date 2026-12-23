@@ -1,10 +1,12 @@
 //! Draws what is inside a message: formatted text, quotes, pictures and files.
 
+use crate::avatars;
 use crate::files::{Files, Kept, Look};
 use crate::format::{clock, same_day, short, size};
 use crate::icons::icon;
 use crate::rows::{Act, OnAct, Place};
 use crate::words::Words;
+use crate::zoom::unit;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,6 +22,8 @@ pub struct Content {
     pub body: SharedString,
     pub edited: bool,
     pub extra: Extra,
+    /// The username and the name of everyone who is quoted, in the order of the quotes.
+    pub quoted: Vec<(SharedString, SharedString)>,
     /// Read when it is first drawn, since most of a chat never comes into view.
     text: OnceCell<Vec<Block>>,
     cards: OnceCell<Vec<Vec<Block>>>,
@@ -27,13 +31,15 @@ pub struct Content {
 
 impl PartialEq for Content {
     fn eq(&self, o: &Self) -> bool {
-        (&self.body, self.edited, &self.extra) == (&o.body, o.edited, &o.extra)
+        (&self.body, self.edited, &self.extra, &self.quoted) == (&o.body, o.edited, &o.extra, &o.quoted)
     }
 }
 
 impl Content {
-    pub fn new(m: &Message) -> Self {
-        Self { body: m.body.clone().into(), edited: m.edited, extra: m.extra.clone(), text: OnceCell::new(), cards: OnceCell::new() }
+    /// `author` finds who wrote a quoted message.
+    pub fn new(m: &Message, author: &dyn Fn(&Card) -> (String, String)) -> Self {
+        let quoted = m.extra.quotes().map(author).map(|(user, name)| (user.into(), name.into())).collect();
+        Self { body: m.body.clone().into(), edited: m.edited, extra: m.extra.clone(), quoted, text: OnceCell::new(), cards: OnceCell::new() }
     }
 }
 
@@ -56,7 +62,6 @@ pub fn draw(c: &Content, tools: &Tools, cx: &App) -> Div {
     let text = c.text.get_or_init(|| parse(&c.body));
     let cards = c.cards.get_or_init(|| c.extra.cards.iter().map(|c| parse(&c.text)).collect());
     v_flex().text_sm().gap_1()
-        .children(c.extra.cards.iter().zip(cards).filter(|(c, _)| c.quoted.is_some()).map(|(c, b)| card(c, b, &mut n, tools, cx)).collect::<Vec<_>>())
         .children(if c.body.is_empty() { vec![] } else { blocks(text, &mut n, tools, cx) })
         .children(c.extra.cards.iter().zip(cards).filter(|(c, _)| c.quoted.is_none()).map(|(c, b)| card(c, b, &mut n, tools, cx)).collect::<Vec<_>>())
         .children(c.extra.files.iter().enumerate().map(|(i, f)| match &f.picture {
@@ -138,25 +143,45 @@ fn rich(r: &Rich, n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// A quoted message, or what a bot attached.
+/// The quoted messages, each as one line above the answer, with a line to the photo of who answers. A click goes there.
+pub fn quotes(c: &Content, tools: &Tools, cx: &App) -> Vec<AnyElement> {
+    let t = cx.theme();
+    c.extra.quotes().zip(&c.quoted).enumerate().map(|(i, (card, (user, name)))| {
+        let (act, id) = (tools.act.clone(), SharedString::from(card.quoted.clone().unwrap_or_default()));
+        let text = flat(&parse(&card.text));
+        h_flex().h(unit(20.)).gap_3().text_xs().text_color(t.muted_foreground)
+            .child(div().relative().w(unit(36.)).h_full().flex_none().child(
+                div().absolute().left(unit(15.)).top(unit(9.)).right(unit(-6.)).bottom_0().border_l_2().border_t_2().rounded_tl(unit(6.)).border_color(t.muted_foreground.opacity(0.4))))
+            .child(h_flex().id(("quoted", i)).flex_1().min_w_0().h_full().gap_1p5().cursor_pointer().hover(|d| d.text_color(t.foreground))
+                .child(avatars::person(user, name, 16., cx))
+                .child(div().flex_none().font_semibold().child(name.clone()))
+                .child(div().min_w_0().truncate().child(if text.is_empty() { "Show the message".into() } else { text }))
+                .test_support().on_click(move |_, window, cx| act(Act::Jump(id.clone()), window, cx)))
+            .into_any_element()
+    }).collect()
+}
+
+/// What a bot attached.
 fn card(c: &Card, text: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
     let t = cx.theme();
     let link = |text: &str| Rich { text: text.to_owned(), spans: vec![rocketoxide_core::markup::Span { range: 0..text.len(), style: rocketoxide_core::markup::Style { target: Some(Target::Link(c.link.clone())), ..Default::default() } }] };
-    let (act, quoted) = (tools.act.clone(), c.quoted.clone().unwrap_or_default());
     *n += 1;
-    v_flex().id(("card", *n)).test_support().pl_3().py_0p5().gap_0p5().border_l_2().border_color(if c.quoted.is_some() { t.link.opacity(0.6) } else { t.border })
-        .when(c.quoted.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(t.muted.opacity(0.5))).on_click(move |_, window, cx| if !TextSelection::has_selection(window, cx) { act(Act::Jump(quoted.clone().into()), window, cx) }))
+    v_flex().id(("card", *n)).test_support().pl_3().py_0p5().gap_0p5().border_l_2().border_color(t.border)
         .when(!c.author.is_empty(), |d| d.child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(SharedString::from(c.author.clone()))))
         .when(!c.title.is_empty() || !c.link.is_empty(), |d| {
             let title = if c.title.is_empty() { &c.link } else { &c.title };
             d.child(div().font_semibold().child(if c.link.is_empty() { SharedString::from(title.clone()).into_any_element() } else { rich(&link(title), n, tools, cx) }))
         })
-        .when(!text.is_empty(), |d| d.child(v_flex().gap_1().when(c.quoted.is_some(), |d| d.max_h(px(180.)).overflow_hidden().text_color(t.muted_foreground)).children(blocks(text, n, tools, cx))))
+        .when(!text.is_empty(), |d| d.child(v_flex().gap_1().children(blocks(text, n, tools, cx))))
         .into_any_element()
 }
 
 /// A message in a single line, for places with little room.
 pub fn one_line(m: &Message) -> String {
+    flat(&parse(&m.all_text()))
+}
+
+fn flat(all: &[Block]) -> String {
     fn text(all: &[Block], out: &mut String) {
         for b in all {
             match b {
@@ -169,7 +194,7 @@ pub fn one_line(m: &Message) -> String {
         }
     }
     let mut out = String::new();
-    text(&parse(&m.all_text()), &mut out);
+    text(all, &mut out);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

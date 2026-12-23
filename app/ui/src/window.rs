@@ -24,7 +24,7 @@ use raw_window_handle::RawWindowHandle;
 use rocketoxide_core::engine::{Command, Event, Handle, TRIAL_OVER};
 use rocketoxide_core::files::{Attachment, Progress, Wanted};
 use rocketoxide_core::markup::Target;
-use rocketoxide_core::model::{File, Message, Notification, Person, RoomKind, Status};
+use rocketoxide_core::model::{Card, File, Message, Notification, Person, RoomKind, Status};
 use rocketoxide_core::store::{Hit, Room, Store, fold};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

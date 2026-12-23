@@ -376,7 +376,13 @@ impl ChatWindow {
         let p = &self.panes[i];
         let coverage = self.store.room(rid).ok().flatten().and_then(|r| r.coverage);
         let outbox = if p.at_latest { self.store.outbox(rid).unwrap_or_default().into_iter().filter(|o| o.thread.is_none()).collect() } else { vec![] };
-        rows::build(&p.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox, Place::Chat)
+        rows::build(&p.messages, coverage, self.session.as_deref().unwrap_or(""), &outbox, Place::Chat, &|c| self.author(c))
+    }
+
+    /// Who wrote a quoted message. The server only gives one name, which can be either.
+    pub(super) fn author(&self, c: &Card) -> (String, String) {
+        c.quoted.as_ref().and_then(|id| self.store.author_of(id).ok().flatten())
+            .unwrap_or_else(|| (c.author.clone(), self.store.name_of(&c.author).ok().flatten().unwrap_or_else(|| c.author.clone())))
     }
 
     fn show(&mut self, i: usize, rid: &str, cx: &mut Context<Self>) {

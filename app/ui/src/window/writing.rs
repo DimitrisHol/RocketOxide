@@ -372,15 +372,15 @@ mod tests {
         let msg = |id: &str, ts: i64, who: &str, body: &str| Message { id: id.into(), rid: "r".into(), ts: 1_700_000_000_000 + ts, username: who.into(), sender: who.into(), body: body.into(), ..Message::default() };
         let all = [msg("a", 1, "me", "one"), msg("b", 2, "bo", "two"), msg("c", 3, "me", "three"), msg("d", 4, "me", ""), msg("e", 5, "me", "five"), msg("f", 6, "bo", "six")];
         let go = |rows: &[Row], from, by| next_own(rows, from, by).map(|s| s.to_string());
-        let rows = rows::build(&all, None, "me", &[], Place::Chat);
+        let rows = rows::build(&all, None, "me", &[], Place::Chat, &|_| unreachable!());
         assert_eq!(go(&rows, None, -1).as_deref(), Some("e"), "the last one");
         assert_eq!(go(&rows, Some("e"), -1).as_deref(), Some("c"), "past the one without text");
         assert_eq!(go(&rows, Some("c"), -1).as_deref(), Some("a"), "past the other person's");
         assert_eq!((go(&rows, Some("a"), -1), go(&rows, Some("e"), 1), go(&rows, Some("gone"), -1)), (None, None, None));
         assert_eq!((go(&rows, Some("a"), 1).as_deref(), go(&rows, Some("c"), 1).as_deref()), (Some("c"), Some("e")));
         let sent = |error: Option<&str>| [Outgoing { id: "g".into(), rid: "r".into(), body: "seven".into(), made: 1_700_000_000_007, error: error.map(Into::into), thread: None, quote: None }];
-        assert_eq!(go(&rows::build(&all, None, "me", &sent(None), Place::Chat), None, -1), None, "the newest is still on its way");
-        assert_eq!(go(&rows::build(&all, None, "me", &sent(Some("offline")), Place::Chat), None, -1).as_deref(), Some("e"), "that one was never sent");
+        assert_eq!(go(&rows::build(&all, None, "me", &sent(None), Place::Chat, &|_| unreachable!()), None, -1), None, "the newest is still on its way");
+        assert_eq!(go(&rows::build(&all, None, "me", &sent(Some("offline")), Place::Chat, &|_| unreachable!()), None, -1).as_deref(), Some("e"), "that one was never sent");
     }
 
     #[test]

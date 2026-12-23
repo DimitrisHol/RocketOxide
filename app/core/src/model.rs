@@ -187,6 +187,13 @@ pub struct Extra {
     pub replies: Option<(i64, i64)>,
 }
 
+impl Extra {
+    /// The quoted messages.
+    pub fn quotes(&self) -> impl Iterator<Item = &Card> {
+        self.cards.iter().filter(|c| c.quoted.is_some())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct File {

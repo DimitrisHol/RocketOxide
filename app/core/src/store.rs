@@ -269,6 +269,11 @@ impl Store {
         tx.commit()
     }
 
+    /// The username and the name of who wrote a message.
+    pub fn author_of(&self, id: &str) -> Result<Option<(String, String)>> {
+        self.db.prepare_cached("SELECT username, sender FROM message WHERE id = ?")?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
+    }
+
     pub fn name_of(&self, username: &str) -> Result<Option<String>> {
         self.db.prepare_cached("SELECT name FROM person WHERE username = ?")?.query_row([username], |r| r.get(0)).optional()
     }

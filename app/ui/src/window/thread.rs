@@ -83,7 +83,7 @@ impl ChatWindow {
         let mut all: Vec<Message> = self.store.message(id).ok().flatten().into_iter().collect();
         all.extend(self.store.thread(id).unwrap_or_default());
         let outbox: Vec<_> = self.store.outbox(rid).unwrap_or_default().into_iter().filter(|o| o.thread.as_deref() == Some(id)).collect();
-        rows::build(&all, None, self.session.as_deref().unwrap_or(""), &outbox, Place::Thread)
+        rows::build(&all, None, self.session.as_deref().unwrap_or(""), &outbox, Place::Thread, &|c| self.author(c))
     }
 
     pub(super) fn reload_thread(&mut self, i: usize, cx: &mut Context<Self>) {

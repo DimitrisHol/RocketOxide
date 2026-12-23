@@ -40,7 +40,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 6. **Formatting and pictures.** Text looks as it does in the official client, checked against its own parser with 76,000 messages. Pictures show in the chat, larger with a click, and files go to the Downloads folder.
 7. **Threads, quotes and reactions.** A thread opens beside the chat, or instead of it in a narrow window. The chat shows each answer as one line.
 8. **Editing and deleting** your own messages. Deleting asks first. Up at the start of the message box edits the last one, and then the ones before it, as in the official client. A message with unsaved changes is not left that way.
-9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing.
+9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing. Emoji are suggested the same way after a colon and two letters.
 10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
 11. **Profile photos** of people, channels and private groups, in the chat list, the messages and the suggestions. Without one there are initials.
 12. **Hiding chats,** with the × in the list or a right click. The next message brings a chat back, as in the official client.

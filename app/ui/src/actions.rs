@@ -1,7 +1,7 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
-use crate::window::{self, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, RightPane, Split, Take, Timing, ToggleList, Up};
+use crate::window::{self, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, RightPane, Split, Take, Timing, ToggleList, Up};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
@@ -96,10 +96,11 @@ fn table() -> Vec<Entry> {
         entry("Messages", "Send a file", SendFile).also("attach upload picture").writes(),
         entry("Writing", "Send the message", send).at("in a message box").does(WriteMessage).writes(),
         entry("Writing", "New line", new_line).at("in a message box").does(WriteMessage).writes(),
-        entry("Writing", "Complete a name", Take).at("after @ and some letters").does(WriteMessage).also("mention").writes(),
-        entry("Writing", "Previous name", Up).at("in the list of names").does(WriteMessage).writes(),
-        entry("Writing", "Next name", Down).at("in the list of names").does(WriteMessage).writes(),
+        entry("Writing", "Complete a name or an emoji", Take).at("after @ or : and some letters").does(WriteMessage).also("mention smiley").writes(),
+        entry("Writing", "Previous suggestion", Up).at("in the list of names or emoji").does(WriteMessage).writes(),
+        entry("Writing", "Next suggestion", Down).at("in the list of names or emoji").does(WriteMessage).writes(),
         entry("Window", "Show or hide the chat list", ToggleList).also("sidebar side bar panel toggle"),
+        entry("Window", "Minimise the window", Minimize).also("minimize hide taskbar"),
         entry("Window", "Show the shortcuts", ShowActions).also("help keys actions"),
         entry("Window", "Choose a theme", PickTheme).also("colour color dark light appearance"),
         entry("Window", "Previous theme", PreviousTheme).at("in the theme list").does(PickTheme),
@@ -434,7 +435,7 @@ mod tests {
         }
         assert_eq!(found("shift+enter", false), ["Open the search result beside this chat", "New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
-        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Show the shortcuts", "Choose a theme", "Mark a theme as favourite"];
+        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Minimise the window", "Show the shortcuts", "Choose a theme", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
         assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);

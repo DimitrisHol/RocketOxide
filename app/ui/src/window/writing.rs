@@ -1,7 +1,8 @@
-//! Help with writing: changing and deleting one's own messages, and finishing @names.
+//! Help with writing: changing and deleting one's own messages, and finishing @names and :emoji:.
 
 use super::*;
 use crate::avatars;
+use rocketoxide_core::emoji::{self, Emoji};
 use rocketoxide_core::model::Person;
 
 actions!(rocketoxide, [Up, Down, Take]);
@@ -11,17 +12,30 @@ pub fn keys() -> [KeyBinding; 4] {
     [KeyBinding::new("up", Up, here), KeyBinding::new("down", Down, here), KeyBinding::new("enter", Take, here), KeyBinding::new("tab", Take, here)]
 }
 
-/// A name being typed after an @, and who it could be.
+/// A name being typed after an @ or a colon, and what it could be.
 pub struct Names {
     place: Place,
-    /// Where the @ and the letters after it are.
+    /// Where the sign and the letters after it are.
     range: Range<usize>,
     typed: String,
-    found: Vec<Person>,
+    found: Vec<Name>,
     chosen: usize,
 }
 
+enum Name {
+    Person(Person),
+    Emoji(&'static Emoji),
+}
+
+impl Name {
+    /// What it is called on the server.
+    fn id(&self) -> &str {
+        match self { Self::Person(p) => &p.username, Self::Emoji(e) => e.name }
+    }
+}
+
 const SHOWN: usize = 6;
+const EMOJI_SHOWN: usize = 8;
 /// The server is asked for more people only after a pause in typing.
 const PAUSE: Duration = Duration::from_millis(400);
 /// So many lines show above a message that had to be scrolled to.
@@ -48,9 +62,18 @@ fn next_own(rows: &[Row], from: Option<&str>, by: isize) -> Option<SharedString>
 
 /// The @ and the letters after it, if the cursor is at the end of such a name.
 fn name_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    word_at(text, cursor, '@', |c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The same for the colon of an emoji. One letter is not enough: that is often a smiley, such as :p.
+fn emoji_at(text: &str, cursor: usize) -> Option<Range<usize>> {
+    word_at(text, cursor, ':', |c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-')).filter(|r| r.len() > 2)
+}
+
+fn word_at(text: &str, cursor: usize, sign: char, fits: fn(char) -> bool) -> Option<Range<usize>> {
     let before = text.get(..cursor)?;
-    let at = before.rfind('@')?;
-    let letters = before[at + 1..].chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let at = before.rfind(sign)?;
+    let letters = before[at + 1..].chars().all(fits);
     let starts = before[..at].chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '*' | '_' | '~'));
     (letters && starts).then_some(at..cursor)
 }
@@ -182,7 +205,7 @@ impl ChatWindow {
         true
     }
 
-    // ---- @names
+    // ---- @names and :emoji:
 
     /// After every change of the text.
     pub(super) fn look_for_name(&mut self, i: usize, place: Place, cx: &mut Context<Self>) {
@@ -191,8 +214,12 @@ impl ChatWindow {
         let (text, cursor) = (input.read(cx).value(), input.read(cx).cursor());
         if let Some(range) = name_at(&text, cursor) {
             let typed = text[range.start + 1..range.end].to_owned();
-            self.panes[i].names = Some(Names { place, range, found: self.known(&typed, SHOWN), typed: typed.clone(), chosen: 0 }).filter(|n| !n.found.is_empty() || typed.len() > 1);
+            self.panes[i].names = Some(Names { place, range, found: self.known_names(&typed), typed: typed.clone(), chosen: 0 }).filter(|n| !n.found.is_empty() || typed.len() > 1);
             self.ask_for_people(typed, cx);
+        } else if let Some(range) = emoji_at(&text, cursor) {
+            let typed = text[range.start + 1..range.end].to_owned();
+            let found: Vec<_> = emoji::search(&typed).into_iter().filter(|e| !e.new).take(EMOJI_SHOWN).map(Name::Emoji).collect();
+            self.panes[i].names = (!found.is_empty()).then_some(Names { place, range, typed, found, chosen: 0 });
         }
         if before.is_some() || self.panes[i].names.is_some() {
             cx.notify();
@@ -205,6 +232,10 @@ impl ChatWindow {
         self.store.people(typed, limit + 1).unwrap_or_default().into_iter().filter(|p| p.username != me).take(limit).collect()
     }
 
+    fn known_names(&self, typed: &str) -> Vec<Name> {
+        self.known(typed, SHOWN).into_iter().map(Name::Person).collect()
+    }
+
     /// Asks the server too, once per word and only after a pause.
     pub(super) fn ask_for_people(&mut self, typed: String, cx: &mut Context<Self>) {
         self.finding = (typed.trim().chars().count() > 1).then(|| cx.spawn(async move |this, cx| {
@@ -215,8 +246,9 @@ impl ChatWindow {
 
     /// The server knew more people.
     pub(super) fn more_people(&mut self, cx: &mut Context<Self>) {
-        if let Some(found) = self.here().names.as_ref().map(|n| self.known(&n.typed, SHOWN)) && let Some(n) = &mut self.here_mut().names {
-            let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.username == p.username));
+        let people = |n: &&Names| !matches!(n.found.first(), Some(Name::Emoji(_)));
+        if let Some(found) = self.here().names.as_ref().filter(people).map(|n| self.known_names(&n.typed)) && let Some(n) = &mut self.here_mut().names {
+            let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.id() == p.id()));
             (n.found, n.chosen) = (found, kept.unwrap_or(0));
         }
         let new = self.strangers(&self.search.read(cx).value());
@@ -236,10 +268,11 @@ impl ChatWindow {
 
     fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(n) = self.here_mut().names.take() else { return };
-        if let (Some(p), Some(input)) = (n.found.get(i), self.text_box(self.at, n.place)) {
+        if let (Some(name), Some(input)) = (n.found.get(i), self.text_box(self.at, n.place)) {
+            let text = match name { Name::Person(p) => format!("@{} ", p.username), Name::Emoji(e) => format!(":{}: ", e.name) };
             input.update(cx, |c, cx| {
                 c.set_selected_range(n.range, cx);
-                c.replace(format!("@{} ", p.username), window, cx);
+                c.replace(text, window, cx);
                 c.focus(window, cx);
             });
         }
@@ -294,9 +327,12 @@ impl ChatWindow {
         let t = cx.theme();
         let (active, hover, muted) = (t.list_active, t.list_hover, t.muted_foreground);
         deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(px(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
-            .children(n.found.iter().enumerate().map(|(i, p)| h_flex().id(SharedString::from(format!("name-{}", p.username))).px_2().py_1().gap_2().rounded_md().text_sm().cursor_pointer()
+            .children(n.found.iter().enumerate().map(|(i, name)| h_flex().id(SharedString::from(format!("name-{}", name.id()))).px_2().py_1().gap_2().rounded_md().text_sm().cursor_pointer()
                 .when(i == n.chosen, |d| d.bg(active)).when(i != n.chosen, |d| d.hover(move |d| d.bg(hover)))
-                .child(avatars::person(&p.username, &p.name, 20., cx)).child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())).test_support()
+                .map(|d| match name {
+                    Name::Person(p) => d.child(avatars::person(&p.username, &p.name, 20., cx)).child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())),
+                    Name::Emoji(e) => d.child(div().w(px(24.)).flex_none().text_lg().child(e.shown)).child(div().min_w_0().truncate().child(format!(":{}:", e.name))),
+                }).test_support()
                 .on_click(cx.listener(move |this, _, window, cx| this.take_name(i, window, cx))))))
     }
 
@@ -373,5 +409,15 @@ mod tests {
         assert_eq!((at("someone@example"), at("@maria hello"), at("no name"), at("@a @")), (None, None, None, Some("@".into())));
         assert_eq!(name_at("hi @maria there", 6), Some(3..6), "only up to the cursor");
         assert_eq!(name_at("é", 1), None, "a cursor inside a letter");
+    }
+
+    #[test]
+    fn emoji_are_recognised_where_they_are_typed() {
+        let at = |text: &str| emoji_at(text, text.len()).map(|r| text[r].to_owned());
+        assert_eq!([at(":jo"), at("well :thinkin"), at("(:+1")].map(Option::unwrap), [":jo", ":thinkin", ":+1"]);
+        for text in [":", ":j", "haha :p", ":joy:", ":joy: ", "at 10:30", "https://chat", "re:jo", "so: well", "γειά :Μα"] {
+            assert_eq!(at(text), None, "{text}");
+        }
+        assert!([":-D", ":-p", ":)", ":DD"].iter().all(|s| emoji::search(s).is_empty()), "smileys don't open the list, so Enter sends them");
     }
 }

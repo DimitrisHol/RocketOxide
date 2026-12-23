@@ -60,6 +60,7 @@ fn main() {
         match started {
             Ok((engine, events, store, search)) => gpui_kit::open_window(options, cx, move |window, cx| {
                 themes::apply_saved(window, cx); // before the first picture, so no other theme flashes by
+                window::minimize_on_key(window, cx);
                 cx.new(|cx| window::ChatWindow::new(engine, events, store, search, files::Files::new(data), read_only, window, cx))
             }).detach_and_log_err(cx),
             Err(e) => {

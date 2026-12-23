@@ -65,8 +65,10 @@ pub fn named(name: &str) -> Option<&'static str> {
 pub fn search(typed: &str) -> Vec<&'static Emoji> {
     let typed = typed.trim().trim_matches(':').to_lowercase().replace(' ', "_");
     let rank = |e: &Emoji| {
-        if e.names.split(' ').any(|n| n == typed) { 0 }
-        else if e.names.split(' ').any(|n| n.starts_with(&typed)) { 1 }
+        // Flags are also named after their country's two letters. Someone typing "jo" more likely wants "joy".
+        let names = if e.name.starts_with("flag_") { e.name } else { e.names };
+        if names.split(' ').any(|n| n == typed) { 0 }
+        else if names.split(' ').any(|n| n.starts_with(&typed)) { 1 }
         else if e.names.split([' ', '_']).any(|w| w.starts_with(&typed)) || e.names.contains(&typed) && typed.contains('_') { 2 }
         else if e.words.split(' ').any(|w| w.starts_with(&typed)) { 3 }
         else { 4 }
@@ -93,6 +95,8 @@ mod tests {
     fn the_best_match_comes_first() {
         let first = |s: &str| search(s).first().map(|e| e.name);
         assert_eq!((first("tada"), first(":rocket"), first("thumbs up")), (Some("tada"), Some("rocket"), Some("thumbsup")));
+        assert_eq!((first("jo"), first(":thinkin"), first("flag_jo")), (Some("joy"), Some("thinking"), Some("flag_jo")));
+        assert!(search("jo").iter().any(|e| e.name == "flag_jo"), "further down");
         assert!(search("celebration").iter().any(|e| e.name == "tada"), "found by another word");
         assert!(search("no such thing").is_empty());
         assert_eq!(search("").len(), all().len());

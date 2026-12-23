@@ -50,7 +50,7 @@ pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use within::{FindInChat, Newer, Older};
 pub use writing::{Down, Take, Up};
 
-actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread]);
+actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread, Minimize]);
 
 pub fn keys() -> Vec<KeyBinding> {
     let mut keys = vec![
@@ -58,6 +58,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
         KeyBinding::new("alt-u", MarkUnread, None),
+        KeyBinding::new("ctrl-m", Minimize, None),
         KeyBinding::new("escape", CloseSearch, Some("Chats")),
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
         KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
@@ -1144,6 +1145,12 @@ impl Render for ChatWindow {
             }).absolute().size_0()))
             .into_any_element()
     }
+}
+
+/// Ctrl+M works wherever the keyboard is, the login page included.
+pub fn minimize_on_key(window: &Window, cx: &mut App) {
+    let window = window.window_handle();
+    cx.on_action(move |_: &Minimize, cx: &mut App| cx.defer(move |cx| { window.update(cx, |_, window, _| window.minimize_window()).ok(); }));
 }
 
 pub fn clear_pop_ups(cx: &mut App) {

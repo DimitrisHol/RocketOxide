@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # Lets a test script click, type and take screenshots in the real window. Never in normal builds.
-driver = ["gpui-kit/driver-in-release"]
+driver = ["gpui-kit/driver-in-release", "rocketoxide-core/driver"]
 
 [dependencies]
 rocketoxide-core = { path = "../core" }

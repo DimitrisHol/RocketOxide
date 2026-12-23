@@ -4,6 +4,7 @@ use crate::avatars;
 use crate::files::{Files, Kept, Look};
 use crate::format::{clock, same_day, short, size};
 use crate::icons::icon;
+use crate::previews;
 use crate::rows::{Act, OnAct, Place};
 use crate::words::Words;
 use crate::zoom::unit;
@@ -59,6 +60,12 @@ pub struct Tools {
     pub chat: SharedString,
     /// Messages can be passed on to other chats.
     pub forwards: bool,
+    /// Links get previews, when the user has that switched on.
+    pub previews: bool,
+    /// The addresses of the server, whose links get none.
+    pub own: Rc<Vec<String>>,
+    /// The window is in front, so moving pictures move.
+    pub animate: bool,
 }
 
 /// No picture in a chat is larger than this. The server's own previews are at most this large too.
@@ -75,6 +82,7 @@ pub fn draw(c: &Content, tools: &Tools, cx: &App) -> Div {
             .filter(|(_, ((card, _), _))| whole(c, card, tools))
             .map(|(i, ((card, text), (user, name)))| forwarded(i, card, text, user, name, &mut n, tools, cx)).collect::<Vec<_>>())
         .children(c.extra.files.iter().enumerate().map(|(i, f)| attached(i, f, tools, cx)))
+        .children(if tools.previews { previews::draw(&c.extra.links, tools, cx) } else { vec![] })
 }
 
 /// Each piece of text needs a name of its own to be selected and clicked.

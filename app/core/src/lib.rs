@@ -10,3 +10,4 @@ pub mod markup;
 pub mod model;
 pub mod store;
 pub mod vault;
+pub mod web;

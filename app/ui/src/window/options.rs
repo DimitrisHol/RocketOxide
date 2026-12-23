@@ -9,6 +9,13 @@ pub(super) fn keys() -> [KeyBinding; 1] {
     [KeyBinding::new("ctrl-,", ShowSettings, None)]
 }
 
+/// The setting that turns previews of links off.
+const PREVIEWS: &str = "previews";
+
+pub(super) fn previews(cx: &App) -> bool {
+    Settings::get(PREVIEWS, cx) != Some("no")
+}
+
 /// Stands in the pop-ups while the user has written nothing else.
 const EXAMPLE: &str = "Lunch at one? The usual place.";
 /// How large the pop-ups are here, compared with the real ones.
@@ -43,6 +50,17 @@ impl ChatWindow {
             self.remove_pop_up(popups::TEST, cx);
         }
         open
+    }
+
+    fn preview_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const NAME: &str = "Show previews of links and GIFs";
+        let turn = |cx: &mut Context<Self>| {
+            Settings::set(PREVIEWS, if previews(cx) { "no" } else { "yes" }, cx);
+            cx.notify();
+        };
+        h_flex().h(unit(30.)).gap_2().text_sm()
+            .child(div().id("switch-previews-name").flex_1().cursor_pointer().child(NAME).on_click(cx.listener(move |_, _, _, cx| turn(cx))))
+            .child(Switch::new("switch-previews").small().checked(previews(cx)).accessibility_label(NAME).accessibility_id("switch-previews").on_click(cx.listener(move |_, _, _, cx| turn(cx))))
     }
 
     fn myself(&self) -> (String, String) {
@@ -92,6 +110,8 @@ impl ChatWindow {
                 .child(div().w(px((banners::WIDE * SMALLER + 8.) * 2. + 12.)).flex().flex_wrap().gap(px(12.)).children(designs))
                 .child(div().h(px(1.)).flex_none().bg(border))
                 .child(title("Chat list")).child(self.list_switches(cx))
+                .child(div().h(px(1.)).flex_none().bg(border))
+                .child(title("Messages")).child(self.preview_switch(cx))
                 .child(div().h(px(1.)).flex_none().bg(border))
                 .child(h_flex().justify_between().child(title("Theme and app icon"))
                     .child(Button::new("settings-theme").small().label("Choose…").on_click(cx.listener(move |this, _, window, cx| {

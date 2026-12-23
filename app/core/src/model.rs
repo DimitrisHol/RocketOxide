@@ -1,5 +1,6 @@
 //! The few things version 1 knows about, read from the server's JSON.
 
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -279,6 +280,9 @@ pub struct Extra {
     /// How many answers its thread has, and when the last one came.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replies: Option<(i64, i64)>,
+    /// What the server found out about the links in it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     /// The ids of those who starred it. The server tells live messages about everybody's stars.
@@ -316,6 +320,99 @@ pub struct Picture {
     /// Zero when the server doesn't say.
     pub width: u32,
     pub height: u32,
+}
+
+/// A link in a message, with what its preview shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Link {
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub site: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub about: String,
+    /// The address of its picture. Empty when it has none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    /// The link is a picture or a GIF, which shows by itself instead of a card.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picture: bool,
+    /// Of the picture, zero when the server doesn't say.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A message has no more previews than this.
+const PREVIEWS: usize = 3;
+
+/// Giphy offers every GIF at this height too, which is plenty here and a fraction of the size.
+const SMALL_GIF: u32 = 200;
+
+impl Link {
+    fn parse(v: &Value) -> Option<Self> {
+        let address = text(v, "url")?;
+        let url = Url::parse(&address).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+        if v["ignoreParse"] == true {
+            return None; // a link to a message, which is shown as a quote
+        }
+        let meta = &v["meta"];
+        let first = |keys: &[&str]| keys.iter().find_map(|k| text(meta, k).filter(|s| !s.trim().is_empty()));
+        let line = |keys: &[&str], most: usize| first(keys).map_or_else(String::new, |s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect());
+        let host = url.host_str()?.to_owned();
+        let kind = v["headers"]["contentType"].as_str().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        // The server's lookup of a picture finds no page, only what kind of file it is.
+        let file = matches!(kind.as_str(), "image/gif" | "image/png" | "image/jpeg" | "image/webp");
+        let image = if file {
+            Some(url.clone())
+        } else {
+            first(&["ogImage", "twitterImage", "msapplicationTileImage", "oembedThumbnailUrl"]).and_then(|i| url.join(i.trim()).ok())
+        };
+        let gif_site = ["giphy.com", "tenor.com"].iter().any(|s| host == *s || host.ends_with(&format!(".{s}")));
+        let side = |keys: &[&str]| first(keys).and_then(|n| n.parse::<u32>().ok()).filter(|_| !file).unwrap_or(0);
+        let (mut width, mut height) = (side(&["ogImageWidth", "oembedThumbnailWidth"]), side(&["ogImageHeight", "oembedThumbnailHeight"]));
+        let image = image.map(|i| match smaller(&i) {
+            Some(small) => {
+                if height > SMALL_GIF {
+                    (width, height) = ((u64::from(width) * u64::from(SMALL_GIF) / u64::from(height)) as u32, SMALL_GIF);
+                }
+                small
+            }
+            None => i.into(),
+        });
+        let picture = image.is_some() && (file || gif_site);
+        let mut title = line(&["ogTitle", "twitterTitle", "pageTitle", "oembedTitle", "title"], 200);
+        if file {
+            title = url.path_segments().and_then(|mut p| p.next_back()).unwrap_or("").to_owned();
+        }
+        if title.is_empty() && !picture {
+            return None;
+        }
+        let site = Some(line(&["ogSiteName", "oembedProviderName"], 60)).filter(|s| !s.is_empty()).unwrap_or_else(|| host.strip_prefix("www.").unwrap_or(&host).to_owned());
+        let about = if file { String::new() } else { line(&["ogDescription", "twitterDescription", "description"], 300) };
+        Some(Self { url: address, site, title, about, image: image.unwrap_or_default(), picture, width, height })
+    }
+}
+
+/// The links of a message that get a preview. Those to the server itself, at any of its addresses, get none.
+pub fn previews<'a>(links: &'a [Link], own: &[String]) -> impl Iterator<Item = &'a Link> {
+    let server = |address: &str| Url::parse(address).ok().and_then(|u| Some((u.host_str()?.to_owned(), u.port())));
+    let own: Vec<_> = own.iter().filter_map(|a| server(a)).collect();
+    links.iter().filter(move |l| server(&l.url).is_some_and(|s| !own.contains(&s))).take(PREVIEWS)
+}
+
+/// The smaller GIF of one at Giphy.
+fn smaller(image: &Url) -> Option<String> {
+    let host = image.host_str()?;
+    let giphy = host == "i.giphy.com" || host.starts_with("media") && host.ends_with(".giphy.com");
+    let (path, name) = image.path().rsplit_once('/')?;
+    (giphy && matches!(name, "giphy.gif" | "giphy.webp")).then(|| {
+        let mut small = image.clone();
+        small.set_path(&format!("{path}/{SMALL_GIF}.gif"));
+        small.set_query(None);
+        small.into()
+    })
 }
 
 /// A quoted message, or what a bot attached to its message.
@@ -370,6 +467,7 @@ impl Message {
             let Some(end) = body.find(')') else { break };
             body = body[end + 1..].trim_start().to_owned();
         }
+        extra.links = list(&v["urls"]).filter(|_| !secret).filter_map(Link::parse).collect();
         extra.pinned = v["pinned"] == true;
         extra.starred = list(&v["starred"]).filter_map(|s| text(s, "_id")).collect();
         if kind.as_deref() == Some("message_pinned") {
@@ -743,6 +841,34 @@ mod tests {
     fn notices_and_encrypted_messages_are_not_passed_on() {
         assert!(message(json!({})).can_forward());
         assert!(!message(json!({"t":"uj"})).can_forward() && !message(json!({"t":"e2e"})).can_forward());
+    }
+
+    #[test]
+    fn reads_what_the_server_found_about_links() {
+        let m = message(json!({"urls":[
+            {"url":"https://www.example.com/a","meta":{"pageTitle":"Page","ogTitle":" The\n title ","twitterDescription":"About it","ogImage":"/i.png"},"headers":{"contentType":"text/html; charset=utf-8"}},
+            {"url":"https://media.giphy.com/media/x/giphy.gif","meta":{},"headers":{"contentType":"image/gif"}},
+            {"url":"https://giphy.com/gifs/cat-x","meta":{"ogTitle":"Cat","ogSiteName":"GIPHY","ogImage":"https://media2.giphy.com/media/v1.abc/x/giphy.webp","ogImageWidth":"480","ogImageHeight":"360"}},
+            {"url":"https://tenor.com/view/x","meta":{"ogTitle":"Wave","ogImage":"https://media1.tenor.com/m/y/wave.gif"}},
+            {"url":"https://example.com/nothing","meta":{"ogImage":"https://example.com/i.png"}},
+            {"url":"https://example.com/logo.svg","meta":{},"headers":{"contentType":"image/svg+xml"}},
+            {"url":"http://localhost:3000/channel/x?msg=1","meta":{"ogTitle":"A quote"},"ignoreParse":true},
+            {"url":"//example.com/no-scheme","meta":{"ogTitle":"x"}}]}));
+        let l = &m.extra.links;
+        assert_eq!(l.len(), 4);
+        assert_eq!(l[0], Link { url: "https://www.example.com/a".into(), site: "example.com".into(), title: "The title".into(), about: "About it".into(), image: "https://www.example.com/i.png".into(), ..Link::default() });
+        assert!(l[1].picture && l[1].image == "https://media.giphy.com/media/x/200.gif" && l[1].title == "giphy.gif" && l[1].width == 0);
+        assert_eq!((l[2].picture, l[2].image.as_str(), l[2].width, l[2].height, l[2].site.as_str()), (true, "https://media2.giphy.com/media/v1.abc/x/200.gif", 266, 200, "GIPHY"));
+        assert!(l[3].picture && l[3].image == "https://media1.tenor.com/m/y/wave.gif");
+        assert!(message(json!({"t":"e2e","urls":[{"url":"https://a.example","meta":{"ogTitle":"x"}}]})).extra.links.is_empty());
+    }
+
+    #[test]
+    fn three_links_to_other_places_get_a_preview() {
+        let link = |url: &str| Link { url: url.into(), ..Link::default() };
+        let all = [link("https://chat.example.com/channel/x"), link("http://localhost:3000/a"), link("https://a.example"), link("http://127.0.0.1:8000/b"), link("https://b.example"), link("https://c.example")];
+        let shown = |own: &[&str]| previews(&all, &own.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|l| l.url.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(&["https://chat.example.com", "http://localhost:3000"]), ["https://a.example", "http://127.0.0.1:8000/b", "https://b.example"]);
     }
 
     #[test]

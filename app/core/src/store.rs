@@ -546,7 +546,7 @@ fn put(db: &Connection, m: &Message) -> Result<()> {
         // The same for pins and stars of messages that an older version stored without them.
         let more_came = || {
             let old = extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default();
-            !m.extra.cards.is_empty() && old.cards.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
+            !m.extra.cards.is_empty() && old.cards.is_empty() || !m.extra.links.is_empty() && old.links.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
         };
         if updated_at > m.updated_at || updated_at == m.updated_at && !more_came() {
             return Ok(()); // already have this version or a newer one

@@ -9,6 +9,7 @@ use crate::live::{self, Ask, DROPPED, Live};
 use crate::model::{Detail, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
 use crate::store::{self, Marks, Outgoing, Room, Store};
 use crate::vault::Vault;
+use crate::web::{self, Web};
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
@@ -221,7 +222,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
             syncing: false, cursor: None, open: vec![], current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
-            wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
+            wanted: Vec::new(), pictures: Vec::new(), web: Web::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
             rules: None, rights_asked: false, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(own.clone()), photo: None, vault: own,
@@ -273,6 +274,8 @@ struct PageJob {
 
 struct PictureJob {
     id: String,
+    /// From another site.
+    web: bool,
     sent: Rc<Cell<bool>>,
     abort: AbortHandle,
 }
@@ -369,6 +372,8 @@ struct Engine {
     /// The pictures on screen.
     wanted: Vec<Wanted>,
     pictures: Vec<PictureJob>,
+    /// For the pictures of link previews, which come from other sites.
+    web: Web,
     /// Pictures the server refused, or that can't be shown. Not asked for again in this login.
     no_picture: HashMap<String, String>,
     /// Pictures that failed for another reason. Not asked for again on this connection.
@@ -835,7 +840,8 @@ impl Engine {
             Command::Pictures(list) => {
                 // Asked for again below in the new order.
                 self.cancel_pictures();
-                self.wanted = list.into_iter().filter(|w| files::file_id(&w.path).as_ref() == Some(&w.id)).collect();
+                // A file of the server, or a picture that a link preview shows.
+                self.wanted = list.into_iter().filter(|w| files::file_id(&w.path).or_else(|| web::id(&self.vault, &w.path)).as_ref() == Some(&w.id)).collect();
                 for w in &self.wanted {
                     if let Some(why) = self.no_picture.get(&w.id).or(self.not_now.get(&w.id)) {
                         self.tell(Event::Picture { id: w.id.clone(), error: Some(why.clone()) });
@@ -1235,7 +1241,11 @@ impl Engine {
                     }
                 }
             }
-            Done::Rules(Ok(r)) => self.rules = Some(r),
+            Done::Rules(Ok(r)) => {
+                self.store.set_meta("site", &r.site)?;
+                self.rules = Some(r);
+                self.tell(Event::Rooms);
+            }
             Done::Rules(Err(e)) => self.trouble(e)?, // quotes then use the address the user typed
             Done::Status { result: Ok(()), .. } => {}
             Done::Status { before, chosen, result: Err(e) } => {
@@ -1569,14 +1579,29 @@ impl Engine {
     }
 
     fn next_pictures(&mut self, s: &Session) {
-        while self.pictures.len() < FILES_AT_ONCE {
-            let Some(w) = self.wanted.iter().find(|w| !self.no_picture.contains_key(&w.id) && !self.not_now.contains_key(&w.id)
-                && !self.pictures.iter().any(|p| p.id == w.id) && !picture_file(self.vault.folder(), &w.id).exists()) else { return };
+        for i in 0..self.wanted.len() {
+            let w = &self.wanted[i];
+            // Those of the server have paths, and those from elsewhere whole addresses.
+            let web = !w.path.starts_with('/');
+            // A trial talks to its server and to nothing else.
+            if web && self.trial.is_some() || self.pictures.iter().filter(|p| p.web == web).count() >= if web { web::AT_ONCE } else { FILES_AT_ONCE }
+                || self.no_picture.contains_key(&w.id) || self.not_now.contains_key(&w.id) || self.pictures.iter().any(|p| p.id == w.id)
+                || picture_file(self.vault.folder(), &w.id).exists() || web && !self.web.may_start(std::time::Instant::now()) {
+                continue;
+            }
             let (w, api, s, epoch) = (w.clone(), self.api.clone(), s.clone(), self.epoch);
             let sent = Rc::new(Cell::new(false));
             let (mark, id) = (sent.clone(), w.id.clone());
-            let (picture, abort) = abortable(async move { files::fetch_picture(&api, &s, &w.path, || mark.set(true)).await });
-            self.pictures.push(PictureJob { id: id.clone(), sent, abort });
+            let client = self.web.client();
+            let (picture, abort) = abortable(async move {
+                if web {
+                    mark.set(true);
+                    web::fetch(client, w.path).await.ok_or_else(|| Miss::Refused("No picture.".into()))
+                } else {
+                    files::fetch_picture(&api, &s, &w.path, || mark.set(true)).await
+                }
+            });
+            self.pictures.push(PictureJob { id: id.clone(), web, sent, abort });
             self.job(async move { picture.await.map_or(Done::Nothing, |result| Done::Picture { id, epoch, result }) });
         }
     }

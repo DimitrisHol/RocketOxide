@@ -169,6 +169,8 @@ pub struct ChatWindow {
     connection: Connection,
     login: Login,
     rooms: Vec<Room>,
+    /// The addresses of the server: the one logged in to, and the one it calls itself.
+    own: Rc<Vec<String>>,
     hidden: Vec<Room>,
     typing: Vec<typing::Typing>,
     items: Vec<Item>,
@@ -313,7 +315,7 @@ impl ChatWindow {
         Self::listen(events, cx);
         let first = panes::Pane::new(window, cx);
         Self {
-            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
+            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], own: Rc::default(), hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
             picker: None, forwarding: None, page: None, menu: None, unsure: None, rights: None, about: None, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
@@ -525,6 +527,7 @@ impl ChatWindow {
     fn load_rooms(&mut self, cx: &mut Context<Self>) {
         self.rooms = self.store.rooms().unwrap_or_default();
         self.hidden = self.store.hidden().unwrap_or_default();
+        self.own = Rc::new(["server", "site"].into_iter().filter_map(|key| self.store.meta(key).ok().flatten()).collect());
         self.wrote = self.session.as_ref().and_then(|me| self.store.wrote(me).ok()).unwrap_or_default();
         for i in (0..self.panes.len()).rev() {
             if self.panes[i].open.as_ref().is_some_and(|rid| !self.rooms.iter().any(|r| &r.rid == rid)) {
@@ -1019,7 +1022,7 @@ impl ChatWindow {
         });
         let stars = self.panes[i].open.as_ref().is_some_and(|rid| self.stars(rid));
         let chat = self.panes[i].open.as_ref().and_then(|rid| self.rooms.iter().find(|r| &r.rid == rid)).map(Room::path).unwrap_or_default();
-        Tools { act, me: self.session.clone().unwrap_or_default(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place, chat: chat.into(), forwards: !self.read_only }
+        Tools { act, me: self.session.clone().unwrap_or_default(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place, chat: chat.into(), forwards: !self.read_only, previews: options::previews(cx), own: self.own.clone(), animate: self.active }
     }
 
     fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {

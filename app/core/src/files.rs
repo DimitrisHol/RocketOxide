@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 pub const FOLDER_LIMIT: u64 = 500_000_000;
-const PICTURE_BYTES: usize = 10_000_000;
+pub(crate) const PICTURE_BYTES: usize = 10_000_000;
 const PICTURE_PIXELS: usize = 40_000_000;
 /// Longest a picture may take altogether, so a trickling one doesn't keep its place for ever.
 const PICTURE_TIME: Duration = Duration::from_secs(60);
@@ -82,7 +82,7 @@ pub(crate) fn looks_like_picture(start: &[u8]) -> bool {
 }
 
 /// Judged by the content alone. `Err` holds the word for the log and the sentence for the user.
-fn check_picture(bytes: &[u8]) -> Result<(), (&'static str, &'static str)> {
+pub(crate) fn check_picture(bytes: &[u8]) -> Result<(), (&'static str, &'static str)> {
     let size = looks_like_picture(bytes).then(|| imagesize::blob_size(bytes).ok()).flatten();
     match size {
         None => Err(NOT_A_PICTURE),

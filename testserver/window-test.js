@@ -575,5 +575,76 @@ const forward = async () => {
   } catch (e) { check('forward: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-forward').catch(() => {}); }
   await w.close(); p.close(); await call(casey, 'groups.delete', { roomId: source }).catch(() => {}); for (const rid of rids) await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
 };
+/** An animated GIF of a bar that moves, written without compressing. */
+const gif = (w, h, frames) => {
+  const out = [...Buffer.from('GIF89a'), w & 255, w >> 8, h & 255, h >> 8, 0x91, 0, 0, 24, 36, 66, 250, 200, 80, 90, 170, 160, 255, 255, 255, 0x21, 0xff, 11, ...Buffer.from('NETSCAPE2.0'), 3, 1, 0, 0, 0];
+  for (let f = 0; f < frames; f++) {
+    const bits = []; let held = 0, n = 0; const code = c => { held |= c << n; n += 3; while (n >= 8) { bits.push(held & 255); held >>= 8; n -= 8; } };
+    for (let i = 0; i < w * h; i++) { if (i % 2 === 0) code(4); const x = i % w, y = i / w | 0; code(x > f * w / frames && x < (f + 1) * w / frames ? 1 : y > h * 0.7 ? 2 : 0); }
+    code(5); if (n) bits.push(held);
+    out.push(0x21, 0xf9, 4, 0, 12, 0, 0, 0, 0x2c, 0, 0, 0, 0, w & 255, w >> 8, h & 255, h >> 8, 0, 2);
+    for (let i = 0; i < bits.length; i += 255) { const part = bits.slice(i, i + 255); out.push(part.length, ...part); }
+    out.push(0);
+  }
+  return Buffer.from([...out, 0x3b]);
+};
+// Previews of links and GIFs. The pictures come from a server of the test's own on this PC, which only a test build may go to.
+const links = async () => {
+  const { png, login, call } = require('./samples.js'), http = require('http'), { execFileSync } = require('child_process'), p = await proxy({ port: 3256 }), data = copy(), db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3256' WHERE key = 'server'"); db.close();
+  const asked = [], elsewhere = [], site = 'http://127.0.0.1:3258', files = { '/wide.png': ['image/png', png(900, 420, 3)], '/move.gif': ['image/gif', gif(240, 150, 6)], '/thumb.png': ['image/png', png(400, 400, 7)], '/card.png': ['image/png', png(1200, 630, 5)], '/not.png': ['image/png', Buffer.from('<html>no picture here</html>')] };
+  const serve = (list, port, answer) => new Promise(done => { const s = http.createServer((q, r) => { list.push({ url: q.url, headers: q.headers }); answer(q, r); }); s.listen(port, '127.0.0.1', () => done(s)); });
+  const other = await serve(elsewhere, 0, (q, r) => r.end(files['/thumb.png'][1]));
+  const web = await serve(asked, 3258, (q, r) => {
+    const to = { '/moved.png': '/thumb.png', '/loop.png': '/loop.png', '/away.png': `http://127.0.0.1:${other.address().port}/a.png`, '/lan.png': 'https://192.168.0.1/a.png' }[q.url];
+    if (to) return r.writeHead(302, { location: to }).end();
+    const file = files[q.url]; if (!file) return r.writeHead(404).end(); r.writeHead(200, { 'content-type': file[0] }).end(file[1]);
+  });
+  const casey = await login('casey.ashford'), name = 'links-' + Date.now(), rid = (await call(casey, 'channels.create', { name, members: [env.TESTER_USERNAME] })).channel._id, ids = {};
+  const picture = (file, type) => ({ url: site + file, meta: {}, headers: { contentType: type } });
+  const page = (url, title, more = {}) => ({ url, meta: { ogTitle: title, ...more }, headers: { contentType: 'text/html; charset=utf-8' } });
+  const posts = {
+    wide: ['The photo from yesterday', [picture('/wide.png', 'image/png')]], moving: ['This one moves', [picture('/move.gif', 'image/gif')]],
+    card: ['Worth reading', [page('https://news.example.org/a-long-story', 'A very long title about the new printers on the second floor, which goes on and on until it needs a second line and then a third that nobody sees', { ogSiteName: 'The Example Times', ogDescription: 'What changes for everyone, when it happens, and who to ask if the printer says no. The description is long as well, so that it has to stop after two lines rather than push the chat down and down.', ogImage: site + '/card.png' })]],
+    several: ['Four links at once', [page('https://example.org/plain', 'A page without a picture', { ogDescription: 'Only words.' }), page('https://example.org/redirected', 'A picture behind a redirect', { ogImage: site + '/moved.png' }), page('https://example.org/broken', 'A picture that is no picture', { ogImage: site + '/not.png' }), page('https://example.org/fourth', 'The fourth is not shown', { ogImage: site + '/fourth.png' })]],
+    bad: ['Addresses the app must not follow', [page('https://example.org/away', 'Leads to another port on this PC', { ogImage: site + '/away.png' }), page('https://example.org/loop', 'Goes round in circles', { ogImage: site + '/loop.png' }), page('https://example.org/lan', 'Leads into the local network', { ogImage: site + '/lan.png' })]],
+    own: ['A link to this server and one without a title', [page('http://localhost:3000/channel/general', 'Our own chat'), page('https://example.org/untitled', '')]],
+  };
+  for (const [key, [text]] of Object.entries(posts)) ids[key] = (await call(casey, 'chat.postMessage', { roomId: rid, text })).message._id;
+  // The server makes previews only for what it can reach, so these are written into its database.
+  execFileSync('docker', ['exec', '-i', 'rc-testserver-mongo-1', 'mongosh', 'rocketchat', '--quiet'], { input: Object.entries(posts).map(([key, [, urls]]) => `db.rocketchat_message.updateOne({_id:${JSON.stringify(ids[key])}},{$set:{urls:${JSON.stringify(urls)},_updatedAt:new Date()}})`).join('\n') + '\n' });
+  const front = path.join(data, 'in-front'), extra = { RO_ACTIVE: front, RO_TEST_WEB: site }; fs.writeFileSync(front, '');
+  const until = async (f, ms = 8000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await f()) return true; await sleep(100); } return false; };
+  let w = open(exe, { data, extra }); const shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), bytes = async () => { await shot('frame'); return fs.readFileSync(path.join(shots, 'frame.png')); };
+  const count = async s => (await w.do('find ' + s)).count, box = async id => (await w.do(`find id:${id}`)).elements[0].bounds;
+  const moves = async () => { const first = await bytes(); for (let i = 0; i < 6; i++) { await sleep(130); if (!first.equals(await bytes())) return true; } return false; };
+  const cpu = () => +execFileSync('powershell', ['-NoProfile', '-Command', `(Get-Process -Id ${w.app.pid}).TotalProcessorTime.TotalMilliseconds`]).toString().replace(',', '.'), percent = async () => { await sleep(1500); const a = cpu(), t = Date.now(); await sleep(6000); return ((cpu() - a) / (Date.now() - t) * 100).toFixed(1); };
+  try {
+    await sleep(1000); await w.login('http://127.0.0.1:3256'); await w.until('id:chat-' + name, 15_000); await w.do(`click id:chat-${name}`); await w.until('id:' + ids.own); await sleep(2500);
+    await shot('links-end'); check('links: none to the server itself, nor without a title', !(await w.has(`id:preview-0 within=${ids.own}`)) && !(await w.has(`id:preview-picture-0 within=${ids.own}`)));
+    check('links: the bad ones keep their cards', await count(`role:Unknown id:preview-0`) >= 0 && await w.has(`id:preview-0 within=${ids.bad}`) && await w.has(`id:preview-2 within=${ids.bad}`));
+    check('links: three of four', await w.has(`id:preview-2 within=${ids.several}`) && !(await w.has(`id:preview-3 within=${ids.several}`)));
+    await w.do(`move 700 300`, 'scroll 700 300 0 4000').catch(() => {}); await sleep(1500); await shot('links-top');
+    check('links: a picture by itself', await w.has(`id:preview-picture-0 within=${ids.wide}`)); check('links: and a card', await w.has(`id:preview-0 within=${ids.card}`));
+    await shot('links');
+    const from = url => asked.filter(q => q.url === url).length;
+    check('links: each picture asked for once', ['/wide.png', '/move.gif', '/card.png', '/not.png', '/away.png', '/lan.png'].every(u => from(u) === 1) && from('/moved.png') === 1 && from('/thumb.png') === 1 && from('/fourth.png') === 0, asked.map(q => q.url).join(' '));
+    check('links: at most three redirects, and none to another place on this PC', from('/loop.png') === 4 && elsewhere.length === 0, `${from('/loop.png')} ${elsewhere.length}`);
+    check('links: nothing about the user goes along', asked.every(q => !q.headers.cookie && !q.headers.authorization && !q.headers.referer && !q.headers['x-auth-token'] && !q.headers['x-user-id'] && q.headers['user-agent'] === 'RocketOxide'), JSON.stringify(asked[0]?.headers));
+    const kept = fs.readdirSync(path.join(data, 'pictures')).filter(f => f.startsWith('web-')); check('links: kept encrypted', kept.length === 4 && kept.every(f => { const b = fs.readFileSync(path.join(data, 'pictures', f)); return !b.subarray(1, 4).equals(Buffer.from('PNG')) && !b.subarray(0, 3).equals(Buffer.from('GIF')); }), kept.join(' '));
+    check('links: the GIF moves', await moves()); const busy = await percent();
+    fs.rmSync(front); await sleep(1500); check('links: it stands still while the window is in the background', !(await moves())); const behind = await percent(); fs.writeFileSync(front, '');
+    await w.do('scroll 700 300 0 -4000'); await sleep(800); check('links: and costs nothing once out of view', !(await w.has(`id:preview-picture-0 within=${ids.moving}`)) || !(await moves())); const away = await percent();
+    console.log(`     processor time, in percent of one core: ${busy} with a moving GIF in view, ${behind} in the background, ${away} scrolled away`);
+    await w.do('scroll 700 300 0 4000', 'wait 500', 'appearance dark', 'wait 300'); await shot('links-dark'); await w.do('scroll 700 300 0 -500', 'wait 400'); await shot('links-dark-cards');
+    await w.do('appearance light', 'key ctrl-\\', 'wait 300', 'type general-chat-team', 'wait 300', 'key enter', 'wait 500', 'resize 900 700', 'wait 600'); await shot('links-split'); await w.do('scroll 450 300 0 4000', 'wait 600'); await shot('links-split-pictures'); await w.do('resize 640 500', 'wait 600'); await shot('links-narrow'); await w.do('resize 1100 760', 'wait 500');
+    const before = asked.length; await w.do('click id:settings', 'wait 300'); await shot('links-settings'); await w.do('click id:switch-previews', 'wait 200', 'click id:close-settings', 'wait 500');
+    check('links: switched off, there are none', !(await w.has('id:preview-0')) && !(await w.has('id:preview-picture-0')) && /^previews = no$/m.test(fs.readFileSync(path.join(data, 'settings.txt'), 'utf8')));
+    // As at a start with nothing stored yet: with the switch off, nothing is asked of other sites.
+    const next = copy(); fs.writeFileSync(path.join(next, 'settings.txt'), 'previews = no\n'); const d = new DatabaseSync(path.join(next, 'chat.sqlite')); d.exec("UPDATE meta SET value = 'http://127.0.0.1:3256' WHERE key = 'server'"); d.close();
+    await w.close(); w = open(exe, { data: next, extra: { RO_TEST_WEB: site } }); await sleep(1000); await w.login('http://127.0.0.1:3256'); await w.until('id:chat-' + name, 15_000); await w.do(`click id:chat-${name}`); await w.until('id:' + ids.own); await sleep(2500);
+    check('links: and nothing is asked of other sites', asked.length === before && !(await w.has('id:preview-0')), `${before} ${asked.length}`);
+  } catch (e) { check('links: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-links').catch(() => {}); }
+  await w.close(); web.close(); other.close(); p.close(); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
+};
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions, zoom, trial }, { talking, pictures, sending, avatars, keys, menus }, { home }, { dragging, members, arranging }, { kept }, { details }, { forward }, { split }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions, zoom, trial }, { talking, pictures, sending, avatars, keys, menus }, { home }, { dragging, members, arranging }, { kept }, { details }, { forward }, { links }, { split }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

@@ -35,6 +35,11 @@ impl Files {
     /// Finds a picture on this PC, or notes that it is wanted.
     pub fn look(&mut self, path: &str) -> Look {
         let Some(id) = file_id(path) else { return Look::Failed("This picture is kept somewhere the app does not open.".into()) };
+        self.kept(id, path)
+    }
+
+    /// The same for a picture from another site, kept under `id`.
+    pub fn kept(&mut self, id: String, path: &str) -> Look {
         match self.known.get(&id) {
             Some(Ok(())) => return Look::Here(stored(&id)),
             Some(Err(why)) => return Look::Failed(why.clone()),
@@ -69,14 +74,18 @@ impl Files {
     }
 }
 
-/// Pictures ready to be drawn take a lot of memory, up to 0.7 MB each, so only the last ones are kept.
+/// Pictures ready to be drawn take a lot of memory, up to 0.7 MB each and much more when they move, so only the last
+/// ones are kept.
 const KEPT: usize = 48;
+const KEPT_BYTES: usize = 200_000_000;
 
 #[derive(Default)]
 pub struct Kept {
     items: HashMap<Resource, ImageCacheItem>,
     /// The one drawn last is at the back.
     order: VecDeque<Resource>,
+    /// When the window is next drawn for a moving picture.
+    pub next_frame: Option<std::time::Instant>,
 }
 
 impl Kept {
@@ -88,6 +97,21 @@ impl Kept {
             }
         }
     }
+
+    /// Of a picture that is ready to be drawn.
+    pub fn size(&self, what: &Resource) -> Option<(f32, f32)> {
+        match self.items.get(what).map(ImageCacheItem::get) {
+            Some(Some(Ok(p))) => Some((p.size(0).width.0 as f32, p.size(0).height.0 as f32)),
+            _ => None,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.items.values().filter_map(|i| match i.get() {
+            Some(Ok(p)) => Some((0..p.frame_count()).map(|f| p.size(f).width.0 as usize * p.size(f).height.0 as usize * 4).sum::<usize>()),
+            _ => None,
+        }).sum()
+    }
 }
 
 impl ImageCache for Kept {
@@ -97,7 +121,7 @@ impl ImageCache for Kept {
         }
         self.order.push_back(what.clone());
         let shown = self.items.entry(what.clone()).or_insert_with(|| ImageCacheItem::new(what, cx)).use_image(window);
-        while self.order.len() > KEPT {
+        while self.order.len() > KEPT || self.order.len() > 1 && self.bytes() > KEPT_BYTES {
             let old = self.order.pop_front().and_then(|r| self.items.remove(&r));
             if let Some(Ok(picture)) = old.and_then(|i| i.get()) {
                 cx.drop_image(picture, Some(window));

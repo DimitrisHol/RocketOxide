@@ -25,8 +25,8 @@ pub(super) struct Within {
     /// The one that is shown in the chat.
     chosen: Option<usize>,
     scroll: UniformListScrollHandle,
-    /// Counts the letters typed, so that a late answer to an earlier one is not shown.
-    serial: u64,
+    /// Counts the letters typed, so that an earlier one is not searched for or shown any more.
+    serial: Arc<AtomicU64>,
     _typed: Subscription,
 }
 
@@ -40,7 +40,7 @@ impl ChatWindow {
                 InputEvent::PressEnter { shift, .. } => this.step_within(if *shift { -1 } else { 1 }, window, cx),
                 _ => {}
             });
-            self.within = Some(Within { rid, input, hits: None, typed: "".into(), chosen: None, scroll: UniformListScrollHandle::new(), serial: 0, _typed: typed });
+            self.within = Some(Within { rid, input, hits: None, typed: "".into(), chosen: None, scroll: UniformListScrollHandle::new(), serial: Arc::default(), _typed: typed });
         }
         self.focus_within(window, cx);
         cx.notify();
@@ -55,19 +55,22 @@ impl ChatWindow {
     fn look_within(&mut self, cx: &mut Context<Self>) {
         let Some(w) = &mut self.within else { return };
         let (started, typed, rid) = (Instant::now(), w.input.read(cx).value().to_string(), w.rid.clone());
-        w.serial += 1;
-        let serial = w.serial;
+        let (current, serial) = (w.serial.clone(), w.serial.fetch_add(1, Ordering::Relaxed) + 1);
         if typed.trim().is_empty() {
             (w.hits, w.chosen) = (None, None);
             return cx.notify();
         }
         let store = self.search_store.clone();
         cx.spawn(async move |this, cx| {
-            let (hits, typed, database) = cx.background_executor().spawn(async move {
-                let t = Instant::now();
-                (store.lock().unwrap().search_in(&rid, &typed, LIMIT).unwrap_or_default(), typed, t.elapsed())
+            let found = cx.background_executor().spawn(async move {
+                let store = store.lock().unwrap();
+                (current.load(Ordering::Relaxed) == serial).then(|| {
+                    let t = Instant::now();
+                    (store.search_in(&rid, &typed, LIMIT).unwrap_or_default(), typed, t.elapsed())
+                })
             }).await;
-            this.update(cx, |this, cx| if let Some(w) = this.within.as_mut().filter(|w| w.serial == serial) {
+            let Some((hits, typed, database)) = found else { return };
+            this.update(cx, |this, cx| if let Some(w) = this.within.as_mut().filter(|w| w.serial.load(Ordering::Relaxed) == serial) {
                 (w.hits, w.typed, w.chosen) = (Some(hits), typed.into(), None);
                 w.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 this.timing = Some(Timing { what: "find", started, database, work: started.elapsed() });

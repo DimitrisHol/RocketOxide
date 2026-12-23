@@ -636,8 +636,14 @@ impl ChatWindow {
     fn show(&mut self, rid: &str, cx: &mut Context<Self>) {
         let new = self.lines(rid);
         if let Some((old, count)) = rows::difference(&self.rows, &new) {
+            self.scroller.update(cx, |s, cx| {
+                let hold = if s.is_following_tail() { None } else { rows::hold(&self.rows, &new, &old, s.logical_scroll_top()) };
+                s.splice(old, count, cx);
+                if let Some(top) = hold {
+                    s.scroll_to_offset(top, cx);
+                }
+            });
             self.rows = Rc::new(new);
-            self.scroller.update(cx, |s, cx| { s.splice(old, count, cx); });
             cx.notify();
         }
     }
@@ -645,12 +651,16 @@ impl ChatWindow {
     /// Adds older messages from the database, or asks the server when it holds more than we do.
     fn load_older(&mut self, cx: &mut Context<Self>) {
         let (Some(rid), Some(first)) = (self.open.clone(), self.messages.first()) else { return };
+        let started = Instant::now();
         let mut older = self.store.before(&rid, first.ts + 1, SCREEN).unwrap_or_default();
+        let database = started.elapsed();
         older.retain(|m| m.ts < first.ts || !self.messages.iter().take_while(|x| x.ts == m.ts).any(|x| x.id == m.id));
         if !older.is_empty() {
             older.append(&mut self.messages);
             self.messages = older;
-            return self.show(&rid, cx);
+            self.show(&rid, cx);
+            self.timing = Some(Timing { what: "older", started, database, work: started.elapsed() });
+            return;
         }
         let more = self.store.room(&rid).ok().flatten().and_then(|r| r.coverage).is_none_or(|c| c.has_older);
         if !more {

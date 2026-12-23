@@ -23,6 +23,15 @@ pub enum Row {
     Message { id: SharedString, sender: SharedString, time: SharedString, content: Rc<Content>, first: bool, mine: bool, sending: Sending },
 }
 
+impl Row {
+    pub fn id(&self) -> Option<&SharedString> {
+        match self {
+            Row::Day(_) | Row::Gap => None,
+            Row::Notice { id, .. } | Row::Reply { id, .. } | Row::Message { id, .. } => Some(id),
+        }
+    }
+}
+
 /// Our own messages show up before the server has them.
 #[derive(Clone, PartialEq)]
 pub enum Sending {
@@ -104,6 +113,19 @@ pub fn difference(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, u
     let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| a == b).count();
     (start + end < old.len() || start + end < new.len()).then(|| (start..old.len() - end, new.len() - end - start))
+}
+
+/// Which row belongs at the top of the view after `replaced` rows changed, and how far into it, when the list would lose the place.
+/// The list keeps the number of the row. With older messages coming in under the first date that is the date again, and as
+/// reaching the top loads more, the whole history would follow by itself.
+pub fn hold(old: &[Row], new: &[Row], replaced: &std::ops::Range<usize>, top: ListOffset) -> Option<ListOffset> {
+    if top.item_ix >= replaced.end {
+        return None; // the list moves along with these
+    }
+    let (was, id) = old.iter().enumerate().skip(top.item_ix).find_map(|(i, r)| Some((i, r.id()?)))?;
+    let is = new.iter().position(|r| r.id() == Some(id))?;
+    (is != was || replaced.contains(&top.item_ix))
+        .then(|| ListOffset { item_ix: is, offset_in_item: if was == top.item_ix { top.offset_in_item } else { px(0.) } })
 }
 
 /// A button of the bar that shows on a message under the mouse. As high as a message of one line allows, and wider, to be easy to hit.
@@ -218,6 +240,22 @@ mod tests {
         assert!(waiting != sent && done == sent);
         let failed = build(&[], None, "me", &out(Some("offline")), Place::Chat);
         assert!(matches!(&failed[1], Row::Message { sending: Sending::Failed(why), sender, .. } if why == "offline" && sender == "me"));
+    }
+
+    #[test]
+    fn older_messages_leave_the_view_where_it_is() {
+        let t = 1_700_000_000_000;
+        let all: Vec<Message> = (0..30).map(|i| msg(&format!("m{i}"), t + i * 1000, "bo")).collect();
+        let (old, new) = (build(&all[20..], None, "me", &[], Place::Chat), build(&all, None, "me", &[], Place::Chat));
+        let (replaced, _) = difference(&old, &new).unwrap();
+        let place = |r: &[Row], id: &str| r.iter().position(|r| r.id().is_some_and(|i| i == id)).unwrap();
+        let at = |item_ix, y: f32| ListOffset { item_ix, offset_in_item: px(y) };
+        assert!(matches!((&old[0], &new[0]), (Row::Day(a), Row::Day(b)) if a == b), "the date stays the first row");
+        assert_eq!(hold(&old, &new, &replaced, at(0, 5.)).map(|o| (o.item_ix, o.offset_in_item)), Some((place(&new, "m20"), px(0.))), "from the date to its first message");
+        assert_eq!(hold(&old, &new, &replaced, at(1, 7.)).map(|o| (o.item_ix, o.offset_in_item)), Some((place(&new, "m20"), px(7.))), "in the middle of a message that is drawn anew");
+        assert!(hold(&old, &new, &replaced, at(4, 0.)).is_none(), "the list keeps these itself");
+        let newer = build(&all[20..29], None, "me", &[], Place::Chat);
+        assert!(hold(&newer, &old, &difference(&newer, &old).unwrap().0, at(0, 0.)).is_none(), "a new message at the end moves nothing");
     }
 
     #[test]

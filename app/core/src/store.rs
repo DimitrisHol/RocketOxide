@@ -1027,7 +1027,10 @@ mod tests {
         for path in [path, d.join("crash/chat.sqlite")] {
             assert!(is_readable(&path));
             assert_eq!(protect(&path, &vault), None);
+            // As an older version left it: encrypted, and without what is said about a chat.
+            Store::open(&path, &vault).unwrap().db.execute_batch("ALTER TABLE room DROP COLUMN topic; ALTER TABLE room DROP COLUMN announcement; ALTER TABLE room DROP COLUMN roles").unwrap();
             let s = Store::open(&path, &vault).unwrap();
+            assert_eq!((s.rooms().unwrap().len(), s.room("r").unwrap().unwrap().topic.as_str()), (1, ""));
             assert_eq!((s.latest("r", 9).unwrap(), s.search("xylo", 9).unwrap().len()), (vec![m.clone()], 1));
             assert_eq!((s.drafts().unwrap().len(), s.outbox("r").unwrap()[0].body.as_str()), (1, "unsent"));
             assert_eq!(s.db.query_row("PRAGMA cipher_provider", [], |r| r.get::<_, String>(0)).unwrap(), "cng", "Windows does the work");

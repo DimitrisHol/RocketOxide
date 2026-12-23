@@ -19,7 +19,8 @@ pub enum Row {
     Day(SharedString),
     /// Messages in between are not stored yet.
     Gap,
-    Notice { id: SharedString, text: SharedString, time: SharedString },
+    /// Something that happened, such as someone joining. The text goes on after the name of who did it.
+    Notice { id: SharedString, user: SharedString, who: SharedString, text: SharedString, time: SharedString },
     /// An answer in a thread, as one line in the chat it belongs to.
     Reply { id: SharedString, thread: SharedString, sender: SharedString, text: SharedString, time: SharedString },
     Message { id: SharedString, sender: SharedString, time: SharedString, content: Rc<Content>, first: bool, mine: bool, sending: Sending, user: SharedString },
@@ -98,7 +99,10 @@ pub fn build(messages: &[Message], coverage: Option<Coverage>, me: &str, outbox:
         }
         let (id, time) = (SharedString::from(m.id.clone()), SharedString::from(clock(m.ts)));
         rows.push(match m.notice() {
-            Some(text) => Row::Notice { id, text: text.into(), time },
+            Some(text) => {
+                let (who, text) = text.strip_prefix(&m.sender).map_or(("", text.as_str()), |rest| (&m.sender, rest));
+                Row::Notice { id, time, user: m.username.clone().into(), who: who.to_owned().into(), text: text.to_owned().into() }
+            }
             None if place == Place::Chat && m.thread.is_some() => Row::Reply {
                 id, time, thread: m.thread.clone().unwrap_or_default().into(), sender: m.sender.clone().into(), text: content::one_line(m).into(),
             },
@@ -156,8 +160,13 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
         Row::Day(d) => h_flex().px_5().pt_4().pb_1().gap_3().text_xs().font_semibold().text_color(muted)
             .child(div().flex_1().h(px(1.)).bg(t.border)).child(d.clone()).child(div().flex_1().h(px(1.)).bg(t.border)).into_any_element(),
         Row::Gap => div().px_5().py_2().text_xs().text_color(muted).child("Some messages here are not stored on this PC yet.").into_any_element(),
-        Row::Notice { text, time, .. } => h_flex().px_5().py_0p5().gap_2().text_xs().text_color(muted)
-            .child(div().w(unit(36.)).flex_none().text_right().child(time.clone())).child(div().italic().child(text.clone())).into_any_element(),
+        Row::Notice { id, user, who, text, time } => {
+            let name = HighlightStyle { color: Some(t.foreground), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+            h_flex().id(id.clone()).px_5().py_1().gap_3().items_start().text_sm().text_color(muted)
+                .child(div().w(unit(36.)).flex_none().flex().justify_end().children((!who.is_empty()).then(|| avatars::person(user, who, 20., cx))))
+                .child(div().min_w_0().child(StyledText::new(format!("{who}{text}")).with_highlights([(0..who.len(), name)])))
+                .child(div().flex_none().text_xs().line_height(unit(20.)).child(time.clone())).test_support().into_any_element()
+        }
         Row::Reply { id, thread, sender, text, time } => {
             let (act, thread) = (tools.act.clone(), thread.clone());
             h_flex().id(id.clone()).test_support().px_5().py_0p5().gap_3().cursor_pointer().when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))

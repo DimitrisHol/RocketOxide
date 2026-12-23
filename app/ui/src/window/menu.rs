@@ -24,7 +24,7 @@ type Do = fn(&mut ChatWindow, String, &mut Window, &mut Context<ChatWindow>);
 
 impl ChatWindow {
     pub(super) fn show_menu(&mut self, at: Point<Pixels>, items: Vec<PopupMenuItem>, window: &mut Window, cx: &mut Context<Self>) {
-        self.unsure = None;
+        (self.unsure, self.menu_chat) = (None, None);
         let this = cx.weak_entity();
         // Once the click is over, because it can move the keyboard too.
         window.defer(cx, move |window, cx| {
@@ -90,6 +90,7 @@ impl ChatWindow {
             items.insert(3, self.item("Topic and announcement", icon("megaphone"), rid, |this, rid, window, cx| this.describe_chat(&rid, window, cx), cx));
         }
         self.show_menu(at, items, window, cx);
+        self.menu_chat = Some(rid.to_owned());
         if group && self.rights.is_none() {
             self.need_rights();
             self.unsure = Some((Subject::Chat(rid.to_owned()), at));

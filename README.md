@@ -2,33 +2,6 @@
 
 A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in SQLite on your PC, so opening a stored chat and searching don't wait for the server.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmark-dark.svg">
-  <img alt="RocketOxide next to the official client: starts in 210 ms instead of 2.3 s, opens a chat in 13 ms instead of 433 ms, and needs 80 MB of memory instead of 795 MB" src="docs/benchmark-light.svg">
-</picture>
-
-<details>
-<summary>The numbers, and how they were measured</summary>
-
-| | RocketOxide | Official client (web) |
-|---|---|---|
-| Start, until a chat made in the meantime is in the list | 210 ms | 2.3 s |
-| Open a chat for the first time since the start | 13 ms | 433 ms |
-| Open a chat again | 9.9 ms | 156 ms |
-| Find a chat, after the last letter | 9.4 ms | 185 ms |
-| Processor time for one typed letter | 3.1 ms | 7.3 ms |
-| Processor use while scrolling, of one core | 23% | 51% |
-| Processor use with a chat open and nothing to do | about 1% | under 1% |
-| Memory | 80 MB | 795 MB |
-
-Measured on 23 December 2026 on one Windows 10 PC, against the local test server (Rocket.Chat 8.5.5) with a round trip of 135 ms added. Both had the same user and chats, a window of 1300 × 820, and the same steps. Each number is the median of 3 to 6 tries.
-
-- **The official side is its web client, in Microsoft Edge with an empty profile and no window on screen.** The official desktop app shows that same client in a window of its own, but it can't be started beside the one in daily use. Its own start and memory are not in these numbers. In daily use on a real server the same day, the desktop app (4.17.3) had 1,496 MB of memory after 9 hours, and RocketOxide 143 MB after 2 hours.
-- **Most of the gain is storage, not Rust.** RocketOxide keeps messages on the PC, so a stored chat opens without asking the server. The official client asks each time it starts, which takes at least one round trip. On a server closer by, the difference is smaller.
-- It is our own benchmark. To repeat it: `testserver/bench.js`.
-
-</details>
-
 **Status:** usable every day: reading, searching, writing, pictures and files, threads, reactions, unread marks, forwarding, previews of links, pop-ups and two chats side by side.
 
 | Folder | What it is |
@@ -36,7 +9,6 @@ Measured on 23 December 2026 on one Windows 10 PC, against the local test server
 | `app/core` | Storage, search, the limits on requests, and the live connection |
 | `app/ui` | The window |
 | `testserver` | A local Rocket.Chat 8.5.5 with made-up data, and the test scripts |
-| `docs` | The chart above |
 
 See [PLAN.md](PLAN.md) for the design and the server safety rules.
 
@@ -114,7 +86,7 @@ docker compose up -d
 | `engine-test.js` | Tests the engine, normally and with each kind of trouble |
 | `window-test.js` | Clicks and types through the real window |
 | `long-run.js` | Leaves the window open for hours and writes down memory use and lost messages |
-| `bench.js`, `bench-chart.js` | Measures the app next to the official client, and draws the chart above |
+| `bench.js`, `bench-chart.js` | Measures the app next to the official client, and draws a chart. Being replaced: some of its numbers are not fair |
 | `cost.js` | Measures what typing, scrolling, the mouse and opening chats cost in processor time |
 | `stale.js`, `photo.py` | Checks that nothing on screen stays old, since only what changed is drawn again |
 | `window.js` | Used by `window-test.js` to drive the window |

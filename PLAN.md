@@ -160,7 +160,7 @@ The real window, with 42,065 stored messages and the test server behind the same
 | Open a stored chat (91 times) | 3.6 ms | 5.6 ms |
 | Update the search results after a letter (18 letters) | 3.4 ms | 5.7 ms |
 
-This is the app's own work, from the key press until the picture is ready to be shown. The wait for the screen's next refresh comes on top: up to 17 ms on a 60 Hz screen. The tests ran over Remote Desktop, which refreshed only every 62 ms, so the time on a normal screen still has to be measured. The target is under 50 ms in total.
+This is the app's own work, from the key press until the picture is ready to be shown. The wait for the screen's next refresh comes on top: up to 17 ms on a 60 Hz screen. That wait still has to be measured. The target is under 50 ms in total.
 
 A sent message is confirmed about 310 ms after pressing Enter, with the delay added. It is on screen before that.
 
@@ -173,7 +173,7 @@ Processor time for small things, before and after the window was drawn in parts 
 | One step of the mouse wheel over the chat list | 8.2 ms | 2.5 ms |
 | Opening a chat | 9.1 ms | 7.8 ms |
 
-After a start, the chat list is up to date 205 ms after the app is opened, instead of 940 ms before (test server, with the delay). A comparison with the official client is in the README.
+After a start, the chat list is up to date 205 ms after the app is opened, instead of 940 ms before (test server, with the delay).
 
 A newer drawing engine (`gpui-fast` 0.1.24) was tried and dropped: it crashed while scrolling through messages.
 

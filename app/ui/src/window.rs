@@ -13,6 +13,7 @@ use crate::rows::{self, Act, OnAct, Place, Row};
 use crate::settings::Settings;
 use crate::taskbar;
 use crate::themes;
+use crate::titlebar;
 use crate::zoom::{self, unit};
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
@@ -111,8 +112,8 @@ const STATUSES: [(Status, &str); 4] = [(Status::Online, "Online"), (Status::Away
 pub struct Problem(pub SharedString);
 
 impl Render for Problem {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().flex().items_center().justify_center().child(self.0.clone())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        titlebar::framed(div().size_full().flex().items_center().justify_center().child(self.0.clone()), window, cx)
     }
 }
 
@@ -1057,6 +1058,14 @@ impl ChatWindow {
 
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.draw_page(window, cx);
+        titlebar::framed(page, window, cx)
+    }
+}
+
+impl ChatWindow {
+    /// Everything under the title bar.
+    fn draw_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let drawing = Instant::now();
         if self.session.is_none() {
             return self.draw_login(cx);

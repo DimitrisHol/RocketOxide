@@ -549,8 +549,11 @@ const looks = async () => {
   const casey = await login('casey.ashford'), stamp = Date.now(), name = 'looks-' + stamp, long = 'looks-a-channel-with-a-very-long-name-' + stamp, rids = []; for (const n of [name, long]) { rids.push((await call(casey, 'channels.create', { name: n, members: [env.TESTER_USERNAME] })).channel._id); await call(casey, 'chat.postMessage', { roomId: rids.at(-1), text: n === long ? `@${env.TESTER_USERNAME} are you there?` : 'Hello' }); }
   const w = open(exe, { data, size: '1100x760' }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), until = async (f, ms = 8000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await f()) return true; await sleep(100); } return false; };
   const box = async what => (await w.do('find ' + what)).elements?.[0]?.bounds, kept = () => fs.readFileSync(path.join(data, 'settings.txt'), 'utf8');
+  // The bar is there in every state, with its buttons in the corner, their usual size at any size of text.
+  const bar = async (what, wide) => { const [all, close, max, min] = [await box('id:window-bar'), await box('id:close'), await box('id:maximise'), await box('id:minimise')]; check(`bar: ${what}`, all?.y === 0 && all.height === 32 && all.width === wide && close.x + close.width === wide && max.x + 46 === close.x && min.x + 46 === max.x && close.width === 46, JSON.stringify([all, close])); };
   try {
-    await sleep(1000); await w.login('http://127.0.0.1:3260'); await w.until('id:chat-' + long, 15_000); await until(() => w.has('id:chat-' + name));
+    await sleep(1000); await bar('on the login page', 1100); await shot('looks-login'); await w.login('http://127.0.0.1:3260'); await w.until('id:chat-' + long, 15_000); await until(() => w.has('id:chat-' + name));
+    await bar('with the chats', 1100);
     const row = () => box('id:chat-' + long), before = await row(), more = 'label:"More options for ' + long + '"';
     await shot('looks-list'); await w.do('move id:chat-' + long, 'wait 200'); await shot('looks-more'); const after = await row(), button = await box(more);
     check('more: the button is at the end of the line under the mouse', button && button.x + button.width <= after.x + after.width && button.x > after.x + after.width - 50 && button.y >= after.y && button.y + button.height <= after.y + after.height, JSON.stringify(button));
@@ -558,6 +561,11 @@ const looks = async () => {
     await w.do('click ' + more, 'wait 300'); await shot('looks-menu'); check('more: a click opens the menu of the chat', await w.has('role:MenuItem')); check('more: and does not open the chat', await w.has('id:home') && !(await w.has('label:Message')));
     await w.do('key escape', 'wait 200'); check('more: Esc closes the menu', !(await w.has('role:MenuItem')));
     await w.do('appearance dark', 'resize 640 400', 'move id:chat-' + name, 'wait 300'); await shot('looks-more-small-dark'); await w.do('click label:"More options for ' + name + '"', 'wait 300'); await shot('looks-menu-small-dark'); await w.do('key escape', 'appearance light', 'resize 1100 760', 'wait 200');
+    await w.do('click id:settings', 'wait 300'); await bar('over the settings', 1100); await shot('looks-bar-settings'); await w.do('click id:window-bar', 'wait 200'); check('bar: a press on it leaves the settings open', await w.has('id:settings-page')); await w.do('key escape', 'wait 200');
+    await w.do('resize 640 400', 'wait 300', 'key ctrl-shift-p', 'wait 300'); await shot('looks-actions-small'); await w.do('key escape', 'key ctrl-t', 'wait 300'); await shot('looks-themes-small'); await w.do('key escape', 'key ctrl-k', 'wait 300'); await shot('looks-search-small'); await w.do('key escape', 'wait 200');
+    for (let i = 0; i < 6; i++) await w.do('key ctrl-+', 'wait 60'); await w.do('resize 640 400', 'wait 400'); await bar('in the smallest window with the biggest text', 640); await shot('looks-bar-small-big');
+    await w.do('key ctrl-shift-p', 'wait 300'); await shot('looks-actions-small-big'); await w.do('key escape', 'key ctrl-t', 'wait 300'); await shot('looks-themes-small-big'); await w.do('key escape', 'key ctrl-k', 'wait 300'); await shot('looks-search-small-big'); await w.do('key escape', 'key ctrl-0', 'resize 1100 760', 'wait 300');
+    await w.do('click id:chat-' + name, 'wait 400'); await shot('looks-chat'); await w.do('appearance dark', 'wait 300'); await shot('looks-chat-dark'); await w.do('appearance light', 'wait 200');
     check('looks: server never said "too many"', !p.log.some(e => e.status === 429));
   } catch (e) { check('looks: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('looks-failed').catch(() => {}); } finally { await w.close(); p.close?.(); for (const roomId of rids) await call(casey, 'channels.delete', { roomId }); }
 };

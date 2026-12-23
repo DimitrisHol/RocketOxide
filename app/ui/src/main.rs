@@ -13,6 +13,7 @@ mod rows;
 mod settings;
 mod taskbar;
 mod themes;
+mod titlebar;
 mod window;
 mod words;
 mod zoom;
@@ -68,7 +69,8 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.), px(400.))),
-            titlebar: Some(TitlebarOptions { title: Some("RocketOxide".into()), ..Default::default() }),
+            // The app draws the bar itself. The title is for the taskbar and Alt+Tab.
+            titlebar: Some(TitlebarOptions { title: Some("RocketOxide".into()), appears_transparent: true, ..Default::default() }),
             focus: !driven(),
             ..Default::default()
         };

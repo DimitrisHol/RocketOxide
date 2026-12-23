@@ -82,7 +82,8 @@ impl ChatWindow {
         let themes = self.themes.clone();
         div().absolute().inset_0().occlude().flex().items_center().justify_center().p_4().bg(hsla(0., 0., 0., 0.45)).child(
             v_flex().id("settings-page").max_h_full().overflow_y_scroll().p_5().gap_3().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(border).rounded_lg().shadow_lg()
-                .on_mouse_down_out(cx.listener(|this, _, window, cx| if this.close_settings(cx) { this.focus_chat(window, cx); cx.notify(); }))
+                // Not for a press on the title bar: minimising or moving the window leaves the page as it is.
+                .on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, window, cx| if e.position.y > px(titlebar::HIGH) && this.close_settings(cx) { this.focus_chat(window, cx); cx.notify(); }))
                 .child(h_flex().justify_between().child(div().font_semibold().child("Settings"))
                     .child(Button::new("close-settings").ghost().xsmall().icon(IconName::Close).accessibility_label("Close the settings").on_click(cx.listener(|this, _, window, cx| this.show_settings(window, cx)))))
                 .child(title("Notifications"))

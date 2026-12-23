@@ -1,6 +1,7 @@
 //! Colour themes: Omarchy's files (MIT, see ../themes), how they become the toolkit's colours, and the list to pick from.
 
 use crate::looks;
+use crate::titlebar;
 use crate::zoom::{self, unit};
 use crate::settings::Settings;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry};
@@ -496,7 +497,7 @@ impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().absolute() };
         let t = cx.theme();
-        let height = (open.shown.len() as f32 * LINE * zoom::scale(window)).min(f32::from(window.viewport_size().height) - 235. * zoom::scale(window)).max(LINE);
+        let height = (open.shown.len() as f32 * LINE * zoom::scale(window)).min(f32::from(window.viewport_size().height) - 235. * zoom::scale(window) - titlebar::HIGH).max(LINE);
         let lines = uniform_list("themes", open.shown.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(i, cx)).collect::<Vec<_>>()))
             .track_scroll(&self.scroll).h(px(height));
         let panel = v_flex().w(unit(320.)).py_2().gap_1().rounded_lg().border_1().border_color(t.input).shadow_lg()

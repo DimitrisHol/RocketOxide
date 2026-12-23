@@ -70,6 +70,8 @@ pub enum Command {
     React { id: String, emoji: String, on: bool },
     /// Looks for people on the server, for names that are not known here. Answered with `Event::People`.
     FindPeople(String),
+    /// Who is in a channel, a group or a team. Answered with `Event::Members`.
+    Members(String),
     /// Opens the direct chat with someone, and starts it if there is none. Answered with `Event::Direct`.
     Direct(String),
     /// Send a failed message once more. It keeps its id, so the server can't store it twice.
@@ -119,6 +121,8 @@ pub enum Event {
     /// Someone else started writing in the open chat, or in the thread of a message there, or stopped.
     Typing { rid: String, thread: Option<String>, who: String, on: bool },
     Notification(Notification),
+    /// Who is in this chat and how they are, and how many there are if that is more. Or why it is not known.
+    Members { rid: String, result: Result<(Vec<(Person, Status)>, usize), String> },
     /// The server's answer to `FindPeople` is stored.
     People,
     /// The id of the chat. It may take a moment longer until the chat is in the list.
@@ -222,6 +226,7 @@ enum Done {
     /// A hidden chat was asked for.
     Shown { rid: String, result: Result<(), Error> },
     Favourite { rid: String, on: bool, result: Result<(), Error> },
+    Members { rid: String, result: Result<(Vec<(Person, Status)>, usize), Error> },
     Nothing,
 }
 
@@ -604,6 +609,10 @@ impl Engine {
                 self.ask(Change::People, Write::People, json!([typed, [], {"users": true, "rooms": false}]));
                 self.people.insert(typed);
             },
+            Command::Members(rid) => if let (Some(room), Some(s)) = (self.store.room(&rid)?.filter(|r| r.kind != RoomKind::Direct), self.session.clone()) {
+                let api = self.api.clone();
+                self.job(async move { let result = api.members(&s, &rid, room.kind == RoomKind::Group).await; Done::Members { rid, result } });
+            }
             Command::Direct(username) => {
                 if let Some(why) = self.cannot_change() {
                     return self.unchanged(&why);
@@ -1116,6 +1125,11 @@ impl Engine {
                 self.store.favourite(&rid, !on)?;
                 self.tell(Event::Rooms);
                 self.unchanged(&format!("Your favourites were not changed. {e}"))?;
+                self.trouble(e)?;
+            }
+            Done::Members { rid, result: Ok(all) } => self.tell(Event::Members { rid, result: Ok(all) }),
+            Done::Members { rid, result: Err(e) } => {
+                self.tell(Event::Members { rid, result: Err(format!("The members could not be loaded. {e}")) });
                 self.trouble(e)?;
             }
             Done::Thread { id, rid, epoch, result } => match result {

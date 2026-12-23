@@ -32,6 +32,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 |---|---|
 | Ctrl+K | Search chats, people and messages, in a box over the window. Before you type, it offers the chats you talked in last. After you open a message, it still has the results |
 | Ctrl+F | Search in the open chat. Up and Down go to newer and older messages |
+| Ctrl+U | Show or hide who is in the open channel, group or team. A click on someone opens the direct chat |
 | Up, Down, Enter | Pick a search result and open it |
 | Esc | Close a search, a thread, a picture or a list, or stop quoting or editing |
 | Alt+Up, Alt+Down | Previous or next chat |

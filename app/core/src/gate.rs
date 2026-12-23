@@ -25,6 +25,9 @@ pub enum Call {
     /// for 10 seconds, and not per network address for a minute like its other calls.
     History,
     Thread,
+    /// Who is in a public chat, or in a private one.
+    ChannelMembers,
+    GroupMembers,
     Message,
     Settings,
     React,
@@ -52,6 +55,8 @@ impl Call {
             Self::SetStatus => "users.setStatus",
             Self::History => "method.call/loadHistory",
             Self::Thread => "chat.getThreadMessages",
+            Self::ChannelMembers => "channels.members",
+            Self::GroupMembers => "groups.members",
             Self::Message => "chat.getMessage",
             Self::Settings => "settings.public",
             Self::React => "chat.react",

@@ -41,6 +41,7 @@ mod drag;
 mod home;
 mod list;
 mod listed;
+mod members;
 mod menu;
 mod panes;
 mod picker;
@@ -53,6 +54,7 @@ mod writing;
 
 pub use list::ToggleList;
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
+pub use members::ShowMembers;
 pub use within::{FindInChat, Newer, Older};
 pub use writing::{Down, Take, Up};
 
@@ -71,6 +73,7 @@ pub fn keys() -> Vec<KeyBinding> {
     ];
     keys.extend(writing::keys());
     keys.extend(within::keys());
+    keys.extend(members::keys());
     keys.extend(panes::keys());
     keys.extend(list::keys());
     keys
@@ -153,6 +156,8 @@ pub struct ChatWindow {
     typing: Vec<typing::Typing>,
     items: Vec<Item>,
     statuses: HashMap<String, Status>,
+    /// By chat, for as long as the window is open.
+    members: HashMap<String, members::Members>,
     progress: (usize, usize),
     list_scroll: UniformListScrollHandle,
 
@@ -274,7 +279,7 @@ impl ChatWindow {
         Self::listen(events, cx);
         let first = panes::Pane::new(window, cx);
         Self {
-            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
+            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
             picker: None, menu: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
@@ -366,6 +371,7 @@ impl ChatWindow {
                 clear_pop_ups(cx);
                 self.take_keyboard(cx);
                 self.statuses.clear();
+                self.members.clear();
             }
             Event::Connecting => self.connection = Connection::Connecting,
             Event::Online => {
@@ -387,6 +393,7 @@ impl ChatWindow {
                 self.open_expected(cx);
             }
             Event::People => self.more_people(cx),
+            Event::Members { rid, result } => self.members_came(rid, result),
             Event::Upload { key, state, .. } => self.upload_changed(key, state),
             Event::Direct(rid) => {
                 self.expected = Some((rid, None));
@@ -784,6 +791,8 @@ impl ChatWindow {
         let p = self.here();
         if self.read_only || p.open.is_none() {
             self.focus.focus(window, cx);
+        } else if p.members.is_some() && !self.beside(window) {
+            self.focus.focus(window, cx); // that covers the chat
         } else if p.thread.is_some() && !self.beside(window) {
             self.focus_thread(window, cx); // it covers the chat
         } else {
@@ -809,7 +818,7 @@ impl ChatWindow {
         if self.deleting.is_none() && self.picker.is_none() && self.stop_editing(window, cx) {
             return;
         }
-        let _ = self.deleting.take().is_some() || self.picker.take().is_some() || self.here_mut().quoting.take().is_some() || self.close_within() || self.close_thread();
+        let _ = self.deleting.take().is_some() || self.picker.take().is_some() || self.here_mut().quoting.take().is_some() || self.close_within() || self.close_thread() || self.close_members();
         self.focus_chat(window, cx);
         cx.notify();
     }
@@ -980,6 +989,7 @@ impl Render for ChatWindow {
             return self.draw_login(cx);
         }
         self.follow_keyboard(window, cx);
+        self.leave_covered(window, cx);
         let older: Vec<usize> = (0..self.panes.len()).filter(|i| self.wants_older(*i, cx)).collect();
         for i in older {
             let this = cx.weak_entity();
@@ -993,6 +1003,7 @@ impl Render for ChatWindow {
         self.listed(root, cx)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| if this.searching { this.end_search(window, cx) } else { this.go_to_search(window, cx) }))
             .on_action(cx.listener(|this, _: &within::FindInChat, window, cx| this.find_in_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &members::ShowMembers, window, cx| this.show_members(window, cx)))
             .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
             .on_action(cx.listener(|this, _: &NextResult, _, cx| this.step_result(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousResult, _, cx| this.step_result(-1, cx)))

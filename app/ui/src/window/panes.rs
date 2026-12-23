@@ -32,6 +32,8 @@ pub(super) struct Pane {
     pub(super) error: Option<SharedString>,
 
     pub(super) thread: Option<thread::Thread>,
+    /// The list of members is open, scrolled to here. Never together with a thread.
+    pub(super) members: Option<VirtualListScrollHandle>,
     pub(super) within: Option<within::Within>,
     pub(super) composer: Entity<TextareaState>,
     /// The message the next one will quote.
@@ -71,7 +73,7 @@ impl Pane {
         Self {
             open: None, messages: vec![], rows: Rc::default(), marked: None, scroller: cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom)),
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None,
-            thread: None, within: None, composer, quoting: None, editing: None, names: None, reveal: None, seen: Rc::default(), reading: None, held: None, _typed: typed,
+            thread: None, members: None, within: None, composer, quoting: None, editing: None, names: None, reveal: None, seen: Rc::default(), reading: None, held: None, _typed: typed,
         }
     }
 
@@ -231,6 +233,16 @@ impl ChatWindow {
         self.narrow = self.is_split() && !self.fits(self.panes.len(), window);
     }
 
+    /// The window became too narrow for the chat beside its thread or its members, and the keys would go to a box that is
+    /// not on screen, where not even Esc works.
+    pub(super) fn leave_covered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let p = self.here();
+        let boxes = [Some(p.composer.focus_handle(cx)), p.within.as_ref().map(|w| w.input.focus_handle(cx))];
+        if (p.thread.is_some() || p.members.is_some()) && !self.beside(window) && boxes.iter().flatten().any(|b| b.is_focused(window)) {
+            self.focus_chat(window, cx);
+        }
+    }
+
     /// Whether there is room for so many sides.
     pub(super) fn fits(&self, sides: usize, window: &Window) -> bool {
         f32::from(window.viewport_size().width) >= self.list_width(window) + sides as f32 * NARROWEST * zoom::scale(window)
@@ -253,7 +265,7 @@ impl ChatWindow {
 
     /// A chat is open, and what is typed goes nowhere.
     fn nobody_types(&self, window: &Window) -> bool {
-        self.focus.is_focused(window) && self.here().open.is_some() && !self.read_only && self.viewing.is_none() && self.deleting.is_none() && self.picker.is_none()
+        (self.here().members.is_none() || self.beside(window)) && self.focus.is_focused(window) && self.here().open.is_some() && !self.read_only && self.viewing.is_none() && self.deleting.is_none() && self.picker.is_none()
     }
 
     /// Letters typed while some text is selected belong to the message.
@@ -286,7 +298,7 @@ impl ChatWindow {
             }
         } else {
             let p = &mut self.panes[i];
-            (p.open, p.thread, p.within, p.quoting, p.editing, p.names) = (None, None, None, None, None, None);
+            (p.open, p.thread, p.members, p.within, p.quoting, p.editing, p.names) = (None, None, None, None, None, None, None);
             (p.held, p.reading, p.loading, p.error) = (None, None, None, None);
             self.home_at = None;
             p.messages.clear();
@@ -337,7 +349,7 @@ impl ChatWindow {
         });
         p.held = None;
         if p.open.as_ref() != Some(&rid) {
-            (p.quoting, p.editing, p.names, p.thread, p.within) = (None, None, None, None, None);
+            (p.quoting, p.editing, p.names, p.thread, p.members, p.within) = (None, None, None, None, None, None);
             p.open = Some(rid.clone());
             self.expected = None;
             self.save_drafts();
@@ -491,12 +503,13 @@ impl ChatWindow {
     pub(super) fn draw_panes(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (border, beside) = (cx.theme().border, self.beside(window));
         (0..self.panes.len()).filter(|i| self.on_screen(*i)).map(|i| {
-            let thread = self.panes[i].thread.as_ref();
+            let p = &self.panes[i];
+            let (thread, members) = (p.thread.as_ref(), p.members.as_ref().and_then(|m| self.draw_members(i, m, window, cx)));
             // The name keeps what is in one side apart from the same things in the other.
             let side = h_flex().id(("pane", i)).flex_1().h_full().min_w_0().items_start().when(i > 0 && !self.narrow, |d| d.border_l_1().border_color(border))
                 .capture_any_mouse_down(cx.listener(move |this, _, window, cx| this.go_to_pane(i, window, cx)))
-                .when(thread.is_none() || beside, |d| d.child(div().flex_1().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Chat, cx)).child(self.draw_chat(i, cx))))
-                .children(thread.map(|t| self.draw_thread(i, t, window, cx)));
+                .when(thread.is_none() && members.is_none() || beside, |d| d.child(div().flex_1().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Chat, cx)).child(self.draw_chat(i, cx))))
+                .children(thread.map(|t| self.draw_thread(i, t, window, cx))).children(members);
             self.landing_place(i, side, cx).test_support().into_any_element()
         }).collect()
     }
@@ -540,6 +553,10 @@ impl ChatWindow {
                     let (rid, on) = (room.rid.clone(), !room.favourite);
                     cx.listener(move |this, _, _, _| this.engine.send(Command::Favourite { rid: rid.clone(), on }))
                 })))
+                .when(room.kind != RoomKind::Direct, |d| d.child(Button::new("members").ghost().small().icon(icon("users")).tooltip("Who is in this chat (Ctrl+U)").on_click(cx.listener(move |this, _, window, cx| {
+                    this.go_to_pane(i, window, cx);
+                    this.show_members(window, cx);
+                }))))
                 .child(Button::new("find").ghost().small().icon(IconName::Search).tooltip("Search in this chat (Ctrl+F)").on_click(cx.listener(|this, _, window, cx| this.find_in_chat(window, cx))))
                 .when(!self.is_split() || self.narrow, |d| d.child(Button::new("split").ghost().small().icon(icon("columns-2"))
                     .tooltip(if self.narrow { "Show the other chat. The window is too narrow for both (Alt+Left, Alt+Right)" } else { "Open another chat beside this one (Ctrl+\\)" })

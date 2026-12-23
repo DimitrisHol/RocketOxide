@@ -57,6 +57,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 23. **A home page** while no chat is open, with favourites, unread and recent chats, each chat once. The arrow keys and Enter work there, and typing starts a search.
 24. **A right click on a message** quotes it as other clients do, puts its text in the message box as a `> "quote"`, or adds a reaction. Reactions have a + beside them for another one.
 25. **Text size** with Ctrl and + or -, in ten steps, and Ctrl+0 for normal. The rest of the window grows with it, and it stays that way.
+26. **Who is in a channel, group or team,** with Ctrl+U or the button above the messages: a list on the right, whoever is online first, with photo and status. A click opens the direct chat. The server is asked when the list opens, at most once a minute per chat, for up to 300 people.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.
 

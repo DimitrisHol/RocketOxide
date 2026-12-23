@@ -1,7 +1,7 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
-use crate::window::{self, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, RightPane, Split, Take, Timing, ToggleList, Up};
+use crate::window::{self, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, RightPane, Split, Take, Timing, ToggleList, Up};
 use crate::zoom::{self, Bigger, NormalSize, Smaller, unit};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -85,6 +85,7 @@ fn table() -> Vec<Entry> {
         entry("Chats", "Add this chat to the favourites, or remove it", FavouriteChat).also("star favorite pin").writes(),
         entry("Chats", "Hide this chat", HideChat).also("remove close").writes(),
         entry("Chats", "Search in this chat", FindInChat).also("find messages"),
+        entry("Chats", "Show or hide who is in this chat", ShowMembers).also("members people users list group channel team"),
         entry("Chats", "Previous search result", PreviousResult).at("in search").does(FocusSearch),
         entry("Chats", "Next search result", NextResult).at("in search").does(FocusSearch),
         entry("Two chats", "Open another chat beside this one", Split).also("split screen side vertical second"),
@@ -443,7 +444,7 @@ mod tests {
         }
         assert_eq!(found("shift+enter", false), ["Open the search result beside this chat", "New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
-        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Minimise the window", "Show the shortcuts", "Bigger text", "Smaller text", "Normal text size", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
+        let all_ctrl = ["Search chats and messages", "Search in this chat", "Show or hide who is in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Minimise the window", "Show the shortcuts", "Bigger text", "Smaller text", "Normal text size", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
         assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);

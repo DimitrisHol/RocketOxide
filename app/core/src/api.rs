@@ -15,6 +15,9 @@ const ALLOWED_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
 /// The one real server this run may talk to. Only [`allow_trial`] sets it, and nothing changes it afterwards.
 static TRIAL: OnceLock<Url> = OnceLock::new();
 pub const PAGE: usize = 100;
+/// Members in one answer, which is the most the server gives, and how many answers are asked for at most.
+const MEMBERS: usize = 100;
+const MEMBER_PAGES: usize = 3;
 const AVATAR_TIME: Duration = Duration::from_secs(30);
 /// A file may take any time to leave, but not this long without a byte moving.
 const UPLOAD_SILENCE: Duration = Duration::from_secs(30);
@@ -471,6 +474,23 @@ impl Api {
             all.extend(Message::parse(&r["message"]));
         }
         Ok((all, complete))
+    }
+
+    /// Who is in a chat, up to a few hundred, and how many there are. The newer call that also knows the owners is not
+    /// used, because it can make the server write to its database.
+    pub async fn members(&self, s: &Session, rid: &str, private: bool) -> Result<(Vec<(Person, Status)>, usize), Error> {
+        let (call, mut all, mut asked) = (if private { Call::GroupMembers } else { Call::ChannelMembers }, vec![], 0);
+        loop {
+            let query = [("roomId", rid.to_owned()), ("count", MEMBERS.to_string()), ("offset", asked.to_string())];
+            let r = self.send(&s.server, Some(s), call, Who::User, &query, None, || ()).await?;
+            let page = r["members"].as_array().map_or(&[][..], |p| p.as_slice());
+            all.extend(page.iter().filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str().unwrap_or_default())))));
+            asked += page.len();
+            let total = r["total"].as_u64().map_or(asked, |n| n as usize);
+            if page.is_empty() || asked >= total || asked >= MEMBERS * MEMBER_PAGES {
+                return Ok((all, total));
+            }
+        }
     }
 
     pub async fn rules(&self, s: &Session) -> Result<Rules, Error> {

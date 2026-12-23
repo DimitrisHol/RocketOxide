@@ -27,6 +27,7 @@ fn main() {
                 Event::Rooms => json!({"e": "rooms"}),
                 Event::Messages(rid) => json!({"e": "messages", "rid": rid}),
                 Event::Notification(n) => json!({"e": "notification", "rid": n.rid, "title": n.title, "text": n.text}),
+                Event::Members { rid, result } => json!({ "e": "members", "rid": rid, "names": result.as_ref().ok().map(|(all, _)| all.iter().map(|(p, _)| p.username.clone()).collect::<Vec<_>>()), "error": result.err() }),
                 Event::People => json!({"e": "people"}),
                 Event::Direct(rid) => json!({"e": "direct", "rid": rid}),
                 Event::Typing { rid, thread, who, on } => json!({"e": "typing", "rid": rid, "thread": thread, "who": who, "on": on}),
@@ -122,6 +123,7 @@ fn main() {
             }
             "find-people" => engine.send(Command::FindPeople(rest.into())),
             "people" => say(json!({"e": "known", "list": store.people(rest, 8).unwrap().iter().map(|p| &p.username).collect::<Vec<_>>()})),
+            "members" => engine.send(Command::Members(rest.into())),
             "direct" => engine.send(Command::Direct(rest.into())),
             // In the first of them.
             "thread" => {

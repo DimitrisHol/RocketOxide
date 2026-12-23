@@ -58,7 +58,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 24. **A right click on a message** quotes it as other clients do, puts its text in the message box as a `> "quote"`, or adds a reaction. Reactions have a + beside them for another one.
 25. **Text size** with Ctrl and + or -, in ten steps, and Ctrl+0 for normal. The rest of the window grows with it, and it stays that way.
 
-**After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
+**After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of what is stored (below).
 
 ## How it works
 
@@ -94,8 +94,31 @@ Limits to know about:
 - Local search finds only what has been stored. Older messages will need the "search on server" button.
 - Message search ignores accents and capitals in any alphabet. It matches words from their beginning, so "rinter" does not find "printer". A single letter is ignored until a second one is typed. Chat names match from the first letter, anywhere in the name.
 - The database holds only chats you can already open. Tested on 8.5.5: a normal user gets nothing from other people's direct messages or from private groups they are not in, live or by asking.
-- It is not encrypted in version 1. Encryption when saving comes later.
+- What is stored is not encrypted yet. The plan is under "Encryption".
 - The server also sends messages from public channels you never joined. The app has to ignore those.
+
+## Encryption
+
+Not built yet. This covers what the app keeps on the PC. The connection is already encrypted (HTTPS).
+
+- **What it is for:** a copied data folder, a backup or a stolen disk shows nothing. It does not help against a program that runs under your own Windows account, because that can ask Windows for the key just as the app does.
+- **Database:** SQLCipher, which encrypts the whole file, so also the search index, drafts and unsent messages. Windows' own cryptography does the work (AES-256), through about 100 lines of our own, so OpenSSL is neither built nor shipped.
+- **Key:** random, made on the first start and kept in the Windows Credential Manager beside the login. There is no extra password. If the key is lost, the app starts empty and downloads again; only drafts and unsent messages are gone.
+- **Moving over:** on the first start the app writes an encrypted copy, compares it with the original, and only then deletes the original. If anything fails, it keeps using the original.
+- **Pictures and profile photos:** encrypted one by one with a second key, and decrypted in memory to be shown.
+- **Not covered:** files you save to Downloads, the text of pop-ups that Windows keeps itself, and `requests.log` and `settings.txt`, which hold no messages.
+
+Tried with a copy of the 42,221 test messages (22 MB), typical times:
+
+| | Now | Encrypted |
+|---|---|---|
+| Moving over, once | | 0.5 s |
+| Opening the database, with the chat list | 1.2 ms | 2.1 ms |
+| Reading a chat for the first time | 0.09 ms | 0.23 ms |
+| Reading it again | 0.09 ms | 0.09 ms |
+| Searching all messages | 0.43 ms | 0.39 ms |
+
+Steps, each its own commit: 1. the database with its key and the move, 2. pictures and photos, 3. a check that no readable text is left in the data folder.
 
 ## Measured
 

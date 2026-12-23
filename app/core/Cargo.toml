@@ -6,8 +6,8 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# Lets the window test serve pictures for link previews from this PC.
-driver = []
+# Lets the window test serve pictures for link previews from this PC, and the benchmark use https with a certificate of its own.
+driver = ["dep:native-tls"]
 
 [dependencies]
 # SQLCipher in place of SQLite. The encrypting itself is done by Windows, see `src/cng.rs` and `../.cargo/config.toml`.
@@ -16,6 +16,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # Windows' own TLS, so certificates installed in Windows keep working and there is less to build.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "gzip", "multipart", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util"] }
+native-tls = { version = "0.2", optional = true }
 tokio-tungstenite = { version = "0.30", features = ["native-tls", "url"] }
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }

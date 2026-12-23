@@ -90,6 +90,15 @@ pub async fn run(session: Session, gate: Arc<Gate>, mut asks: UnboundedReceiver<
     }
 }
 
+/// None is Windows' own list of whom to trust. Only a test build can add the benchmark's server.
+fn trusting() -> Option<tokio_tungstenite::Connector> {
+    #[cfg(feature = "driver")]
+    if let Some(root) = crate::api::test_root().and_then(|pem| native_tls::Certificate::from_pem(&pem).ok()) {
+        return native_tls::TlsConnector::builder().add_root_certificate(root).build().ok().map(tokio_tungstenite::Connector::NativeTls);
+    }
+    None
+}
+
 async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>, open: &mut Vec<String>, out: &UnboundedSender<Live>) -> End {
     let Ok(mut url) = check_server(&s.server) else { return End::LoggedOut };
     let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -98,7 +107,7 @@ async fn connection(s: &Session, gate: &Gate, asks: &mut UnboundedReceiver<Ask>,
     }
     url.set_path("/websocket");
     let started = Instant::now();
-    let Ok(Ok((socket, _))) = timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(url.as_str())).await else { return End::Lost };
+    let Ok(Ok((socket, _))) = timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, false, trusting())).await else { return End::Lost };
     gate.note("live", "connected", started.elapsed(), 0);
     let (mut tx, mut rx) = socket.split();
     macro_rules! send {

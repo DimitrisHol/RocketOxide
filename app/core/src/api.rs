@@ -203,6 +203,21 @@ pub struct Lists {
     pub cursor: i64,
 }
 
+/// In a test build, the certificate of the benchmark's own server on this PC, named in RO_TEST_ROOT.
+#[cfg(feature = "driver")]
+pub fn test_root() -> Option<Vec<u8>> {
+    std::fs::read(std::env::var_os("RO_TEST_ROOT")?).ok()
+}
+
+/// A normal build trusts what Windows trusts, and nothing else.
+fn trusting(client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(feature = "driver")]
+    if let Some(root) = test_root().and_then(|pem| reqwest::Certificate::from_pem(&pem).ok()) {
+        return client.tls_certs_merge([root]);
+    }
+    client
+}
+
 #[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
@@ -215,7 +230,7 @@ pub struct Api {
 
 impl Api {
     pub fn new(gate: Arc<Gate>) -> Self {
-        let client = || reqwest::Client::builder()
+        let client = || trusting(reqwest::Client::builder())
             .user_agent(concat!("RocketOxide/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none()) // never follow the server to another address
             .no_proxy()

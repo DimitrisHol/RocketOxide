@@ -6366,6 +6366,7 @@ dependencies = [
  "futures-util",
  "imagesize",
  "keyring",
+ "native-tls",
  "psl",
  "rand 0.9.5",
  "reqwest 0.13.5",

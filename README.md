@@ -22,7 +22,7 @@ cargo build --release -p rocketoxide
 target/release/rocketoxide.exe
 ```
 
-The database, fetched pictures, profile photos and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
+The database, fetched pictures, profile photos and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The database, pictures and photos are encrypted, with a key that Windows locks to your account on this PC: a copied folder shows nothing, but programs that run under your account could still get at them. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
 
 With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder, the app sends nothing and marks nothing as read.
 
@@ -99,7 +99,7 @@ cargo test --workspace
 Engine, against the test server. Names at the end run only those parts, such as `writing readonly avatars`:
 
 ```
-cargo build --release -p rocketoxide-core --example engine
+cargo build --release -p rocketoxide-core --example engine --example peek
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
@@ -107,11 +107,12 @@ Window, against the test server. It also needs `delay-proxy.js` running. Its par
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>
+cargo build --release -p rocketoxide-core --example peek
 cargo build --release -p rocketoxide --features driver
 node ../testserver/window-test.js target/release/rocketoxide.exe <data folder> <screenshot folder>
 ```
 
-Build again without `--features driver` before normal use. Wait a minute between window tests, because of the server's limit.
+What the app stores is encrypted, so the tests look into it with the `peek` example. Build again without `--features driver` before normal use. Wait a minute between window tests, because of the server's limit.
 
 ## Licence
 

@@ -6,7 +6,9 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
+# SQLCipher in place of SQLite. The encrypting itself is done by Windows, see `src/cng.rs` and `../.cargo/config.toml`.
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 # Windows' own TLS, so certificates installed in Windows keep working and there is less to build.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "gzip", "multipart", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util"] }

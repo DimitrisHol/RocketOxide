@@ -1,14 +1,15 @@
 //! Profile photos: who is asked for when, and how the answers are kept on this PC.
 //!
-//! One file for each person or room: a line with the server's etag, then the photo. With nothing after that line
+//! One sealed file for each person or room: a line with the server's etag, then the photo. With nothing after that line
 //! the file says "no photo", so the question is not asked again for a while.
 
 use crate::api::{Api, Miss, Session};
 use crate::files;
+use crate::vault::Vault;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead as _, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -48,7 +49,7 @@ pub enum Avatar {
 
 impl Avatar {
     /// Nothing for names no photo can belong to, such as the list of names of a chat between several people.
-    pub(crate) fn name(&self) -> Option<&str> {
+    pub fn name(&self) -> Option<&str> {
         let (Self::Person(name) | Self::Room(name)) = self;
         let fine = (1..=LONGEST).contains(&name.len()) && !matches!(name.as_str(), "." | "..") && !name.contains([',', ' ', '/', '\\']);
         fine.then_some(name)
@@ -59,19 +60,33 @@ pub fn folder(data: &Path) -> PathBuf {
     data.join("avatars")
 }
 
-/// In hexadecimal, so that no name can lead elsewhere, be one of Windows' devices, or differ only in capitals.
-pub fn file(data: &Path, who: &Avatar) -> Option<PathBuf> {
+/// Under a name that doesn't tell whose it is, and that can't lead elsewhere.
+fn file(vault: &Vault, who: &Avatar) -> Option<PathBuf> {
     let letter = match who { Avatar::Person(_) => 'u', Avatar::Room(_) => 'r' };
     let hex: String = who.name()?.bytes().map(|b| format!("{b:02x}")).collect();
-    Some(folder(data).join(format!("{letter}{hex}")))
+    Some(folder(vault.folder()).join(vault.hidden_name(&format!("{letter}{hex}")).ok()?))
+}
+
+/// Seals photos of an older version, which had the letter and the hexadecimal letters as their file name.
+pub(crate) fn adopt(vault: &Vault) {
+    vault.adopt(&folder(vault.folder()), Vault::hidden_name);
+}
+
+fn open(vault: &Vault, path: &Path) -> Option<(String, Vec<u8>)> {
+    let mut all = vault.read(path, BYTES + 4 * ETAG + 1)?;
+    let photo = all.split_off(all.iter().position(|b| *b == b'\n')? + 1);
+    all.pop();
+    Some((String::from_utf8(all).ok()?, photo))
 }
 
 /// The stored photo, if there is one. For reading off the window's thread.
-pub fn read(data: &Path, who: &Avatar) -> Option<Vec<u8>> {
-    let mut all = Vec::new();
-    fs::File::open(file(data, who)?).ok()?.take((BYTES + ETAG + 2) as u64).read_to_end(&mut all).ok()?;
-    let photo = all.split_off(all.iter().position(|b| *b == b'\n')? + 1);
-    (!photo.is_empty()).then_some(photo)
+pub fn read(vault: &Vault, who: &Avatar) -> Option<Vec<u8>> {
+    answer(vault, who).filter(|p| !p.is_empty())
+}
+
+/// The same, but empty for someone who is known to have no photo.
+pub fn answer(vault: &Vault, who: &Avatar) -> Option<Vec<u8>> {
+    open(vault, &file(vault, who)?).map(|(_, photo)| photo)
 }
 
 /// The room's etag in one entry of the server's room list, or that it has no photo. Direct chats show the person's.
@@ -91,25 +106,14 @@ struct Stored {
     at: SystemTime,
 }
 
-fn stored(path: &Path) -> Option<Stored> {
-    let file = fs::File::open(path).ok()?;
-    let (at, length) = file.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len())))?;
-    let mut line = Vec::new();
-    io::BufReader::new(file.take(4 * ETAG as u64 + 1)).read_until(b'\n', &mut line).ok()?;
-    let photo = length > line.len() as u64;
-    let etag = String::from_utf8(line).ok()?.strip_suffix('\n')?.to_owned();
-    Some(Stored { etag, photo, at })
+fn stored(vault: &Vault, path: &Path) -> Option<Stored> {
+    let at = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let (etag, photo) = open(vault, path)?;
+    Some(Stored { etag, photo: !photo.is_empty(), at })
 }
 
-/// Under another name first, so a half-written photo is never read.
-fn store(path: &Path, etag: &str, photo: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(path.parent().expect("inside the folder"))?;
-    let part = path.with_extension("part");
-    let done = fs::write(&part, [etag.as_bytes(), b"\n", photo].concat()).and_then(|()| fs::rename(&part, path));
-    if done.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    done
+fn store(vault: &Vault, path: &Path, etag: &str, photo: &[u8]) -> io::Result<()> {
+    vault.write(path, [etag.as_bytes(), b"\n", photo].concat())
 }
 
 #[derive(Debug, PartialEq)]
@@ -163,9 +167,8 @@ fn judge(drawing: bool, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, (&'static str
 }
 
 /// What the engine knows about photos. It asks for those on screen only, one at a time.
-#[derive(Default)]
 pub(crate) struct Photos {
-    data: PathBuf,
+    vault: Vault,
     /// Those on screen, most important first.
     wanted: Vec<Avatar>,
     told: HashMap<Avatar, Told>,
@@ -178,8 +181,8 @@ pub(crate) struct Photos {
 }
 
 impl Photos {
-    pub fn new(data: PathBuf) -> Self {
-        Self { data, ..Self::default() }
+    pub fn new(vault: Vault) -> Self {
+        Self { vault, wanted: vec![], told: HashMap::new(), files: HashMap::new(), failed: HashMap::new(), ready: false }
     }
 
     pub fn want(&mut self, list: Vec<Avatar>) {
@@ -206,8 +209,8 @@ impl Photos {
 
     /// Logged out: nothing of the other account stays, on the disk or here.
     pub fn forget(&mut self) {
-        clear(&self.data);
-        *self = Self::new(std::mem::take(&mut self.data));
+        clear(self.vault.folder());
+        *self = Self::new(self.vault.clone());
     }
 
     /// Who to ask the server about now. `changed` gets those whose stored photo went without a question.
@@ -217,8 +220,8 @@ impl Photos {
             if self.failed.contains_key(who) || matches!(who, Avatar::Person(_)) && !self.ready {
                 continue;
             }
-            let Some(path) = file(&self.data, who) else { continue };
-            let held = self.files.entry(who.clone()).or_insert_with(|| stored(&path));
+            let Some(path) = file(&self.vault, who) else { continue };
+            let held = self.files.entry(who.clone()).or_insert_with(|| stored(&self.vault, &path));
             match step(self.told.get(who), held.as_ref(), now) {
                 Step::Nothing => {}
                 Step::Ask => return Some(who.clone()),
@@ -227,7 +230,7 @@ impl Photos {
                         changed.push(who.clone());
                     }
                     // If it can't be written, a stored photo must not stay either.
-                    if store(&path, "", b"").is_err() {
+                    if store(&self.vault, &path, "", b"").is_err() {
                         let _ = fs::remove_file(&path);
                     }
                     *held = Some(Stored { etag: String::new(), photo: false, at: now });
@@ -239,7 +242,7 @@ impl Photos {
 
     /// Keeps the answer. True when what should be shown is different now.
     pub fn arrived(&mut self, who: &Avatar, result: Result<Option<Vec<u8>>, Miss>) -> bool {
-        let Some(path) = file(&self.data, who) else { return false };
+        let Some(path) = file(&self.vault, who) else { return false };
         let photo = match result {
             Ok(p) => p,
             Err(why) => {
@@ -250,7 +253,7 @@ impl Photos {
         let had = self.files.get(who).is_some_and(|s| s.as_ref().is_some_and(|s| s.photo));
         let etag = match self.told.get(who) { Some(Told::Etag(e)) => e.clone(), _ => String::new() };
         let has = photo.is_some();
-        if let Err(e) = store(&path, &etag, &photo.unwrap_or_default()) {
+        if let Err(e) = store(&self.vault, &path, &etag, &photo.unwrap_or_default()) {
             self.failed.insert(who.clone(), Miss::Refused(e.to_string()));
             return false;
         }
@@ -271,10 +274,8 @@ mod tests {
         Avatar::Person(name.into())
     }
 
-    fn data(what: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("rocketoxide-avatars-{what}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        d
+    fn vault(what: &str) -> Vault {
+        Vault::open(&crate::vault::test_folder(&format!("avatars-{what}"))).unwrap()
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
@@ -295,17 +296,30 @@ mod tests {
 
     #[test]
     fn no_name_leads_outside_the_folder() {
-        let d = Path::new("data");
+        let v = vault("names");
         for name in ["..\\..\\x", "../x", "a/b", "..", ".", "", "a, b", &"x".repeat(LONGEST + 1)] {
-            assert_eq!(file(d, &person(name)), None, "{name:?}");
+            assert_eq!(file(&v, &person(name)), None, "{name:?}");
         }
         for name in ["CON", "a:b", "x.", "%2e%2e", "Μαρία"] {
-            let path = file(d, &person(name)).unwrap();
-            assert_eq!(path.parent(), Some(folder(d).as_path()));
-            assert!(path.file_name().unwrap().to_str().unwrap().bytes().all(|b| b == b'u' || b.is_ascii_hexdigit()), "{path:?}");
+            let path = file(&v, &person(name)).unwrap();
+            assert_eq!(path.parent(), Some(folder(v.folder()).as_path()));
+            assert!(path.file_name().unwrap().to_str().unwrap().bytes().all(|b| b.is_ascii_hexdigit()), "{path:?}");
         }
-        assert_ne!(file(d, &person("Bo")), file(d, &person("bo")));
-        assert_ne!(file(d, &person("bo")), file(d, &Avatar::Room("bo".into())));
+        assert_ne!(file(&v, &person("Bo")), file(&v, &person("bo")));
+        assert_ne!(file(&v, &person("bo")), file(&v, &Avatar::Room("bo".into())));
+        let _ = fs::remove_dir_all(v.folder());
+    }
+
+    #[test]
+    fn a_photo_of_an_older_version_is_found_under_its_new_name() {
+        let v = vault("older");
+        fs::create_dir(folder(v.folder())).unwrap();
+        fs::write(folder(v.folder()).join("u626f"), [b"etag\n".as_slice(), &png(1, 1)].concat()).unwrap();
+        adopt(&v);
+        assert_eq!(read(&v, &person("bo")), Some(png(1, 1)));
+        assert_eq!(stored(&v, &file(&v, &person("bo")).unwrap()).unwrap().etag, "etag");
+        assert_eq!(fs::read_dir(folder(v.folder())).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(v.folder());
     }
 
     #[test]
@@ -333,18 +347,18 @@ mod tests {
 
     #[test]
     fn a_photo_is_asked_for_once_and_a_failure_not_again() {
-        let d = data("once");
-        let (mut p, mut changed) = (Photos::new(d.clone()), vec![]);
+        let v = vault("once");
+        let (mut p, mut changed) = (Photos::new(v.clone()), vec![]);
         let (ann, bo, cy) = (person("ann"), person("bo"), person("cy"));
         p.want(vec![ann.clone(), bo.clone(), cy.clone()]);
         assert_eq!(p.next(&mut changed), None, "not before the list of who is online");
         p.ready = true;
         assert_eq!(p.next(&mut changed), Some(ann.clone()));
         assert!(p.arrived(&ann, Ok(Some(png(10, 10)))));
-        assert_eq!(read(&d, &ann), Some(png(10, 10)));
+        assert_eq!(read(&v, &ann), Some(png(10, 10)));
         assert_eq!(p.next(&mut changed), Some(bo.clone()));
         assert!(!p.arrived(&bo, Ok(None)), "there were initials before, and there still are");
-        assert_eq!(read(&d, &bo), None);
+        assert_eq!(read(&v, &bo), None);
         assert!(!p.arrived(&cy, Err(Miss::Later("no".into()))));
         assert_eq!(p.next(&mut changed), None);
         p.disconnect();
@@ -358,17 +372,17 @@ mod tests {
         assert_eq!(p.next(&mut changed), Some(cy.clone()), "another photo now");
 
         // The next start knows from the files.
-        let mut again = Photos::new(d.clone());
+        let mut again = Photos::new(v.clone());
         again.ready = true;
         again.want(vec![ann.clone(), bo.clone()]);
         assert_eq!(again.next(&mut changed), None);
         again.learn(ann.clone(), Told::No);
         assert_eq!((again.next(&mut changed), changed.as_slice()), (None, [ann.clone()].as_slice()), "removed, without a question");
-        assert_eq!(read(&d, &ann), None);
+        assert_eq!(read(&v, &ann), None);
         again.learn(bo.clone(), Told::Etag("new".into()));
         assert_eq!(again.next(&mut changed), Some(bo.clone()));
         again.forget();
-        assert!(!folder(&d).exists());
-        let _ = fs::remove_dir_all(&d);
+        assert!(!folder(v.folder()).exists());
+        let _ = fs::remove_dir_all(v.folder());
     }
 }

@@ -4,9 +4,11 @@
 //! row numbers. That lets search stop after the first page instead of sorting every match.
 
 use crate::model::{Extra, Message, Person, RoomInfo, RoomKind, Subscription};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use crate::vault::Vault;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub type Result<T> = rusqlite::Result<T>;
@@ -113,8 +115,14 @@ fn message(r: &Row) -> Result<Message> {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::prepare(Connection::open(path)?)
+    /// Encrypted, except while `protect` could not do its work.
+    pub fn open(path: &Path, vault: &Vault) -> Result<Self> {
+        Self::prepare(connect(path, (!is_readable(path)).then_some(vault))?)
+    }
+
+    /// Without encryption, as older versions stored it. For tests.
+    pub fn open_readable(path: &Path) -> Result<Self> {
+        Self::prepare(connect(path, None)?)
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -547,6 +555,105 @@ fn fts_query(typed: &str) -> Option<String> {
     Some(q)
 }
 
+// ---- encryption
+
+fn connect(path: &Path, vault: Option<&Vault>) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    if let Some(v) = vault {
+        db.pragma_update(None, "key", v.database_key())?;
+    }
+    Ok(db)
+}
+
+/// An encrypted file, a new one and an empty one don't begin like this.
+fn is_readable(path: &Path) -> bool {
+    let mut start = [0; 16];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut start)).is_ok() && start == *b"SQLite format 3\0"
+}
+
+/// Call it once at the start, before the database is opened. Encrypts one that an older version left readable, and
+/// puts one aside that the key doesn't fit. Returns what the user should know.
+pub(crate) fn protect(path: &Path, vault: &Vault) -> Option<String> {
+    if is_readable(path) {
+        return encrypt(path, vault).err().map(|e| format!("Your stored messages are not encrypted yet, because that failed: {e}. The next start tries again."));
+    }
+    let tried = connect(path, Some(vault)).and_then(|db| db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())));
+    if tried.is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::NotADatabase)) {
+        for end in ["-wal", "-shm", ""] {
+            let _ = std::fs::rename(beside(path, end), beside(&path.with_file_name("chat-unreadable.sqlite"), end));
+        }
+        return Some("Windows has lost the key to the stored messages, so the app starts without them.".into());
+    }
+    None
+}
+
+/// SQLite's other files are named after the database.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
+/// The original goes only once an encrypted copy has been compared with it.
+fn encrypt(path: &Path, vault: &Vault) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let new = path.with_file_name("chat-new.sqlite");
+    let clear = || for end in ["-journal", "-wal", "-shm", ""] { let _ = std::fs::remove_file(beside(&new, end)); };
+    clear();
+    let copied = copy_encrypted(path, &new, vault).and_then(|()| Ok(std::fs::rename(&new, path)?));
+    if copied.is_err() {
+        clear();
+    }
+    copied
+}
+
+fn copy_encrypted(path: &Path, new: &Path, vault: &Vault) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let old = connect(path, None)?;
+    // Brings everything into the one file, and leaves no other that would be taken for part of the new one.
+    let mode: String = old.pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))?;
+    if mode != "delete" || beside(path, "-wal").exists() {
+        return Err("another program is using them".into());
+    }
+    let version: i64 = old.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    old.execute("ATTACH ? AS new KEY ?", params![new.to_str().ok_or("the folder has an unusual name")?, vault.database_key()])?;
+    old.query_row("SELECT sqlcipher_export('new')", [], |_| Ok(()))?;
+    old.pragma_update(Some("new"), "user_version", version)?;
+    old.execute_batch("DETACH new")?;
+
+    let copy = connect(new, Some(vault))?;
+    let tables = |db: &Connection| db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage > 0 ORDER BY name")?.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>>>();
+    let all = tables(&old)?;
+    let mut same = tables(&copy)? == all && copy.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == version;
+    for table in all {
+        same = same && same_rows(&old, &copy, &table)?;
+    }
+    if same { Ok(()) } else { Err("the copy was not the same".into()) }
+}
+
+fn same_rows(a: &Connection, b: &Connection, table: &str) -> Result<bool> {
+    let query = format!("SELECT * FROM \"{table}\"");
+    let (mut a, mut b) = (a.prepare(&query)?, b.prepare(&query)?);
+    let columns = a.column_count();
+    let (mut a, mut b) = (a.query([])?, b.query([])?);
+    loop {
+        match (a.next()?, b.next()?) {
+            (None, None) => return Ok(true),
+            (Some(x), Some(y)) => for i in 0..columns {
+                if x.get_ref(i)? != y.get_ref(i)? {
+                    return Ok(false);
+                }
+            },
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// A readable copy, to look into what a test stored.
+pub fn export(path: &Path, vault: &Vault, to: &Path) -> Result<()> {
+    let db = connect(path, (!is_readable(path)).then_some(vault))?;
+    db.execute("ATTACH ? AS readable KEY ''", [to.to_string_lossy()])?;
+    db.query_row("SELECT sqlcipher_export('readable')", [], |_| Ok(()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,5 +948,67 @@ mod tests {
         s.save_subscriptions(&[sub("r")]).unwrap();
         assert!(found(&s, "secret").is_empty());
         assert_eq!(s.meta("uid").unwrap(), None);
+    }
+
+    #[test]
+    fn a_readable_database_is_encrypted_with_everything_in_it() {
+        let d = crate::vault::test_folder("encrypt");
+        let (path, vault) = (d.join("chat.sqlite"), Vault::open(&d).unwrap());
+        assert_eq!(protect(&path, &vault), None, "nothing stored yet");
+        let _ = std::fs::remove_file(&path);
+        let m = msg("a", 5, "the word is xylophone");
+        {
+            let mut old = Store::open_readable(&path).unwrap();
+            old.save_subscriptions(&[sub("r")]).unwrap();
+            old.save_page("r", std::slice::from_ref(&m), None, 50).unwrap();
+            old.set_draft("r", "half a thought").unwrap();
+            old.db.execute("INSERT INTO outbox(id, rid, body, made) VALUES('x', 'r', 'unsent', 7)", []).unwrap();
+            // As after a crash: the last changes are still in the other file.
+            std::fs::create_dir(d.join("crash")).unwrap();
+            for end in ["", "-wal"] { std::fs::copy(beside(&path, end), beside(&d.join("crash/chat.sqlite"), end)).unwrap(); }
+        }
+        for path in [path, d.join("crash/chat.sqlite")] {
+            assert!(is_readable(&path));
+            assert_eq!(protect(&path, &vault), None);
+            let s = Store::open(&path, &vault).unwrap();
+            assert_eq!((s.latest("r", 9).unwrap(), s.search("xylo", 9).unwrap().len()), (vec![m.clone()], 1));
+            assert_eq!((s.drafts().unwrap().len(), s.outbox("r").unwrap()[0].body.as_str()), (1, "unsent"));
+            assert_eq!(s.db.query_row("PRAGMA cipher_provider", [], |r| r.get::<_, String>(0)).unwrap(), "cng", "Windows does the work");
+            drop(s);
+            let folder = path.parent().unwrap();
+            for f in std::fs::read_dir(folder).unwrap().flatten().filter(|f| f.path().is_file()) {
+                let bytes = std::fs::read(f.path()).unwrap();
+                assert!(!bytes.starts_with(b"SQLite") && !["xylophone", "thought", "unsent"].iter().any(|w| bytes.windows(w.len()).any(|b| b == w.as_bytes())), "{:?}", f.path());
+            }
+            assert_eq!(protect(&path, &vault), None, "nothing left to do");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_original_stays_while_it_can_not_be_encrypted() {
+        let d = crate::vault::test_folder("busy");
+        let (path, vault) = (d.join("chat.sqlite"), Vault::open(&d).unwrap());
+        let mut busy = Store::open_readable(&path).unwrap();
+        busy.save_page("r", &[msg("a", 5, "hello")], None, 50).unwrap();
+        assert!(protect(&path, &vault).unwrap().contains("another program") || is_readable(&path));
+        assert!(is_readable(&path) && !d.join("chat-new.sqlite").exists());
+        assert_eq!(Store::open(&path, &vault).unwrap().message_count().unwrap(), 1);
+        drop(busy);
+        assert_eq!((protect(&path, &vault), is_readable(&path)), (None, false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_its_key_a_database_is_put_aside() {
+        let d = crate::vault::test_folder("aside");
+        let path = d.join("chat.sqlite");
+        Store::open(&path, &Vault::open(&d).unwrap()).unwrap().set_meta("a", "b").unwrap();
+        std::fs::remove_file(d.join("key")).unwrap();
+        let vault = Vault::open(&d).unwrap();
+        assert!(protect(&path, &vault).is_some() && d.join("chat-unreadable.sqlite").exists());
+        assert_eq!(Store::open(&path, &vault).unwrap().meta("a").unwrap(), None);
+        assert_eq!(protect(&path, &vault), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

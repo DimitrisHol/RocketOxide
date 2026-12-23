@@ -1,21 +1,27 @@
 //! Which pictures are on this PC, which ones the chat needs, and how downloads are going.
 
+use crate::icons::STORED;
 use gpui_kit::*;
 use rocketoxide_core::files::{Progress, Wanted, file_id, picture_file};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub enum Look {
-    Here(Arc<Path>),
+    /// Ready for `img`.
+    Here(Resource),
     Coming,
     Failed(SharedString),
+}
+
+fn stored(id: &str) -> Resource {
+    Resource::Embedded(format!("{STORED}{id}").into())
 }
 
 pub struct Files {
     data: PathBuf,
     /// Pictures looked for since the start: stored, or why not.
-    known: HashMap<String, Result<Arc<Path>, SharedString>>,
+    known: HashMap<String, Result<(), SharedString>>,
     /// Pictures in view that are not stored yet, collected while drawing.
     pub wanted: Vec<Wanted>,
     pub downloads: HashMap<String, Progress>,
@@ -30,15 +36,14 @@ impl Files {
     pub fn look(&mut self, path: &str) -> Look {
         let Some(id) = file_id(path) else { return Look::Failed("This picture is kept somewhere the app does not open.".into()) };
         match self.known.get(&id) {
-            Some(Ok(file)) => return Look::Here(file.clone()),
+            Some(Ok(())) => return Look::Here(stored(&id)),
             Some(Err(why)) => return Look::Failed(why.clone()),
             None => {}
         }
-        let file = picture_file(&self.data, &id);
-        if file.is_file() {
-            let file: Arc<Path> = file.into();
-            self.known.insert(id, Ok(file.clone()));
-            return Look::Here(file);
+        if picture_file(&self.data, &id).is_file() {
+            let here = Look::Here(stored(&id));
+            self.known.insert(id, Ok(()));
+            return here;
         }
         let wanted = Wanted { id, path: path.to_owned() };
         if !self.wanted.contains(&wanted) {
@@ -48,8 +53,7 @@ impl Files {
     }
 
     pub fn arrived(&mut self, id: String, error: Option<String>) {
-        let file = picture_file(&self.data, &id);
-        self.known.insert(id, error.map_or_else(|| Ok(file.into()), |e| Err(e.into())));
+        self.known.insert(id, error.map_or(Ok(()), |e| Err(e.into())));
     }
 
     /// Connected again, so whatever failed may work now.

@@ -14,7 +14,7 @@ fn main() {
         v["at"] = json!(started.elapsed().as_millis() as u64);
         println!("{v}");
     };
-    let (engine, mut events) = engine::start(config).expect("engine starts");
+    let (engine, mut events, vault) = engine::start(config).expect("engine starts");
     std::thread::spawn(move || {
         while let Some(e) = events.blocking_recv() {
             say(match e {
@@ -54,7 +54,7 @@ fn main() {
             });
         }
     });
-    let store = Store::open(&database).expect("database opens");
+    let store = Store::open(&database, &vault).expect("database opens");
     let mut shown: Vec<Shown> = vec![];
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();

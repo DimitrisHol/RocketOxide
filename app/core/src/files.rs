@@ -4,6 +4,7 @@
 use crate::api::{Api, Error, Miss, REPORT_EVERY, Session};
 use crate::gate::{Call, Who};
 use crate::model::Message;
+use crate::vault::Vault;
 use futures_util::stream;
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
@@ -113,15 +114,9 @@ pub(crate) async fn fetch_picture(api: &Api, s: &Session, path: &str, on_sent: i
     Ok(bytes)
 }
 
-/// Under another name first, so a half-written picture is never shown.
-pub(crate) fn store_picture(data: &Path, id: &str, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(pictures_folder(data))?;
-    let part = picture_file(data, id).with_extension("part");
-    let done = fs::write(&part, bytes).and_then(|()| fs::rename(&part, picture_file(data, id)));
-    if done.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    done
+/// A stored picture, for reading off the window's thread.
+pub fn read_picture(vault: &Vault, id: &str) -> Option<Vec<u8>> {
+    vault.read(&picture_file(vault.folder(), id), PICTURE_BYTES)
 }
 
 pub(crate) fn clear_pictures(data: &Path) {

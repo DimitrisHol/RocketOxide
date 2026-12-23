@@ -4,3 +4,7 @@ linker = "rust-lld.exe"
 # Leaves processor and memory room for other programs while building.
 [build]
 jobs = 8
+
+# SQLCipher asks this function of ours for its cryptography, instead of a library such as OpenSSL.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=rocketoxide_crypto"

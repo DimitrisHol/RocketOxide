@@ -235,7 +235,7 @@ fn picture(i: usize, f: &File, p: &Picture, tools: &Tools, cx: &App) -> AnyEleme
     // In a narrower chat it shrinks and keeps its shape, which only works inside a row.
     h_flex().w_full().items_start().child(div().id(("picture", i)).test_support().flex_basis(px(w)).flex_shrink_1().min_w_0().aspect_ratio(w / h).rounded_md().overflow_hidden().cursor_pointer()
         .map(|d| match tools.files.borrow_mut().look(&p.path) {
-            Look::Here(file) => d.child(img(file).image_cache(&tools.pictures).object_fit(ObjectFit::Contain).size_full()),
+            Look::Here(file) => d.child(img(ImageSource::Resource(file)).image_cache(&tools.pictures).object_fit(ObjectFit::Contain).size_full()),
             // Too small a box for words gets none.
             Look::Coming => d.bg(t.muted.opacity(0.6)),
             Look::Failed(why) => d.bg(t.muted.opacity(0.6)).flex().items_center().justify_center().p_2().text_xs().text_color(t.muted_foreground).when(w > 150. && h > 40., |d| d.child(why)),

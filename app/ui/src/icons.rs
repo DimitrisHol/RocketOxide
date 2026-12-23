@@ -2,6 +2,8 @@
 
 use gpui_kit::component::Icon;
 use gpui_kit::{AssetSource, SharedString, assets::Assets};
+use rocketoxide_core::files::read_picture;
+use rocketoxide_core::vault::Vault;
 use std::borrow::Cow;
 
 macro_rules! own {
@@ -15,11 +17,17 @@ pub fn icon(name: &str) -> Icon {
     Icon::empty().path(path)
 }
 
-/// The toolkit's icons and ours.
-pub struct Icons;
+/// In front of a stored picture's id, which makes it a name the toolkit asks for here.
+pub const STORED: &str = "stored/";
+
+/// The toolkit's icons and ours, and the stored pictures, which nothing else can read.
+pub struct Icons(pub Option<Vault>);
 
 impl AssetSource for Icons {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(id) = path.strip_prefix(STORED) {
+            return Ok(self.0.as_ref().and_then(|v| read_picture(v, id)).map(Cow::Owned));
+        }
         match OWN.iter().find(|(p, _)| *p == path) {
             Some((_, bytes)) => Ok(Some(Cow::Borrowed(bytes))),
             None => Assets.load(path),

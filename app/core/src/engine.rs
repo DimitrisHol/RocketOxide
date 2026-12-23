@@ -7,7 +7,8 @@ use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage
 use crate::gate::{Call, FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
 use crate::model::{Message, Notification, Person, RoomInfo, RoomKind, Rules, Status};
-use crate::store::{Marks, Outgoing, Room, Store};
+use crate::store::{self, Marks, Outgoing, Room, Store};
+use crate::vault::Vault;
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
@@ -146,7 +147,7 @@ impl Handle {
     }
 }
 
-pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<dyn std::error::Error>> {
+pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault), Box<dyn std::error::Error>> {
     if let Some(t) = &config.trial {
         allow_trial(&t.server)?;
     }
@@ -154,16 +155,32 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
     // Held until the program ends, so there is never a second live connection from this PC.
     let lock = std::fs::File::create(config.data.join("running.lock"))?;
     lock.try_lock().map_err(|_| "RocketOxide is already running.")?;
-    let store = Store::open(&config.database())?;
+    let vault = Vault::open(&config.data)?;
+    let problem = store::protect(&config.database(), &vault);
+    let store = Store::open(&config.database(), &vault)?;
+    // What an older version left readable. The first time there is no other way to see the pictures, so it waits.
+    let (own, started) = (vault.clone(), SystemTime::now());
+    let seal = move || {
+        own.adopt(&files::pictures_folder(own.folder()), |_, name| Ok(name.to_owned()));
+        avatars::adopt(&own);
+    };
+    if vault.is_new() {
+        seal();
+    } else {
+        std::thread::spawn(seal);
+    }
     // On a thread of its own, so a full folder doesn't slow the start down.
-    let (pictures, started) = (files::pictures_folder(&config.data), SystemTime::now());
-    let faces = avatars::folder(&config.data);
+    let (pictures, faces) = (files::pictures_folder(&config.data), avatars::folder(&config.data));
     std::thread::spawn(move || {
         files::tidy(&pictures, files::FOLDER_LIMIT, started);
         files::tidy(&faces, avatars::FOLDER_LIMIT, started);
     });
     let (tx, commands) = unbounded_channel();
     let (events, rx) = unbounded_channel();
+    if let Some(why) = problem {
+        let _ = events.send(Event::Refused(why));
+    }
+    let own = vault.clone();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::thread::Builder::new().name("engine".into()).spawn(move || {
         let _lock = lock;
@@ -173,17 +190,17 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
             syncing: false, cursor: None, open: vec![], current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
-            data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
+            wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
             rules: None, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
-            photos: Photos::new(config.data.clone()), photo: None,
+            photos: Photos::new(own.clone()), photo: None, vault: own,
         };
         let local = tokio::task::LocalSet::new();
         if let Err(e) = local.block_on(&runtime, engine.run(commands)) {
             eprintln!("the database failed: {e}");
         }
     })?;
-    Ok((Handle(tx), rx))
+    Ok((Handle(tx), rx, vault))
 }
 
 enum Done {
@@ -307,7 +324,7 @@ struct Engine {
     marks: VecDeque<Mark>,
     writing: HashMap<u32, (Change, Instant)>,
     written: u32,
-    data: PathBuf,
+    vault: Vault,
     /// The pictures on screen.
     wanted: Vec<Wanted>,
     pictures: Vec<PictureJob>,
@@ -443,7 +460,7 @@ impl Engine {
         }
         if forget {
             self.store.clear()?;
-            files::clear_pictures(&self.data);
+            files::clear_pictures(self.vault.folder());
             self.photos.forget();
             self.tell(Event::Rooms);
         }
@@ -956,7 +973,7 @@ impl Engine {
                 let same = self.store.meta("server")?.as_ref() == Some(&s.server) && self.store.meta("uid")?.as_ref() == Some(&s.uid);
                 if !same {
                     self.store.clear()?; // another account never sees these messages
-                    files::clear_pictures(&self.data);
+                    files::clear_pictures(self.vault.folder());
                     self.photos.forget();
                 }
                 for (k, v) in [("server", &s.server), ("uid", &s.uid), ("username", &s.username)] {
@@ -1023,7 +1040,7 @@ impl Engine {
             }
             Done::Picture { id, epoch, result } => {
                 self.pictures.retain(|p| p.id != id);
-                let result = result.and_then(|bytes| files::store_picture(&self.data, &id, &bytes).map_err(|e| Miss::Later(format!("The picture could not be saved: {e}"))));
+                let result = result.and_then(|bytes| self.vault.write(&picture_file(self.vault.folder(), &id), bytes).map_err(|e| Miss::Later(format!("The picture could not be saved: {e}"))));
                 let error = result.err().map(|miss| {
                     match &miss {
                         Miss::Refused(why) => { self.no_picture.insert(id.clone(), why.clone()); }
@@ -1319,7 +1336,7 @@ impl Engine {
     fn next_pictures(&mut self, s: &Session) {
         while self.pictures.len() < FILES_AT_ONCE {
             let Some(w) = self.wanted.iter().find(|w| !self.no_picture.contains_key(&w.id) && !self.not_now.contains_key(&w.id)
-                && !self.pictures.iter().any(|p| p.id == w.id) && !picture_file(&self.data, &w.id).exists()) else { return };
+                && !self.pictures.iter().any(|p| p.id == w.id) && !picture_file(self.vault.folder(), &w.id).exists()) else { return };
             let (w, api, s, epoch) = (w.clone(), self.api.clone(), s.clone(), self.epoch);
             let sent = Rc::new(Cell::new(false));
             let (mark, id) = (sent.clone(), w.id.clone());

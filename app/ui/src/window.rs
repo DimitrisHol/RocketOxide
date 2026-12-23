@@ -946,7 +946,7 @@ impl ChatWindow {
                 .child(Button::new("save-picture").small().label("Save to Downloads").on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.act(Act::Download(saved.clone()), window, cx) })))
                 .child(div().text_xs().child("Esc closes")))
             .child(div().flex_1().min_h_0().p_4().flex().items_center().justify_center()
-                .children(shown.map(|p| img(p).image_cache(&self.pictures).object_fit(ObjectFit::ScaleDown).size_full())))
+                .children(shown.map(|p| img(ImageSource::Resource(p)).image_cache(&self.pictures).object_fit(ObjectFit::ScaleDown).size_full())))
     }
 
     fn draw_login(&self, cx: &mut Context<Self>) -> AnyElement {

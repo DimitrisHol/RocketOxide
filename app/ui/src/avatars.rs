@@ -13,10 +13,10 @@ use rocketoxide_core::avatars::{self, Avatar, SIDE};
 use rocketoxide_core::engine::{Command, Handle};
 use rocketoxide_core::model::{RoomKind, Status};
 use rocketoxide_core::store::Room;
+use rocketoxide_core::vault::Vault;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ struct Slot {
 
 #[derive(Default)]
 struct Cache {
-    data: PathBuf,
+    vault: Option<Vault>,
     slots: HashMap<Avatar, Slot>,
     frame: u64,
     readings: u64,
@@ -81,15 +81,15 @@ pub struct Photos(RefCell<Cache>);
 impl Global for Photos {}
 
 impl Photos {
-    pub fn new(data: PathBuf) -> Self {
-        Self(RefCell::new(Cache { data, ..Cache::default() }))
+    pub fn new(vault: Vault) -> Self {
+        Self(RefCell::new(Cache { vault: Some(vault), ..Cache::default() }))
     }
 }
 
 /// A square with the photo of `who`, or with `other` while there is none.
 pub fn draw(who: Avatar, side: f32, other: Div, cx: &App) -> AnyElement {
     let photos = &cx.global::<Photos>().0;
-    let possible = avatars::file(&photos.borrow().data, &who).is_some();
+    let possible = who.name().is_some();
     let square = |d: Div| d.size(unit(side)).flex_none().rounded_md().flex().items_center().justify_center();
     match possible.then(|| photos.borrow_mut().look(&who)).flatten() {
         Some(picture) => {
@@ -178,7 +178,7 @@ pub fn watch(engine: Handle) -> impl IntoElement {
 }
 
 fn drawn(engine: Handle, cx: &mut App) {
-    let (data, read, wanted, dropped) = {
+    let (vault, read, wanted, dropped) = {
         let mut c = cx.global::<Photos>().0.borrow_mut();
         let dropped = c.trim();
         c.frame += 1;
@@ -188,7 +188,7 @@ fn drawn(engine: Handle, cx: &mut App) {
             c.slots.get_mut(&who).map(|s| { s.reading = reading; (who, reading) })
         }).collect();
         let wanted = std::mem::take(&mut c.wanted);
-        (c.data.clone(), read, (wanted != c.asked).then_some(wanted), dropped)
+        (c.vault.clone(), read, (wanted != c.asked).then_some(wanted), dropped)
     };
     dropped.into_iter().for_each(|p| cx.drop_image(p, None));
     if let Some(wanted) = wanted {
@@ -204,7 +204,7 @@ fn drawn(engine: Handle, cx: &mut App) {
         cx.spawn(async move |cx| {
             let pictures = cx.background_executor().spawn(async move {
                 read.into_iter().map(|(who, reading)| {
-                    let picture = avatars::read(&data, &who).and_then(|bytes| decode(&bytes));
+                    let picture = vault.as_ref().and_then(|v| avatars::read(v, &who)).and_then(|bytes| decode(&bytes));
                     (who, reading, picture)
                 }).collect::<Vec<_>>()
             }).await;

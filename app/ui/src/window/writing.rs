@@ -24,6 +24,27 @@ pub struct Names {
 const SHOWN: usize = 6;
 /// The server is asked for more people only after a pause in typing.
 const PAUSE: Duration = Duration::from_millis(400);
+/// So many lines show above a message that had to be scrolled to.
+const ABOVE: usize = 4;
+
+/// Text to go on writing, so with the cursor at its end.
+pub(super) fn put(input: &mut TextareaState, text: String, window: &mut Window, cx: &mut Context<TextareaState>) {
+    let end = text.len();
+    input.set_value(text, window, cx);
+    input.set_selected_range(end..end, cx);
+}
+
+/// The user's next message in this direction that has text to change. Coming from none, the last one.
+fn next_own(rows: &[Row], from: Option<&str>, by: isize) -> Option<SharedString> {
+    let own = |r: &Row| match r {
+        // The one that was just sent can't be changed yet, and taking the one before it would surprise.
+        Row::Message { sending: rows::Sending::OnItsWay, .. } => Some(None),
+        Row::Message { id, content, mine: true, sending: rows::Sending::Done, .. } if !content.body.is_empty() => Some(Some(id.clone())),
+        _ => None,
+    };
+    let at = match from { Some(id) => rows.iter().position(|r| r.id().is_some_and(|i| i == id))?, None => rows.len() };
+    if by < 0 { rows[..at].iter().rev().find_map(own) } else { rows[at + 1..].iter().find_map(own) }.flatten()
+}
 
 /// The @ and the letters after it, if the cursor is at the end of such a name.
 fn name_at(text: &str, cursor: usize) -> Option<Range<usize>> {
@@ -68,9 +89,7 @@ impl ChatWindow {
         let body = m.body.clone();
         self.here_mut().editing = Some((m, place));
         input.update(cx, |c, cx| {
-            let end = body.len();
-            c.set_value(body, window, cx);
-            c.set_selected_range(end..end, cx);
+            put(c, body, window, cx);
             c.focus(window, cx);
         });
         cx.notify();
@@ -83,7 +102,7 @@ impl ChatWindow {
         let id = match place { Place::Chat => self.here().open.clone(), Place::Thread => self.here().thread.as_ref().map(|t| t.id.clone()) };
         let text = id.and_then(|id| self.drafts.get(&id).cloned()).unwrap_or_default();
         if let Some(input) = self.text_box(self.at, place) {
-            input.update(cx, |c, cx| c.set_value(text, window, cx));
+            input.update(cx, |c, cx| put(c, text, window, cx));
         }
         cx.notify();
         true
@@ -104,15 +123,63 @@ impl ChatWindow {
         self.stop_editing(window, cx);
     }
 
-    /// The newest message of one's own in this place, for the Up key.
-    pub(super) fn edit_last(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let rows = match place { Place::Chat => &self.here().rows, Place::Thread => match &self.here().thread { Some(t) => &t.rows, None => return false } };
-        let last = rows.iter().rev().find_map(|r| match r { Row::Message { id, mine: true, sending: rows::Sending::Done, .. } => Some(id.clone()), _ => None });
-        let empty = self.text_box(self.at, place).is_some_and(|c| c.read(cx).value().is_empty());
-        match last.filter(|_| empty && self.here().editing.is_none()) {
-            Some(id) => { self.edit(&id, place, window, cx); true }
-            None => false,
+    /// Up and Down move within the text, then to its start or end, and from there to the message before or after.
+    fn up_or_down(&mut self, place: Place, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.text_box(self.at, place) else { return cx.propagate() };
+        let text = input.read(cx);
+        let (cursor, end) = (text.selected_range(), text.value().len());
+        let (edge, start) = if by < 0 { (0, end) } else { (end, 0) };
+        let line = |at: usize| text.range_to_bounds(&(at..at)).map(|b| b.top());
+        if cursor == (edge..edge) {
+            if !self.step_edit(place, by, window, cx) {
+                cx.propagate();
+            }
+        } else if cursor.is_empty() && line(cursor.start) == line(edge) {
+            // On Windows the toolkit would leave it there.
+            input.update(cx, |c, cx| c.set_selected_range(edge..edge, cx));
+        } else {
+            if cursor == (start..start) {
+                // The column it aims for may still be from the text that was here before.
+                input.update(cx, |c, cx| c.set_selected_range(cursor, cx));
+            }
+            cx.propagate();
         }
+    }
+
+    /// Goes from the message being changed to the user's one before or after it. Without one, back takes the newest.
+    pub(super) fn step_edit(&mut self, place: Place, by: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let p = self.here();
+        let (rows, scroller) = match (&p.thread, place) { (_, Place::Chat) => (&p.rows, &p.scroller), (Some(t), _) => (&t.rows, &t.scroller), _ => return false };
+        let now = match &p.editing {
+            Some((m, at)) if *at == place => Some(m),
+            Some(_) => return false,
+            None => None,
+        };
+        if now.is_none() && by > 0 {
+            return false;
+        }
+        let Some(input) = self.text_box(self.at, place) else { return false };
+        if now.is_some_and(|m| input.read(cx).value() != m.body) {
+            self.say("This message has changes. Enter saves them, Esc drops them.".into());
+            cx.notify();
+            return true;
+        }
+        match next_own(rows, now.map(|m| m.id.as_str()), by) {
+            Some(id) => {
+                self.edit(&id, place, window, cx);
+                if by > 0 {
+                    input.update(cx, |c, cx| c.set_selected_range(0..0, cx)); // so that Down goes through it the same way
+                }
+                self.here_mut().reveal = Some((place, ABOVE));
+            }
+            None if by > 0 => {
+                let end = (place == Place::Thread || p.at_latest).then(|| scroller.clone());
+                self.stop_editing(window, cx);
+                end.inspect(|s| s.update(cx, |s, cx| s.scroll_to_end(cx)));
+            }
+            None => return now.is_some(),
+        }
+        true
     }
 
     // ---- @names
@@ -198,8 +265,8 @@ impl ChatWindow {
         let name = match place { Place::Chat => "write-chat", Place::Thread => "write-thread" };
         let typing = match place { Place::Chat => p.open.as_ref().and_then(|rid| self.typing_line(rid, None)), Place::Thread => p.thread.as_ref().and_then(|t| self.typing_line(&t.rid, Some(&t.id))) };
         div().id(name).relative().flex_none().px_5().pt_1().pb_1().key_context("Compose")
-            .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) && !this.edit_last(place, window, cx) { cx.propagate() }))
-            .on_action(cx.listener(|this, _: &Down, _, cx| if !this.step_name(1, cx) { cx.propagate() }))
+            .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) { this.up_or_down(place, -1, window, cx) }))
+            .on_action(cx.listener(move |this, _: &Down, window, cx| if !this.step_name(1, cx) { this.up_or_down(place, 1, window, cx) }))
             .on_action(cx.listener(|this, _: &Take, window, cx| match this.here().names.as_ref().filter(|n| !n.found.is_empty()).map(|n| n.chosen) {
                 Some(i) => this.take_name(i, window, cx),
                 None => cx.propagate(),
@@ -277,6 +344,23 @@ mod tests {
         assert_eq!(found.len(), 3);
         let mut nothing = vec![title("no messages")];
         assert_eq!((put_in(&mut nothing, people(&["ann"]), 0), nothing.len()), (1, 3), "the first person, when nothing was chosen");
+    }
+
+    #[test]
+    fn up_and_down_go_through_ones_own_messages() {
+        use rocketoxide_core::store::Outgoing;
+        let msg = |id: &str, ts: i64, who: &str, body: &str| Message { id: id.into(), rid: "r".into(), ts: 1_700_000_000_000 + ts, username: who.into(), sender: who.into(), body: body.into(), ..Message::default() };
+        let all = [msg("a", 1, "me", "one"), msg("b", 2, "bo", "two"), msg("c", 3, "me", "three"), msg("d", 4, "me", ""), msg("e", 5, "me", "five"), msg("f", 6, "bo", "six")];
+        let go = |rows: &[Row], from, by| next_own(rows, from, by).map(|s| s.to_string());
+        let rows = rows::build(&all, None, "me", &[], Place::Chat);
+        assert_eq!(go(&rows, None, -1).as_deref(), Some("e"), "the last one");
+        assert_eq!(go(&rows, Some("e"), -1).as_deref(), Some("c"), "past the one without text");
+        assert_eq!(go(&rows, Some("c"), -1).as_deref(), Some("a"), "past the other person's");
+        assert_eq!((go(&rows, Some("a"), -1), go(&rows, Some("e"), 1), go(&rows, Some("gone"), -1)), (None, None, None));
+        assert_eq!((go(&rows, Some("a"), 1).as_deref(), go(&rows, Some("c"), 1).as_deref()), (Some("c"), Some("e")));
+        let sent = |error: Option<&str>| [Outgoing { id: "g".into(), rid: "r".into(), body: "seven".into(), made: 1_700_000_000_007, error: error.map(Into::into), thread: None, quote: None }];
+        assert_eq!(go(&rows::build(&all, None, "me", &sent(None), Place::Chat), None, -1), None, "the newest is still on its way");
+        assert_eq!(go(&rows::build(&all, None, "me", &sent(Some("offline")), Place::Chat), None, -1).as_deref(), Some("e"), "that one was never sent");
     }
 
     #[test]

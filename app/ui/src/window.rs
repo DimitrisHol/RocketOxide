@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod list;
 mod listed;
 mod panes;
 mod picker;
@@ -43,6 +44,7 @@ mod typing;
 mod within;
 mod writing;
 
+pub use list::ToggleList;
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use within::{FindInChat, Newer, Older};
 pub use writing::{Down, Take, Up};
@@ -62,6 +64,7 @@ pub fn keys() -> Vec<KeyBinding> {
     keys.extend(writing::keys());
     keys.extend(within::keys());
     keys.extend(panes::keys());
+    keys.extend(list::keys());
     keys
 }
 
@@ -153,6 +156,10 @@ pub struct ChatWindow {
     at: usize,
     /// There is no room for all of them, so only the active one shows.
     narrow: bool,
+    /// The chat list was hidden by the user.
+    list_hidden: bool,
+    /// It shows all the same until a search is over.
+    peek: bool,
     picker: Option<picker::Picker>,
     /// The user is asked whether to really delete it.
     deleting: Option<Message>,
@@ -250,7 +257,7 @@ impl ChatWindow {
         let first = panes::Pane::new(window, cx);
         Self {
             engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
-            list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, search,
+            list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: list::was_hidden(cx), peek: false, search,
             picker: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
@@ -829,9 +836,13 @@ impl ChatWindow {
             self.focus_chat(window, cx);
             return cx.notify();
         }
+        self.end_search(window, cx);
+    }
+
+    fn end_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_serial.fetch_add(1, Ordering::Relaxed);
         self.search.update(cx, |f, cx| f.set_value("", window, cx));
-        self.found = None;
+        (self.found, self.peek) = (None, false);
         self.show_in_list();
         self.focus_chat(window, cx);
         cx.notify();
@@ -979,7 +990,7 @@ impl ChatWindow {
                 .track_scroll(&self.list_scroll),
         };
         let (done, total) = self.progress;
-        v_flex().w(px(panes::LIST)).flex_none().h_full().border_r_1().border_color(border).bg(side)
+        v_flex().id("chat-list").w(px(self.list_width())).flex_none().h_full().border_r_1().border_color(border).bg(side)
             .child(div().key_context("ChatSearch").p_2().child(Input::new(&self.search).id("search").small().cleanable(true).aria_label("Search").prefix(Icon::new(IconName::Search).small().text_color(muted))))
             .children(self.draw_connection(cx))
             .child(list.flex_1().min_h_0().pb_2())
@@ -991,7 +1002,7 @@ impl ChatWindow {
                     .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)))))
     }
 
-    fn draw_connection(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn draw_connection(&self, cx: &mut Context<Self>) -> Option<Div> {
         let t = cx.theme();
         let (text, stopped): (SharedString, bool) = match &self.connection {
             Connection::Online => return None,
@@ -1069,11 +1080,12 @@ impl Render for ChatWindow {
             window.defer(cx, move |_, cx| { this.update(cx, |this, cx| this.load_older(i, cx)).ok(); });
         }
         self.notice_reading(cx);
+        self.look_for_edited();
         self.files.borrow_mut().wanted.clear();
         let t = cx.theme();
         let root = h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus);
         self.listed(root, cx)
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |f, cx| f.focus(window, cx))))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.go_to_search(window, cx)))
             .on_action(cx.listener(|this, _: &within::FindInChat, window, cx| this.find_in_chat(window, cx)))
             .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
             .on_action(cx.listener(|this, _: &NextResult, _, cx| this.step_result(1, cx)))
@@ -1082,20 +1094,23 @@ impl Render for ChatWindow {
             .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
             .on_action(cx.listener(|this, _: &MarkUnread, _, cx| if let Some(rid) = this.here().open.clone() { this.mark_unread(rid, None, cx) }))
             .on_key_down(cx.listener(|this, e, window, cx| this.typed_nowhere(e, window, cx)))
-            .child(self.draw_side(cx))
-            .children(self.draw_panes(window, cx))
+            .children(self.list_shown().then(|| self.draw_side(cx)))
+            .child(v_flex().flex_1().h_full().min_w_0()
+                // Without the list, this is the only place that says so.
+                .children(self.draw_connection(cx).filter(|_| !self.list_shown()).map(|d| div().id("connection").flex_none().pt_2().child(d).test_support()))
+                .child(h_flex().flex_1().w_full().min_h_0().items_start().children(self.draw_panes(window, cx))))
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .child(self.themes.clone())
             .child(self.actions.clone())
             .child(avatars::watch(self.engine.clone()))
-            // By now every picture on screen has been looked for.
+            // By now everything on screen has its place, and every picture there has been looked for.
             .child({
                 let (files, this) = (self.files.clone(), cx.weak_entity());
                 canvas(|_, _, _| (), move |_, _, _, cx| {
                     let wanted = std::mem::take(&mut files.borrow_mut().wanted);
-                    cx.defer(move |cx| { this.update(cx, |this, cx| this.want_pictures(wanted, cx)).ok(); });
+                    cx.defer(move |cx| { this.update(cx, |this, cx| { this.want_pictures(wanted, cx); this.show_edited(cx); }).ok(); });
                 }).absolute().size_0()
             })
             // Painted last, so everything else is done by then.

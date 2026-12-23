@@ -12,12 +12,13 @@ impl ChatWindow {
             }))
             .on_action(cx.listener(|this, _: &EditLast, window, cx| {
                 let place = this.writing_place(window, cx);
-                if !this.edit_last(place, window, cx) {
+                if this.here().editing.is_some() || !this.step_edit(place, -1, window, cx) {
                     this.focus_place(place, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &WriteMessage, window, cx| this.focus_place(this.writing_place(window, cx), window, cx)))
             .on_action(cx.listener(|this, _: &SendFile, window, cx| this.choose_files(this.writing_place(window, cx), window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleList, window, cx| this.toggle_list(window, cx)))
             .on_action(cx.listener(|this, _: &Split, window, cx| this.split(window, cx)))
             .on_action(cx.listener(|this, _: &ClosePane, _, cx| this.close_pane(this.at, cx)))
             .on_action(cx.listener(|this, _: &LeftPane, window, cx| this.step_pane(-1, window, cx)))

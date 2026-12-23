@@ -39,7 +39,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 
 6. **Formatting and pictures.** Text looks as it does in the official client, checked against its own parser with 76,000 messages. Pictures show in the chat, larger with a click, and files go to the Downloads folder.
 7. **Threads, quotes and reactions.** A thread opens beside the chat, or instead of it in a narrow window. The chat shows each answer as one line.
-8. **Editing and deleting** your own messages. Deleting asks first.
+8. **Editing and deleting** your own messages. Deleting asks first. Up at the start of the message box edits the last one, and then the ones before it, as in the official client. A message with unsaved changes is not left that way.
 9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing.
 10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
 11. **Profile photos** of people, channels and private groups, in the chat list, the messages and the suggestions. Without one there are initials, or `#` and `◆`.
@@ -48,6 +48,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 14. **Search in one chat** with Ctrl+F. It looks at the stored messages, and says how far back they go.
 15. **All actions and shortcuts** in one list with Ctrl+Shift+P. It finds them by name or by shortcut. A test fails if a shortcut is missing there.
 16. **Two chats side by side,** each with its own message box, thread and search. The keys go to the side with the line on top. Both count as read while they are in view. Below 900 pixels only that side shows. The code allows for more than two.
+17. **Hiding the chat list** with Ctrl+B. Ctrl+K brings it back until the search is over. While it is hidden, a line above the chat says when the app is offline.
 
 **After that:** commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 

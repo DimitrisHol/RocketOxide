@@ -32,7 +32,7 @@ pub(super) struct Within {
 
 impl ChatWindow {
     pub(super) fn find_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rid) = self.here().open.clone() else { return self.search.update(cx, |f, cx| f.focus(window, cx)) };
+        let Some(rid) = self.here().open.clone() else { return self.go_to_search(window, cx) };
         if self.here().within.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search in this chat"));
             let typed = cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| match e {

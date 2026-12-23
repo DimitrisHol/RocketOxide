@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
@@ -227,7 +227,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
         let gate = Arc::new(Gate::new(Some(config.data.join("requests.log"))));
         let engine = Engine {
             store, api: Api::new(gate.clone()), gate, events, remember: config.remember && config.trial.is_none(), read_only: config.read_only || config.trial.is_some(), trial: config.trial.map(|t| t.time), ends: None, session: None, live: None, connected: false, synced: false,
-            syncing: false, cursor: None, open: vec![], current: HashSet::new(), checked: HashSet::new(),
+            syncing: false, early: false, open: vec![], current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             wanted: Vec::new(), pictures: Vec::new(), web: Web::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
@@ -246,7 +246,8 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
 enum Done {
     Login(Result<Session, Error>),
     Logout(Result<(), Error>),
-    Lists(Result<Lists, Error>, bool),
+    /// `epoch` is empty for the list asked for before the live connection was there.
+    Lists { result: Result<Lists, Error>, whole: bool, epoch: Option<u32> },
     Presence(Result<Vec<(Person, Status, Option<String>)>, Error>),
     Page { rid: String, before: Option<i64>, epoch: u32, result: Result<Vec<Message>, Error> },
     Picture { id: String, epoch: u32, result: Result<Vec<u8>, Miss> },
@@ -358,7 +359,8 @@ struct Engine {
     /// The chat list is up to date on this connection.
     synced: bool,
     syncing: bool,
-    cursor: Option<i64>,
+    /// The first chat list of a login is on its way. It doesn't wait for the live connection.
+    early: bool,
     /// The chats on screen, and since when.
     open: Vec<(Shown, Instant)>,
     /// Chats with nothing missing up to now. The live connection keeps them that way until it drops.
@@ -407,6 +409,18 @@ struct Engine {
 }
 
 const SERVICE: &str = "RocketOxide";
+
+/// How long a stored chat list is only brought up to date, before the whole list is asked for again.
+const LIST_KEPT: i64 = 20 * 3_600_000;
+
+/// Different for every build of the app.
+fn version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let built = std::env::current_exe().and_then(|f| f.metadata()).and_then(|m| m.modified()).ok();
+        built.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(String::new(), |t| t.as_millis().to_string())
+    })
+}
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
@@ -489,7 +503,32 @@ impl Engine {
         self.tell(Event::LoggedIn { username: s.username.clone(), uid: s.uid.clone(), server: s.server.clone() });
         self.tell(Event::Rooms);
         self.tell(Event::Connecting);
+        self.early = true;
+        self.ask_lists(&s, None);
         self.session = Some(s);
+    }
+
+    /// Asks for the chat list: only what changed, if the stored one is good enough for that.
+    fn ask_lists(&self, s: &Session, epoch: Option<u32>) {
+        let (api, s, since) = (self.api.clone(), s.clone(), self.list_end().unwrap_or(None));
+        self.job(async move { Done::Lists { result: api.lists(&s, since).await, whole: since.is_none(), epoch } });
+    }
+
+    /// Where the stored chat list ends. Nothing if all of it has to be asked for: now and then, and whenever another
+    /// version of the app stored it, which may have understood less of a chat.
+    fn list_end(&self) -> rusqlite::Result<Option<i64>> {
+        let number = |k: &str| Ok::<_, rusqlite::Error>(self.store.meta(k)?.and_then(|v| v.parse::<i64>().ok()));
+        let recent = number("list_whole")?.is_some_and(|t| (0..LIST_KEPT).contains(&(now_ms() - t)));
+        let same = self.store.meta("list_version")?.is_some_and(|v| !v.is_empty() && v == version());
+        if recent && same { number("list_end") } else { Ok(None) }
+    }
+
+    fn set_list_end(&mut self, end: i64, whole: bool) -> Stored {
+        if whole {
+            self.store.set_meta("list_whole", &now_ms().to_string())?;
+            self.store.set_meta("list_version", version())?;
+        }
+        self.store.set_meta("list_end", &end.to_string())
     }
 
     /// Ends the session on this PC. The stored messages go only when the user asked to log out.
@@ -511,7 +550,7 @@ impl Engine {
         self.give_up("You were logged out before the server confirmed this.")?;
         self.live = None;
         self.pages.clear();
-        self.cursor = None;
+        self.early = false;
         self.open.clear();
         self.refused.clear();
         self.mine = Status::default();
@@ -1189,31 +1228,40 @@ impl Engine {
                 self.begin(s);
             }
             Done::Login(Err(e)) => self.tell(Event::LoggedOut { code_needed: e == Error::CodeNeeded, reason: Some(e.to_string()) }),
-            Done::Lists(Ok(l), complete) => {
-                self.syncing = false;
-                if !self.connected {
-                    return Ok(());
-                }
+            // From before the connection dropped, so there may be a gap after it.
+            Done::Lists { epoch: Some(epoch), .. } if epoch != self.epoch => {}
+            Done::Lists { result: Ok(l), whole, epoch } => {
+                (self.syncing, self.early) = (false, false);
                 let me = self.session.as_ref().map(|s| s.uid.clone()).unwrap_or_default();
                 self.store.save_subscriptions(&l.subscriptions)?;
                 self.store.save_rooms(&l.rooms, &me)?;
                 for (who, told) in l.avatars {
                     self.photos.learn(who, told);
                 }
-                if complete {
+                if whole {
                     self.store.keep_only(&l.subscriptions.iter().map(|s| s.rid.clone()).collect::<Vec<_>>())?;
-                } else {
-                    self.store.remove_rooms(&l.removed)?;
                 }
-                self.cursor = Some(l.cursor);
+                self.set_list_end(l.cursor, whole)?;
+                // Something happened between that answer and the live connection, so what changed since is asked for once more.
+                let early = epoch.is_none();
+                if early || l.gone && !whole {
+                    if l.gone && !whole {
+                        self.store.set_meta("list_whole", "")?; // only the whole list tells which chats are gone
+                    }
+                    self.tell(Event::Rooms);
+                    return Ok(());
+                }
                 self.synced = true;
                 self.current = self.store.rooms()?.into_iter().filter(|r| r.coverage.is_some_and(|c| c.to >= r.last_ts)).map(|r| r.rid).collect();
                 self.tell(Event::Rooms);
                 self.tell(Event::Online);
             }
-            Done::Lists(Err(e), _) => {
-                self.syncing = false;
-                self.trouble(e)?;
+            Done::Lists { result: Err(e), epoch, .. } => {
+                (self.syncing, self.early) = (false, false);
+                // Without the live connection, the app says that already.
+                if epoch.is_some() || self.connected || e == Error::LoggedOut {
+                    self.trouble(e)?;
+                }
             }
             Done::Presence(Ok(list)) => {
                 for (person, _, etag) in &list {
@@ -1590,10 +1638,9 @@ impl Engine {
         self.next_download(&s);
         self.next_upload(&s);
         if !self.synced {
-            if !self.syncing {
+            if !self.syncing && !self.early {
                 self.syncing = true;
-                let (api, cursor) = (self.api.clone(), self.cursor);
-                self.job(async move { Done::Lists(api.lists(&s, cursor).await, cursor.is_none()) });
+                self.ask_lists(&s, Some(self.epoch));
             }
             return Ok(());
         }

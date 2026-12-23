@@ -189,11 +189,15 @@ fn no_file(e: &reqwest::Error) -> (&'static str, Outcome, &'static str) {
     }
 }
 
+/// Lists are asked for from a minute earlier than needed, which covers writes that were in progress.
+const OVERLAP: i64 = 60_000;
+
 pub struct Lists {
     /// The photo of every channel and group in the list, or that it has none.
     pub(crate) avatars: Vec<(Avatar, Told)>,
     pub subscriptions: Vec<Subscription>,
-    pub removed: Vec<String>,
+    /// Some chats are gone. The server doesn't say which, only the ids of entries the app doesn't keep.
+    pub gone: bool,
     pub rooms: Vec<RoomInfo>,
     /// Pass this back next time to get only what changed.
     pub cursor: i64,
@@ -431,9 +435,9 @@ impl Api {
         let newest = |l: &[Value]| l.iter().filter_map(|v| time(&v["_updatedAt"])).max().unwrap_or(0);
         Ok(Lists {
             avatars: ru.iter().filter_map(crate::avatars::of_room).collect(),
-            removed: list(&subs, "remove").iter().filter_map(|v| v["rid"].as_str().map(str::to_owned)).collect(),
-            // A minute of overlap covers writes that were in progress.
-            cursor: newest(&su).max(newest(&ru)).saturating_sub(60_000).max(cursor.unwrap_or(0)),
+            // What went before the last list was made is not news.
+            gone: cursor.is_some_and(|c| list(&subs, "remove").iter().any(|v| time(&v["_deletedAt"]).is_none_or(|t| t > c + OVERLAP))),
+            cursor: newest(&su).max(newest(&ru)).saturating_sub(OVERLAP).max(cursor.unwrap_or(0)),
             subscriptions: su.iter().filter_map(Subscription::parse).collect(),
             rooms: ru.iter().filter_map(RoomInfo::parse).collect(),
         })

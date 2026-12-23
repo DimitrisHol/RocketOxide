@@ -27,6 +27,8 @@ pub enum Call {
     Settings,
     React,
     Delete,
+    /// Puts a hidden chat back in the list.
+    Show,
     /// A picture or a file. It is not part of the API and has a lane of its own, see `files.rs`.
     File,
     /// The two steps of sending a file: its bytes, then the message that shows it. They share a third lane.
@@ -50,6 +52,7 @@ impl Call {
             Self::Settings => "settings.public",
             Self::React => "chat.react",
             Self::Delete => "chat.delete",
+            Self::Show => "rooms.open",
             Self::File => "file", // only the name in the log: the address is the file's own
             Self::Media => "rooms.media",
             Self::MediaConfirm => "rooms.mediaConfirm",
@@ -57,7 +60,7 @@ impl Call {
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::React | Self::Delete | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::React | Self::Delete | Self::Show | Self::Media | Self::MediaConfirm)
     }
 }
 
@@ -70,6 +73,7 @@ pub enum Write {
     Edit,
     Read,
     Unread,
+    Hide,
     /// Looks for people by name.
     People,
     /// Starts a direct chat, or finds the one there is.
@@ -83,6 +87,7 @@ impl Write {
             Self::Edit => "updateMessage",
             Self::Read => "readMessages",
             Self::Unread => "unreadMessages",
+            Self::Hide => "hideRoom",
             Self::People => "spotlight",
             Self::Direct => "createDirectMessage",
         }

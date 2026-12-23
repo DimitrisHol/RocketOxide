@@ -429,6 +429,10 @@ impl Api {
     pub async fn delete(&self, s: &Session, rid: &str, id: &str) -> Result<(), Error> {
         self.send(&s.server, Some(s), Call::Delete, Who::User, &[], Some(json!({ "roomId": rid, "msgId": id })), || ()).await.map(|_| ())
     }
+
+    pub async fn show(&self, s: &Session, rid: &str) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Show, Who::User, &[], Some(json!({ "roomId": rid })), || ()).await.map(|_| ())
+    }
 }
 
 /// The address of a call, with what names the chat or file after it.

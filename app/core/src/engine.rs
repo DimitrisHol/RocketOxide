@@ -57,6 +57,9 @@ pub enum Command {
     Discard(String),
     Draft { rid: String, body: String },
     Read(String),
+    /// Takes a chat off the list. It comes back when somebody else writes in it, or with `Show`.
+    Hide(String),
+    Show(String),
     /// Mark as unread: from this message on, or only the chat itself.
     Unread { rid: String, from: Option<String> },
     /// The pictures on screen right now, most important first. It replaces the previous list, and what was not
@@ -159,6 +162,8 @@ enum Done {
     Thread { id: String, rid: String, epoch: u32, result: Result<(Vec<Message>, bool), Error> },
     /// A message was changed, or not. `before` is how it was.
     Changed { before: Box<Message>, what: &'static str, result: Result<(), Error> },
+    /// A hidden chat was asked for.
+    Shown { rid: String, result: Result<(), Error> },
     Nothing,
 }
 
@@ -474,7 +479,7 @@ impl Engine {
                 self.tell(Event::Messages(m.rid));
             },
             Command::Thread(id) => self.thread = id,
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Show(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
@@ -535,6 +540,25 @@ impl Engine {
                 self.tell(Event::Messages(m.rid));
             },
             Command::Read(rid) => self.mark(rid, Write::Read, |_| (0, 0, false), |rid| json!([rid, true]))?, // true: with the answers in its threads, which the chat shows too
+            Command::Hide(rid) => {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                self.store.show(&rid, false)?;
+                self.mark(rid, Write::Hide, |(unread, mentions, _)| (unread, mentions, false), |rid| json!([rid]))?;
+            }
+            Command::Show(rid) => if let Some(s) = self.session.clone() {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                self.store.show(&rid, true)?;
+                self.tell(Event::Rooms);
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.show(&s, &rid).await;
+                    Done::Shown { rid, result }
+                });
+            },
             Command::Unread { rid, from } => self.mark(rid, Write::Unread, |(unread, mentions, _)| (unread, mentions, true), |rid| match from {
                 Some(id) => json!([{"_id": id}]),
                 None => json!([null, rid]),
@@ -732,10 +756,15 @@ impl Engine {
             },
             Change::Mark { rid, before, what } => if let Err(why) = result {
                 self.store.mark(&rid, before)?;
-                self.tell(Event::Rooms);
-                if what == Write::Unread {
-                    self.tell(Event::Refused(format!("Not marked as unread. {why}")));
+                match what {
+                    Write::Unread => self.unchanged(&format!("Not marked as unread. {why}"))?,
+                    Write::Hide => {
+                        self.store.show(&rid, true)?;
+                        self.unchanged(&format!("Not hidden. {why}"))?;
+                    }
+                    _ => {}
                 }
+                self.tell(Event::Rooms);
             },
         }
         Ok(())
@@ -890,6 +919,13 @@ impl Engine {
             Done::Changed { result: Ok(()), .. } => {}
             Done::Changed { before, what, result: Err(e) } => {
                 self.change_back(&before, &format!("{what} {e}"))?;
+                self.trouble(e)?;
+            }
+            Done::Shown { result: Ok(()), .. } => {}
+            Done::Shown { rid, result: Err(e) } => {
+                self.store.show(&rid, false)?;
+                self.tell(Event::Rooms);
+                self.unchanged(&format!("The chat is still hidden. {e}"))?;
                 self.trouble(e)?;
             }
             Done::Thread { id, rid, epoch, result } => match result {

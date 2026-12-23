@@ -191,8 +191,22 @@ impl Store {
     }
 
     pub fn rooms(&self) -> Result<Vec<Room>> {
+        self.listed(true)
+    }
+
+    /// The chats the user has hidden.
+    pub fn hidden(&self) -> Result<Vec<Room>> {
+        self.listed(false)
+    }
+
+    fn listed(&self, open: bool) -> Result<Vec<Room>> {
         self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older
-            FROM room WHERE open = 1 ORDER BY last_ts DESC, rid")?.query_map([], room)?.collect()
+            FROM room WHERE open = ? ORDER BY last_ts DESC, rid")?.query_map([open], room)?.collect()
+    }
+
+    /// Hides a chat on this PC, or shows it again.
+    pub fn show(&self, rid: &str, open: bool) -> Result<()> {
+        self.db.execute("UPDATE room SET open = ?2 WHERE rid = ?1", params![rid, open]).map(|_| ())
     }
 
     pub fn room(&self, rid: &str) -> Result<Option<Room>> {
@@ -637,6 +651,17 @@ mod tests {
         s.set_outgoing("y", Some("no answer")).unwrap();
         s.save_page("r", &[msg("x", 50, "x"), msg("y", 60, "y")], None, 100).unwrap();
         assert_eq!(s.outbox("r").unwrap(), []);
+    }
+
+    #[test]
+    fn a_hidden_chat_keeps_its_messages() {
+        let mut s = store();
+        s.save_live(&msg("a", 5, "hello"), true).unwrap();
+        s.show("r", false).unwrap();
+        assert!(s.rooms().unwrap().is_empty());
+        assert_eq!((s.hidden().unwrap()[0].rid.as_str(), found(&s, "hello")), ("r", vec!["a".to_owned()]));
+        s.show("r", true).unwrap();
+        assert_eq!((s.rooms().unwrap().len(), s.hidden().unwrap().len()), (1, 0));
     }
 
     #[test]

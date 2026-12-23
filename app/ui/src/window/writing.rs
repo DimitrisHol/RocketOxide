@@ -164,7 +164,7 @@ impl ChatWindow {
     /// The part of the search results with people the user has no direct chat with yet.
     pub(super) fn strangers(&self, typed: &str) -> Vec<Found> {
         let mut people = self.known(typed, 20);
-        people.retain(|p| !self.rooms.iter().any(|r| r.kind == RoomKind::Direct && r.name == p.username));
+        people.retain(|p| !self.rooms.iter().chain(&self.hidden).any(|r| r.kind == RoomKind::Direct && r.name == p.username));
         people.truncate(5);
         let title = (!people.is_empty()).then(|| Found::Title("Start a new chat".into()));
         title.into_iter().chain(people.into_iter().map(Found::Person)).collect()

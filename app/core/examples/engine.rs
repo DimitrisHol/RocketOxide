@@ -117,6 +117,9 @@ fn main() {
             "discard" => engine.send(Command::Discard(rest.into())),
             "read" => if let Some(rid) = rid() { engine.send(Command::Read(rid)) },
             "unread" => if let Some(rid) = rid() { engine.send(Command::Unread { rid, from: None }) },
+            "hide" => if let Some(rid) = rid() { engine.send(Command::Hide(rid)) },
+            "show" => if let Some(r) = store.hidden().unwrap().into_iter().find(|r| r.name == rest) { engine.send(Command::Show(r.rid)) },
+            "hidden" => say(json!({"e": "hidden", "list": store.hidden().unwrap().iter().map(|r| &r.name).collect::<Vec<_>>()})),
             "unread-from" => {
                 let (name, id) = rest.split_once(' ').unwrap();
                 let rid = store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid;

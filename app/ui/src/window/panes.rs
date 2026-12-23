@@ -79,6 +79,12 @@ impl Pane {
         }
     }
 
+    pub(super) fn mark_again(&mut self) {
+        for rows in std::iter::once(&mut self.rows).chain(self.thread.as_mut().map(|t| &mut t.rows)) {
+            Rc::make_mut(rows).iter_mut().for_each(Row::mark_again);
+        }
+    }
+
     /// A list is open on the right of the chat.
     pub(super) fn has_panel(&self) -> bool {
         self.members.is_some() || self.kept.is_some()
@@ -272,7 +278,7 @@ impl ChatWindow {
 
     /// A chat is open, and what is typed goes nowhere.
     fn nobody_types(&self, window: &Window) -> bool {
-        (!self.here().has_panel() || self.beside(window)) && self.focus.is_focused(window) && self.here().open.is_some() && !self.read_only && self.viewing.is_none() && self.deleting.is_none() && self.page.is_none() && self.about.is_none() && self.leaving_role.is_none() && self.picker.is_none()
+        (!self.here().has_panel() || self.beside(window)) && self.focus.is_focused(window) && self.here().open.is_some() && !self.read_only && self.viewing.is_none() && self.deleting.is_none() && self.page.is_none() && self.about.is_none() && self.alerting.is_none() && self.leaving_role.is_none() && self.picker.is_none()
     }
 
     /// Letters typed while some text is selected belong to the message.

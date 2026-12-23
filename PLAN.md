@@ -58,6 +58,8 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 24. **A right click on a message** quotes it as other clients do, puts its text in the message box as a `> "quote"`, or adds a reaction. Reactions have a + beside them for another one.
 25. **Text size** with Ctrl and + or -, in ten steps, and Ctrl+0 for normal. The rest of the window grows with it, and it stays that way.
 26. **Who is in a channel, group or team,** with Ctrl+U or the button above the messages: a list on the right, whoever is online first, with photo and status. A click opens the direct chat. The server is asked when the list opens, at most once a minute per chat, for up to 300 people.
+27. **Notifications,** kept and decided by the server, so they count on the phone and in the official client too. A right click on a chat mutes it, or opens all of its settings: which messages to be told about on this PC, on the phone and by email, the sound, whether `@all` and `@here` count, and whether the number of unread messages shows. The settings page has the same for all chats. A muted chat has a small bell with a line through it, and stands out only when the user is mentioned.
+28. **Highlighted words,** in the settings page: the user is told when someone writes one, and they are marked in messages. Whole words only, in small or capital letters, by the same rule as the server's.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.
 
@@ -167,6 +169,7 @@ Every request goes through one limiter inside the app:
 | Messages of a chat | At most 8 requests in 10 seconds, of the 10 the server allows each login. Others behind the same address keep their share. |
 | Pinned and starred messages | Asked for only when their list is opened: the newest 50, at most once a minute. After that they follow the live changes. |
 | What the user may do | Two requests per login, and only once it matters: when a menu, the pinned messages or the members are opened. The newer call for members with their roles is not used, because it can write on the server. |
+| Notifications and highlighted words | Read once per login and each time the settings page opens. Every change is one request, with only what was changed. |
 | Pictures and files | A lane of their own, so they never hold up a chat: 2 at a time and at most 20 a minute, of which 18 for pictures |
 | Profile photos | A lane of their own: 1 at a time, at most 60 a minute, always in the background and behind whatever the user waits for. Only for what is on screen, at most 1 MB each. Logging out deletes them. |
 | Sending files | One at a time, in a lane of its own, at most 5 a minute. The size is checked against the server's limit first, and nothing is sent again by itself. |

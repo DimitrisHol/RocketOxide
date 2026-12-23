@@ -16,7 +16,10 @@ const SMALLER: f32 = 0.78;
 
 pub(super) struct Page {
     text: Entity<InputState>,
-    _typing: Subscription,
+    /// The words to be told about, and how they stood there before the user changed them.
+    words: Entity<InputState>,
+    were: SharedString,
+    _typing: [Subscription; 2],
 }
 
 impl ChatWindow {
@@ -27,22 +30,45 @@ impl ChatWindow {
         } else {
             let text = cx.new(|cx| InputState::new(window, cx).placeholder(EXAMPLE));
             text.update(cx, |t, cx| t.focus(window, cx));
-            let _typing = cx.subscribe(&text, |this, _, e: &InputEvent, cx| match e {
+            let typing = cx.subscribe(&text, |this, _, e: &InputEvent, cx| match e {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.try_pop_up(cx),
                 _ => {}
             });
-            self.page = Some(Page { text, _typing });
+            let were = SharedString::from(self.words.join(", "));
+            let words = cx.new(|cx| InputState::new(window, cx).placeholder("Words or phrases, with commas between").default_value(were.clone()));
+            let words_typing = cx.subscribe(&words, |this, words, e: &InputEvent, cx| if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let typed = words.read(cx).value();
+                this.save_words(&typed);
+            });
+            self.page = Some(Page { text, words, were, _typing: [typing, words_typing] });
+            if !self.read_only {
+                self.engine.send(Command::Preferences); // they may have been changed elsewhere
+            }
         }
         cx.notify();
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) -> bool {
-        let open = self.page.take().is_some();
-        if open {
-            self.remove_pop_up(popups::TEST, cx);
+        let Some(page) = self.page.take() else { return false };
+        self.remove_pop_up(popups::TEST, cx);
+        let typed = page.words.read(cx).value();
+        if typed != page.were {
+            self.save_words(&typed);
         }
-        open
+        true
+    }
+
+    /// Other words are known now. Those the user is typing stay.
+    pub(super) fn show_words(&mut self, cx: &mut Context<Self>) {
+        let new = SharedString::from(self.words.join(", "));
+        let Some(page) = self.page.as_mut().filter(|p| p.were != new) else { return };
+        let untouched = page.words.read(cx).value() == page.were;
+        page.were = new.clone();
+        if untouched {
+            let (window, words) = (self.window, page.words.clone());
+            cx.defer(move |cx| { window.update(cx, |_, window, cx| words.update(cx, |w, cx| w.set_value(new, window, cx))).ok(); });
+        }
     }
 
     fn myself(&self) -> (String, String) {
@@ -90,6 +116,12 @@ impl ChatWindow {
                     .child(div().flex_1().min_w_0().child(Input::new(&page.text).small().aria_label("Message to test with")))
                     .child(Button::new("test-pop-up").small().primary().label("Test").on_click(cx.listener(|this, _, _, cx| this.try_pop_up(cx)))))
                 .child(div().w(px((banners::WIDE * SMALLER + 8.) * 2. + 12.)).flex().flex_wrap().gap(px(12.)).children(designs))
+                .child(div().h(px(1.)).flex_none().bg(border))
+                .child(title("What you are told about")).child(self.draw_preferences(cx))
+                .child(v_flex().gap_1()
+                    .child(div().text_sm().child("Highlighted words"))
+                    .child(Input::new(&page.words).small().disabled(self.read_only).aria_label("Highlighted words"))
+                    .child(div().text_xs().text_color(muted).child("You are told when someone writes one of these, and they are marked in messages.")))
                 .child(div().h(px(1.)).flex_none().bg(border))
                 .child(title("Chat list")).child(self.list_switches(cx))
                 .child(div().h(px(1.)).flex_none().bg(border))

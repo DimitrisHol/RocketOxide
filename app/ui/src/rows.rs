@@ -27,6 +27,13 @@ pub enum Row {
 }
 
 impl Row {
+    /// Other words are to be marked in it now.
+    pub fn mark_again(&mut self) {
+        if let Row::Message { content, .. } = self {
+            *content = Rc::new(content.afresh());
+        }
+    }
+
     pub fn id(&self) -> Option<&SharedString> {
         match self {
             Row::Day(_) | Row::Gap => None,

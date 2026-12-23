@@ -12,7 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Styled
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rocketoxide_core::files::Progress;
-use rocketoxide_core::markup::{Block, Marker, Rich, Span, Style, Target, parse};
+use rocketoxide_core::markup::{Block, Marker, Rich, Span, Style, Target, mark, parse};
 use rocketoxide_core::model::{Card, Extra, File, Message, Picture};
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -36,6 +36,11 @@ impl PartialEq for Content {
 }
 
 impl Content {
+    /// The same, to be read again when it is drawn: the words to mark are others now.
+    pub fn afresh(&self) -> Self {
+        Self { body: self.body.clone(), edited: self.edited, extra: self.extra.clone(), quoted: self.quoted.clone(), text: OnceCell::new(), cards: OnceCell::new() }
+    }
+
     /// `author` finds who wrote a quoted message.
     pub fn new(m: &Message, author: &dyn Fn(&Card) -> (String, String)) -> Self {
         let quoted = m.extra.quotes().map(author).map(|(user, name)| (user.into(), name.into())).collect();
@@ -50,6 +55,8 @@ pub struct Tools {
     /// The user's own username, to highlight it.
     pub me: SharedString,
     pub uid: SharedString,
+    /// Words the user wants to see marked.
+    pub words: Rc<[String]>,
     /// A direct chat, where messages are marked with the user's star and not with a pin.
     pub stars: bool,
     pub files: Rc<RefCell<Files>>,
@@ -62,8 +69,9 @@ const LARGEST: (f32, f32) = (480., 360.);
 
 pub fn draw(c: &Content, tools: &Tools, cx: &App) -> Div {
     let mut n = 0;
-    let text = c.text.get_or_init(|| parse(&c.body));
-    let cards = c.cards.get_or_init(|| c.extra.cards.iter().map(|c| parse(&c.text)).collect());
+    let marked = |text: &str| { let mut all = parse(text); mark(&mut all, &tools.words); all };
+    let text = c.text.get_or_init(|| marked(&c.body));
+    let cards = c.cards.get_or_init(|| c.extra.cards.iter().map(|c| marked(&c.text)).collect());
     v_flex().text_sm().gap_1()
         .children(if c.body.is_empty() { vec![] } else { blocks(text, &mut n, tools, cx) })
         .children(c.extra.cards.iter().zip(cards).filter(|(c, _)| c.quoted.is_none()).map(|(c, b)| card(c, b, &mut n, tools, cx)).collect::<Vec<_>>())
@@ -112,6 +120,9 @@ fn rich(r: &Rich, n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
         if s.style.code {
             h.background_color = Some(t.muted);
             fonts.push((s.range.clone(), t.mono_font_family.clone()));
+        }
+        if s.style.marked {
+            h.background_color = Some(t.warning.opacity(0.3));
         }
         if let Some(target) = &s.style.target {
             match target {

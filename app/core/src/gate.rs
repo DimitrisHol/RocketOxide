@@ -47,6 +47,10 @@ pub enum Call {
     /// Puts a hidden chat back in the list.
     Show,
     Favourite,
+    /// The notification settings of one chat.
+    Alerts,
+    /// The user's own settings for everything.
+    Prefer,
     PinnedMessages,
     StarredMessages,
     Pin,
@@ -103,6 +107,8 @@ impl Call {
             Self::Delete => "chat.delete",
             Self::Show => "rooms.open",
             Self::Favourite => "rooms.favorite",
+            Self::Alerts => "rooms.saveNotification",
+            Self::Prefer => "users.setPreferences",
             Self::PinnedMessages => "chat.getPinnedMessages",
             Self::StarredMessages => "chat.getStarredMessages",
             Self::Pin => "chat.pinMessage",
@@ -121,7 +127,7 @@ impl Call {
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Pin | Self::Unpin | Self::Star | Self::Unstar | Self::Role { .. } | Self::Topic { .. } | Self::Announcement { .. } | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Alerts | Self::Prefer | Self::Pin | Self::Unpin | Self::Star | Self::Unstar | Self::Role { .. } | Self::Topic { .. } | Self::Announcement { .. } | Self::Media | Self::MediaConfirm)
     }
 }
 

@@ -30,6 +30,7 @@ fn main() {
                 Event::Members { rid, result } => json!({ "e": "members", "rid": rid, "names": result.as_ref().ok().map(|all| all.people.iter().map(|(p, _)| p.username.clone()).collect::<Vec<_>>()), "error": result.err() }),
                 Event::Role { rid, uid, role, on } => json!({"e": "role", "rid": rid, "uid": uid, "role": format!("{role:?}"), "on": on}),
                 Event::RolesChanged(rid) => json!({"e": "roles-changed", "rid": rid}),
+                Event::Preferences => json!({"e": "preferences"}),
                 Event::Rights(_) => json!({"e": "rights"}),
                 Event::People => json!({"e": "people"}),
                 Event::Kept { rid, result } => json!({ "e": "kept", "rid": rid, "ids": result.as_ref().ok().map(|(all, _)| all.iter().map(|m| m.id.clone()).collect::<Vec<_>>()), "error": result.err() }),

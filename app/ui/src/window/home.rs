@@ -36,11 +36,10 @@ impl ChatWindow {
 
     /// Every chat is in one group only, the first it belongs to. With how many more there are.
     fn home(&self) -> Vec<(&'static str, Vec<&Room>, usize)> {
-        let new = |r: &Room| r.unread > 0 || r.alert;
         let groups = [
             ("Favourites", self.rooms.iter().filter(|r| r.favourite).collect()),
-            ("Unread", self.rooms.iter().filter(|r| !r.favourite && new(r)).collect()),
-            ("Recent", self.recent().into_iter().filter(|r| !r.favourite && !new(r)).take(MOST).collect()),
+            ("Unread", self.rooms.iter().filter(|r| !r.favourite && r.stands_out()).collect()),
+            ("Recent", self.recent().into_iter().filter(|r| !r.favourite && !r.stands_out()).take(MOST).collect()),
         ];
         groups.into_iter().filter(|(_, chats): &(_, Vec<&Room>)| !chats.is_empty()).map(|(name, mut chats)| {
             let more = chats.len().saturating_sub(MOST);

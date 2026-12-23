@@ -38,6 +38,8 @@ impl ChatWindow {
                 this.engine.send(Command::Favourite { rid: r.rid.clone(), on: !r.favourite });
             }))
             .on_action(cx.listener(|this, _: &DescribeChat, window, cx| if let Some(rid) = this.here().open.clone() { this.describe_chat(&rid, window, cx) }))
+            .on_action(cx.listener(|this, _: &MuteChat, _, _| this.turn_mute()))
+            .on_action(cx.listener(|this, _: &ChatAlerts, window, cx| if let Some(rid) = this.here().open.clone() { this.show_alerts(&rid, window, cx) }))
             .on_action(cx.listener(|this, _: &Bigger, _, cx| this.zoom(Some(1), cx)))
             .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(Some(-1), cx)))
             .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(None, cx)))

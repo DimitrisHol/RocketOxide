@@ -1,5 +1,6 @@
 //! The few things version 1 knows about, read from the server's JSON.
 
+use crate::alerts::Alerts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -98,6 +99,7 @@ pub struct Subscription {
     pub favourite: bool,
     /// The user's own roles in this chat.
     pub roles: Vec<String>,
+    pub alerts: Alerts,
 }
 
 impl Subscription {
@@ -115,6 +117,7 @@ impl Subscription {
             open: v["open"].as_bool().unwrap_or(true),
             favourite: v["f"].as_bool().unwrap_or(false),
             roles: words(&v["roles"]),
+            alerts: Alerts::parse(v),
         })
     }
 }

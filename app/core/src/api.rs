@@ -1,11 +1,12 @@
 //! The REST calls the app needs, and fetching and sending files.
 
+use crate::alerts::Preferences;
 use crate::avatars::{Avatar, Told};
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
 use crate::model::{Detail, Message, Person, Rights, Role, RoomInfo, Roster, Rules, Status, Subscription, time, to_iso};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -495,6 +496,19 @@ impl Api {
                 return Ok(Roster { people: all, total, roles: Roster::parse_roles(&r) });
             }
         }
+    }
+
+    /// What the user has set for all chats.
+    pub async fn preferences(&self, s: &Session, who: Who) -> Result<Preferences, Error> {
+        self.send(&s.server, Some(s), Call::Me, who, &[], None, || ()).await.map(|me| Preferences::parse(&me))
+    }
+
+    pub async fn set_preferences(&self, s: &Session, changes: Map<String, Value>) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Prefer, Who::User, &[], Some(json!({ "data": changes })), || ()).await.map(|_| ())
+    }
+
+    pub async fn set_alerts(&self, s: &Session, rid: &str, changes: Map<String, Value>) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Alerts, Who::User, &[], Some(json!({ "roomId": rid, "notifications": changes })), || ()).await.map(|_| ())
     }
 
     pub async fn rights(&self, s: &Session) -> Result<Rights, Error> {

@@ -217,7 +217,7 @@ impl ChatWindow {
         let name = |name: &str| div().flex_1().min_w_0().truncate().child(name.to_owned());
         let row = match f {
             Found::Person(p) => row.child(avatars::direct(&p.username, &p.name, self.statuses.get(&p.uid).copied().unwrap_or_default(), cx)).child(name(&p.name)),
-            Found::Chat(r) => row.child(self.dot(r, cx)).child(name(&r.display)).when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx))),
+            Found::Chat(r) => row.child(self.dot(r, cx)).child(name(&r.display)).when(r.count() > 0, |d| d.child(count(r.count(), r.mentions > 0, cx))),
             Found::Message { line, marks, about, time, .. } => {
                 let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
                 row.child(v_flex().flex_1().min_w_0()

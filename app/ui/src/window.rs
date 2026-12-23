@@ -25,6 +25,7 @@ use gpui_kit::component::{VirtualListScrollHandle, h_flex, tooltip::Tooltip, v_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
+use rocketoxide_core::alerts::Preferences;
 use rocketoxide_core::engine::{Command, Event, Handle, TRIAL_OVER};
 use rocketoxide_core::files::{Attachment, Progress, Wanted};
 use rocketoxide_core::markup::Target;
@@ -43,6 +44,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 mod about;
+mod alerts;
 mod arts;
 mod drag;
 mod home;
@@ -66,6 +68,7 @@ pub use options::ShowSettings;
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use members::ShowMembers;
 pub use about::DescribeChat;
+pub use alerts::{ChatAlerts, MuteChat};
 pub use within::{FindInChat, Newer, Older};
 pub use writing::{Down, Take, Up};
 
@@ -194,6 +197,11 @@ pub struct ChatWindow {
     rights: Option<Rights>,
     /// The box with the topic and the announcement of a chat.
     about: Option<about::About>,
+    alerting: Option<alerts::Alerting>,
+    /// What the user has set for all chats.
+    preferences: Preferences,
+    /// Those to be marked in messages.
+    words: Rc<[String]>,
     /// The user is asked whether to really give up a role: in which chat, and which one.
     leaving_role: Option<(String, ChatRole)>,
     /// Where the chat that is being dragged would land.
@@ -308,10 +316,11 @@ impl ChatWindow {
         }
         Self::listen(events, cx);
         let first = panes::Pane::new(window, cx);
+        let preferences = store.preferences().unwrap_or_default();
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
-            picker: None, page: None, menu: None, unsure: None, rights: None, about: None, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            picker: None, page: None, menu: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -396,7 +405,7 @@ impl ChatWindow {
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
                 (self.menu, self.unsure, self.rights, self.about, self.leaving_role) = (None, None, None, None, None);
-                self.page = None;
+                (self.page, self.alerting, self.preferences, self.words) = (None, None, Preferences::default(), Rc::default());
                 self.attached.clear();
                 self.uploads.clear();
                 clear_pop_ups(cx);
@@ -433,6 +442,7 @@ impl ChatWindow {
             Event::Remembered(m) => self.remembered(m.id, cx),
             Event::Role { rid, uid, role, on } => self.role_changed(&rid, uid, role, on),
             Event::RolesChanged(rid) => self.roles_changed(rid),
+            Event::Preferences => self.preferences_came(cx),
             Event::Rights(rights) => {
                 self.rights = Some(rights);
                 self.menu_again(cx);
@@ -569,7 +579,7 @@ impl ChatWindow {
             let folded = name.is_some_and(|name| folded(cx).any(|f| f == name));
             if let Some(name) = name {
                 let rooms = || chats.iter().map(|i| &self.rooms[*i]);
-                self.items.push(Item::Title { name, folded, unread: rooms().map(|r| r.unread).sum(), mentions: rooms().any(|r| r.mentions > 0), new: rooms().any(list::is_new) });
+                self.items.push(Item::Title { name, folded, unread: rooms().map(Room::loud).sum(), mentions: rooms().any(|r| r.mentions > 0 && r.count() > 0), new: rooms().any(Room::stands_out) });
             }
             if !folded {
                 self.items.extend(chats.into_iter().map(Item::Chat));
@@ -590,7 +600,7 @@ impl ChatWindow {
 
     /// The number of unread messages, in the window's title and on its taskbar button.
     fn show_count(&mut self, cx: &mut Context<Self>) {
-        let count = if self.session.is_some() { self.rooms.iter().map(|r| r.unread).sum() } else { 0 };
+        let count = if self.session.is_some() { self.rooms.iter().map(Room::loud).sum() } else { 0 };
         if count == self.count {
             return;
         }
@@ -839,9 +849,12 @@ impl ChatWindow {
             let clicked = || { let (clicks, rid) = (clicks.clone(), n.rid.clone()); move || { clicks.send(rid.clone()).ok(); } };
             let ours = design != banners::DESIGNS[0].0;
             // One to try needs no place in the list.
-            let shown = if ours && n.rid == popups::TEST { Ok(PopUp::pretend(file)) } else { PopUp::show(&n.rid, &n.title, &n.text, file, ours, clicked()) };
+            let quiet = this.read_with(cx, |this, _| this.silent(&n.rid)).unwrap_or(false);
+            let shown = if ours && n.rid == popups::TEST { Ok(PopUp::pretend(file)) } else { PopUp::show(&n.rid, &n.title, &n.text, file, ours, quiet, clicked()) };
             if ours && popups::allowed() {
-                popups::sound();
+                if !quiet {
+                    popups::sound();
+                }
                 let new = banners::New { tag: n.rid.clone(), design, title: n.title.clone().into(), text: n.text.clone().into(), picture, clicked: Box::new(clicked()) };
                 cx.update(|cx| banners::show(new, cx));
             }
@@ -875,7 +888,7 @@ impl ChatWindow {
         if self.searching {
             return self.end_search(window, cx);
         }
-        if self.close_settings(cx) || self.viewing.take().is_some() || self.about.take().is_some() || self.leaving_role.take().is_some() {
+        if self.close_settings(cx) || self.viewing.take().is_some() || self.about.take().is_some() || self.alerting.take().is_some() || self.leaving_role.take().is_some() {
             self.focus_chat(window, cx);
             return cx.notify();
         }
@@ -917,7 +930,7 @@ impl ChatWindow {
     /// A chat in the list, or on the page that shows while none is open.
     fn chat_row(&self, r: &Room, home: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
-        let (shown, unread) = (self.pane_with(&r.rid), list::is_new(r));
+        let (shown, unread) = (self.pane_with(&r.rid), r.stands_out());
         let selected = if home { self.home_at.as_ref() == Some(&r.rid) } else { shown == Some(self.at) };
         let rid = r.rid.clone();
         let row = h_flex().id(SharedString::from(format!("{}-{}", if home { "home" } else { "chat" }, r.name))).role(Role::Button).aria_label(r.display.clone())
@@ -925,8 +938,10 @@ impl ChatWindow {
             .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| this.click_chat(rid.clone(), e.modifiers(), window, cx)))
             .child(self.dot(r, cx))
-            .child(div().flex_1().min_w_0().truncate().map(|d| if unread { d.font_semibold() } else { d.opacity(READ) }).child(r.display.clone()))
-            .children(news(unread, r.unread, r.mentions > 0, cx));
+            .child(div().flex_1().min_w_0().truncate().map(|d| if unread { d.font_semibold() } else { d.opacity(READ) }).child(r.display.clone()));
+        // A muted chat says it quietly.
+        let row = row.when(r.alerts.muted, |d| d.child(div().id("muted").aria_label("Muted").flex_none().child(icon("bell-off").size(unit(13.)).text_color(t.muted_foreground)).test_support()))
+            .children(news(r.is_new(), r.count(), r.mentions > 0, cx).map(|n| div().flex_none().when(r.alerts.muted && r.mentions == 0, |d| d.opacity(0.45)).child(n)));
         let rid = r.rid.clone();
         let row = self.draggable(row, r).on_drop(cx.listener({
             let rid = rid.clone();
@@ -1012,7 +1027,7 @@ impl ChatWindow {
             }).ok();
         });
         let stars = self.panes[i].open.as_ref().is_some_and(|rid| self.stars(rid));
-        Tools { act, me: self.session.clone().unwrap_or_default(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place }
+        Tools { act, me: self.session.clone().unwrap_or_default(), words: self.words.clone(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place }
     }
 
     fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1091,6 +1106,7 @@ impl Render for ChatWindow {
             .children(self.page.as_ref().map(|p| self.draw_settings(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
             .children(self.about.as_ref().and_then(|a| self.draw_about(a, cx)))
+            .children(self.alerting.as_ref().and_then(|a| self.draw_alerts(a, cx)))
             .children(self.leaving_role.as_ref().map(|(rid, role)| self.draw_leave_role(rid, *role, cx)))
             .children(self.draw_menu())
             .children(self.searching.then(|| self.draw_search(window, cx)))

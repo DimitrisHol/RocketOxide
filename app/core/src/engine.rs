@@ -6,6 +6,7 @@ use crate::api::{Api, Error, Lists, Miss, Session, allow_trial, file_url};
 use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage, Wanted, picture_file};
 use crate::gate::{Call, FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
+use crate::alerts::{Alerts, Preferences};
 use crate::model::{Detail, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
 use crate::store::{self, Marks, Outgoing, Room, Store};
 use crate::vault::Vault;
@@ -94,6 +95,11 @@ pub enum Command {
     /// Takes a chat off the list. It comes back when somebody else writes in it, or with `Show`.
     Hide(String),
     Favourite { rid: String, on: bool },
+    /// Changes what the server tells the user about one chat.
+    Alerts { rid: String, alerts: Alerts },
+    /// Asks what the user has set for all chats, which may have been changed elsewhere. Answered with `Event::Preferences`.
+    Preferences,
+    Prefer(Preferences),
     Show(String),
     /// Mark as unread: from this message on, or only the chat itself.
     Unread { rid: String, from: Option<String> },
@@ -140,6 +146,8 @@ pub enum Event {
     /// Somebody's roles in this chat have changed, so what `Members` said is old.
     RolesChanged(String),
     Rights(Rights),
+    /// What the user has set for all chats is stored, and may have changed.
+    Preferences,
     /// The pinned or starred messages of this chat, newest first, and how many there are. Or why they are not known.
     Kept { rid: String, result: Result<(Vec<Message>, usize), String> },
     /// A message as it is now, for a list of pinned or starred ones.
@@ -220,7 +228,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
-            rules: None, rights_asked: false, people: HashSet::new(), threads: HashSet::new(),
+            rules: None, preferences_asked: false, rights_asked: false, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(own.clone()), photo: None, vault: own,
         };
@@ -251,6 +259,9 @@ enum Done {
     /// A hidden chat was asked for.
     Shown { rid: String, result: Result<(), Error> },
     Favourite { rid: String, on: bool, result: Result<(), Error> },
+    Alerts { rid: String, before: Alerts, after: Alerts, result: Result<(), Error> },
+    Preferences(Result<Preferences, Error>),
+    Preferred { before: Preferences, after: Preferences, result: Result<(), Error> },
     Members { rid: String, result: Result<Roster, Error> },
     Rights(Result<Rights, Error>),
     Described { rid: String, what: Detail, before: String, text: String, result: Result<(), Error> },
@@ -370,6 +381,7 @@ struct Engine {
     not_now: HashMap<String, String>,
     /// The server's settings, once they are asked for in this login.
     rules: Option<Rules>,
+    preferences_asked: bool,
     /// The user's rights were asked for in this login.
     rights_asked: bool,
     /// What was typed when the server was asked for people in this login.
@@ -483,6 +495,7 @@ impl Engine {
         }
         self.no_picture.clear();
         self.rules = None;
+        self.preferences_asked = false;
         self.rights_asked = false;
         self.people.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
@@ -630,7 +643,7 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Alerts { .. } | Command::Prefer(_) | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
@@ -799,6 +812,44 @@ impl Engine {
                 self.job(async move {
                     let result = api.favourite(&s, &rid, on).await;
                     Done::Favourite { rid, on, result }
+                });
+            },
+            Command::Alerts { rid, alerts: after } => if let (Some(room), Some(s)) = (self.store.room(&rid)?, self.session.clone()) {
+                let (before, changes) = (room.alerts.clone(), room.alerts.changes(&after));
+                if changes.is_empty() {
+                    return Ok(());
+                }
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                self.store.set_alerts(&rid, &after)?;
+                self.tell(Event::Rooms);
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.set_alerts(&s, &rid, changes).await;
+                    Done::Alerts { rid, before, after, result }
+                });
+            },
+            Command::Preferences => if let Some(s) = self.session.clone() {
+                let api = self.api.clone();
+                self.job(async move { Done::Preferences(api.preferences(&s, Who::User).await) });
+            },
+            Command::Prefer(after) => if let Some(s) = self.session.clone() {
+                let before = self.store.preferences()?;
+                let changes = before.changes(&after);
+                if changes.is_empty() {
+                    return Ok(());
+                }
+                if let Some(why) = self.cannot_change() {
+                    self.tell(Event::Preferences);
+                    return self.unchanged(&why);
+                }
+                self.store.set_preferences(&after)?;
+                self.tell(Event::Preferences);
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.set_preferences(&s, changes).await;
+                    Done::Preferred { before, after, result }
                 });
             },
             Command::Unread { rid, from } => self.mark(rid, Write::Unread, |(unread, mentions, _)| (unread, mentions, true), |rid| match from {
@@ -1243,6 +1294,29 @@ impl Engine {
                 self.unchanged(&format!("Your favourites were not changed. {e}"))?;
                 self.trouble(e)?;
             }
+            Done::Alerts { result: Ok(()), .. } | Done::Preferred { result: Ok(()), .. } => {}
+            Done::Alerts { rid, before, after, result: Err(e) } => {
+                // Unless they have been changed again meanwhile.
+                if self.store.room(&rid)?.is_some_and(|r| r.alerts == after) {
+                    self.store.set_alerts(&rid, &before)?;
+                    self.tell(Event::Rooms);
+                }
+                self.unchanged(&format!("The notifications were not changed. {e}"))?;
+                self.trouble(e)?;
+            }
+            Done::Preferences(Ok(p)) => if p != self.store.preferences()? {
+                self.store.set_preferences(&p)?;
+                self.tell(Event::Preferences);
+            },
+            Done::Preferences(Err(e)) => self.trouble(e)?, // the ones from the last time stay
+            Done::Preferred { before, after, result: Err(e) } => {
+                if self.store.preferences()? == after {
+                    self.store.set_preferences(&before)?;
+                    self.tell(Event::Preferences);
+                }
+                self.unchanged(&format!("The settings were not changed. {e}"))?;
+                self.trouble(e)?;
+            }
             Done::Rights(Ok(rights)) => self.tell(Event::Rights(rights)),
             Done::Rights(Err(e)) => {
                 self.rights_asked = false; // the next time it is needed
@@ -1476,6 +1550,11 @@ impl Engine {
             self.rules = Some(Rules::default()); // asked for once, whatever comes of it
             let (api, s) = (self.api.clone(), s.clone());
             self.job(async move { Done::Rules(api.rules(&s).await) });
+        }
+        if !self.preferences_asked {
+            self.preferences_asked = true;
+            let (api, s) = (self.api.clone(), s.clone());
+            self.job(async move { Done::Preferences(api.preferences(&s, Who::Background).await) });
         }
         let threads: Vec<(String, String)> = self.open.iter().filter_map(|(s, _)| Some((s.rid.clone(), s.thread.clone()?))).filter(|(_, id)| !self.threads.contains(id)).collect();
         for (rid, id) in threads {

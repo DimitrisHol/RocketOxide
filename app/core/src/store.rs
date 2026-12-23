@@ -3,6 +3,7 @@
 //! A message's row number is made from its time, so "newest first" is simply the order of the
 //! row numbers. That lets search stop after the first page instead of sorting every match.
 
+use crate::alerts::{Alerts, Preferences};
 use crate::model::{Detail, Extra, Message, Person, RoomInfo, RoomKind, Subscription};
 use crate::vault::Vault;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
@@ -14,6 +15,8 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 pub type Result<T> = rusqlite::Result<T>;
 
 const SLOTS: i64 = 1024;
+
+const PREFERENCES: &str = "preferences";
 
 /// Raise this when the tables change. Older files are emptied, since everything in them can be fetched again.
 const VERSION: i64 = 2;
@@ -38,9 +41,34 @@ pub struct Room {
     pub announcement: String,
     /// The user's own roles in this chat.
     pub roles: Vec<String>,
+    pub alerts: Alerts,
 }
 
 impl Room {
+    /// The number of unread messages to show, which the user may have turned off for this chat.
+    pub fn count(&self) -> i64 {
+        match (self.alerts.hide_unread, self.alerts.hide_mentions) {
+            (false, _) => self.unread,
+            (true, false) => self.mentions,
+            (true, true) => 0,
+        }
+    }
+
+    /// Has something the user hasn't seen, and wants to be shown.
+    pub fn is_new(&self) -> bool {
+        self.count() > 0 || !self.alerts.hide_unread && self.alert
+    }
+
+    /// New, and not only in a chat the user has muted. There it takes a mention.
+    pub fn stands_out(&self) -> bool {
+        self.is_new() && (!self.alerts.muted || self.mentions > 0)
+    }
+
+    /// The part of the number that also counts outside of the chat list. Of a muted chat that is only the mentions.
+    pub fn loud(&self) -> i64 {
+        if self.alerts.muted { self.count().min(self.mentions) } else { self.count() }
+    }
+
     pub fn detail(&self, what: Detail) -> &str {
         match what {
             Detail::Topic => &self.topic,
@@ -101,7 +129,7 @@ CREATE TABLE IF NOT EXISTS room(
   unread INTEGER NOT NULL, mentions INTEGER NOT NULL, alert INTEGER NOT NULL, open INTEGER NOT NULL,
   last_ts INTEGER NOT NULL DEFAULT 0, covered_from INTEGER, covered_to INTEGER, has_older INTEGER NOT NULL DEFAULT 1,
   team INTEGER NOT NULL DEFAULT 0, favourite INTEGER NOT NULL DEFAULT 0,
-  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT ''
+  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT '', alerts TEXT NOT NULL DEFAULT ''
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS message(
   n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
@@ -161,7 +189,7 @@ impl Store {
             }
         }
         // The whole chat list is asked for at every start, which fills these for all chats.
-        for column in ["topic", "announcement", "roles"] {
+        for column in ["topic", "announcement", "roles", "alerts"] {
             if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = ?")?.exists([column])? {
                 db.execute_batch(&format!("ALTER TABLE room ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"))?;
             }
@@ -190,12 +218,12 @@ impl Store {
     pub fn save_subscriptions(&mut self, subs: &[Subscription]) -> Result<()> {
         let tx = self.db.transaction()?;
         {
-            let mut q = tx.prepare_cached("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open, favourite, roles) VALUES(?,?,?,?,?,?,?,?,?,?)
+            let mut q = tx.prepare_cached("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open, favourite, roles, alerts) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(rid) DO UPDATE SET kind = excluded.kind, name = excluded.name, display = excluded.display,
                 unread = excluded.unread, mentions = excluded.mentions, alert = excluded.alert, open = excluded.open,
-                favourite = excluded.favourite, roles = excluded.roles")?;
+                favourite = excluded.favourite, roles = excluded.roles, alerts = excluded.alerts")?;
             for s in subs {
-                q.execute(params![s.rid, s.kind.code(), s.name, s.display, s.unread, s.mentions, s.alert, s.open, s.favourite, s.roles.join(",")])?;
+                q.execute(params![s.rid, s.kind.code(), s.name, s.display, s.unread, s.mentions, s.alert, s.open, s.favourite, s.roles.join(","), written(&s.alerts)])?;
             }
         }
         tx.commit()
@@ -253,7 +281,7 @@ impl Store {
     }
 
     fn listed(&self, open: bool) -> Result<Vec<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts
             FROM room WHERE open = ? ORDER BY last_ts DESC, rid")?.query_map([open], room)?.collect()
     }
 
@@ -266,13 +294,26 @@ impl Store {
         self.db.execute("UPDATE room SET favourite = ?2 WHERE rid = ?1", params![rid, on]).map(|_| ())
     }
 
+    pub fn set_alerts(&self, rid: &str, alerts: &Alerts) -> Result<()> {
+        self.db.execute("UPDATE room SET alerts = ?2 WHERE rid = ?1", params![rid, written(alerts)]).map(|_| ())
+    }
+
+    /// What the user has set for all chats, as the server said last.
+    pub fn preferences(&self) -> Result<Preferences> {
+        Ok(self.meta(PREFERENCES)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+    }
+
+    pub fn set_preferences(&self, p: &Preferences) -> Result<()> {
+        self.set_meta(PREFERENCES, &serde_json::to_string(p).unwrap_or_default())
+    }
+
     pub fn describe(&self, rid: &str, what: Detail, text: &str) -> Result<()> {
         let column = match what { Detail::Topic => "topic", Detail::Announcement => "announcement" };
         self.db.execute(&format!("UPDATE room SET {column} = ?2 WHERE rid = ?1"), params![rid, text]).map(|_| ())
     }
 
     pub fn room(&self, rid: &str) -> Result<Option<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts
             FROM room WHERE rid = ?")?.query_row([rid], room).optional()
     }
 
@@ -509,6 +550,10 @@ impl Store {
     }
 }
 
+fn written(alerts: &Alerts) -> String {
+    if *alerts == Alerts::default() { String::new() } else { serde_json::to_string(alerts).unwrap_or_default() }
+}
+
 fn room(r: &Row) -> Result<Room> {
     let coverage = match (r.get::<_, Option<i64>>(9)?, r.get::<_, Option<i64>>(10)?) {
         (Some(from), Some(to)) => Some(Coverage { from, to, has_older: r.get(11)? }),
@@ -518,6 +563,7 @@ fn room(r: &Row) -> Result<Room> {
         rid: r.get(0)?, kind: RoomKind::from_code(&r.get::<_, String>(1)?).unwrap_or(RoomKind::Channel), name: r.get(2)?, display: r.get(3)?,
         other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage, team: r.get(12)?, favourite: r.get(13)?,
         topic: r.get(14)?, announcement: r.get(15)?, roles: r.get::<_, String>(16)?.split(',').filter(|r| !r.is_empty()).map(str::to_owned).collect(),
+        alerts: serde_json::from_str(r.get_ref(17)?.as_str()?).unwrap_or_default(),
     })
 }
 
@@ -698,7 +744,7 @@ mod tests {
     }
 
     fn sub(rid: &str) -> Subscription {
-        Subscription { rid: rid.into(), kind: RoomKind::Channel, name: rid.into(), display: rid.into(), unread: 0, mentions: 0, alert: false, open: true, favourite: false, roles: vec![] }
+        Subscription { rid: rid.into(), kind: RoomKind::Channel, name: rid.into(), display: rid.into(), unread: 0, mentions: 0, alert: false, open: true, favourite: false, roles: vec![], alerts: Alerts::default() }
     }
 
     fn store() -> Store {
@@ -907,7 +953,7 @@ mod tests {
     #[test]
     fn an_older_file_keeps_everything_and_learns_what_is_said_about_its_chats() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(&SCHEMA.replace(",\n  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT ''", "")).unwrap();
+        db.execute_batch(&SCHEMA.replace(",\n  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT '', alerts TEXT NOT NULL DEFAULT ''", "")).unwrap();
         db.pragma_update(None, "user_version", VERSION).unwrap();
         assert!(!db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = 'topic'").unwrap().exists([]).unwrap());
         db.execute_batch("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open, favourite) VALUES('r', 'p', 'r', 'Room', 3, 1, 1, 1, 1);
@@ -997,6 +1043,27 @@ mod tests {
     }
 
     #[test]
+    fn what_the_user_wants_to_be_told_is_kept_and_decides_what_is_shown() {
+        let mut s = store();
+        let of = |alerts: &Alerts| Subscription { unread: 5, mentions: 2, alert: true, alerts: alerts.clone(), ..sub("r") };
+        let muted = Alerts { muted: true, ..Alerts::default() };
+        s.save_subscriptions(&[of(&muted)]).unwrap();
+        let r = s.room("r").unwrap().unwrap();
+        assert_eq!((r.alerts.muted, r.count(), r.loud(), r.is_new(), r.stands_out()), (true, 5, 2, true, true));
+        assert!(!Room { mentions: 0, ..r }.stands_out());
+        let show = |hide_mentions| {
+            s.set_alerts("r", &Alerts { hide_unread: true, hide_mentions, ..Alerts::default() }).unwrap();
+            let r = &s.rooms().unwrap()[0];
+            (r.count(), r.loud(), r.is_new(), r.unread)
+        };
+        assert_eq!((show(false), show(true)), ((2, 2, true, 5), (0, 0, false, 5)));
+        assert_eq!(s.preferences().unwrap(), Preferences::default());
+        let p = Preferences { words: vec!["tea".into()], ..Preferences::default() };
+        s.set_preferences(&p).unwrap();
+        assert_eq!(s.preferences().unwrap(), p);
+    }
+
+    #[test]
     fn logging_out_forgets_everything() {
         let mut s = store();
         s.set_meta("uid", "me").unwrap();
@@ -1028,7 +1095,7 @@ mod tests {
             assert!(is_readable(&path));
             assert_eq!(protect(&path, &vault), None);
             // As an older version left it: encrypted, and without what is said about a chat.
-            Store::open(&path, &vault).unwrap().db.execute_batch("ALTER TABLE room DROP COLUMN topic; ALTER TABLE room DROP COLUMN announcement; ALTER TABLE room DROP COLUMN roles").unwrap();
+            Store::open(&path, &vault).unwrap().db.execute_batch("ALTER TABLE room DROP COLUMN topic; ALTER TABLE room DROP COLUMN announcement; ALTER TABLE room DROP COLUMN roles; ALTER TABLE room DROP COLUMN alerts").unwrap();
             let s = Store::open(&path, &vault).unwrap();
             assert_eq!((s.rooms().unwrap().len(), s.room("r").unwrap().unwrap().topic.as_str()), (1, ""));
             assert_eq!((s.latest("r", 9).unwrap(), s.search("xylo", 9).unwrap().len()), (vec![m.clone()], 1));

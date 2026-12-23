@@ -21,16 +21,11 @@ pub(super) fn by_type(cx: &App) -> bool {
     Settings::get(BY_TYPE, cx) != Some("no")
 }
 
-/// Has something the user hasn't seen.
-pub(super) fn is_new(r: &Room) -> bool {
-    r.unread > 0 || r.alert
-}
-
 /// The parts of the list with their chats, as places in `rooms`, which has the newest first. By type they are the ones of
 /// the official client, and a chat is only in the first one it fits. A list in one piece needs no name.
 pub(super) fn groups(rooms: &[Room], by_type: bool, unread_first: bool) -> Vec<(Option<&'static str>, Vec<usize>)> {
     let name = |r: &Room| match r {
-        r if unread_first && is_new(r) => "Unread",
+        r if unread_first && r.stands_out() => "Unread",
         _ if !by_type => "Chats",
         r if r.favourite => "Favourites",
         r if r.team => "Teams",
@@ -114,7 +109,7 @@ mod tests {
     use core::prelude::v1::test;
 
     fn room(kind: RoomKind, team: bool, favourite: bool, unread: i64) -> Room {
-        Room { rid: String::new(), kind, name: String::new(), display: String::new(), topic: String::new(), announcement: String::new(), roles: vec![], other_uid: None, unread, mentions: 0, alert: false, last_ts: 0, coverage: None, team, favourite }
+        Room { rid: String::new(), kind, name: String::new(), display: String::new(), topic: String::new(), announcement: String::new(), roles: vec![], alerts: Default::default(), other_uid: None, unread, mentions: 0, alert: false, last_ts: 0, coverage: None, team, favourite }
     }
 
     #[test]

@@ -99,9 +99,9 @@ pub struct PopUp {
 
 impl PopUp {
     /// The one with the same `tag` has to be gone by then. A `listed` one is only in Windows' list, because ours is on screen.
-    pub fn show(tag: &str, title: &str, text: &str, picture: Option<PathBuf>, listed: bool, clicked: impl Fn() + Send + 'static) -> Result<Self> {
+    pub fn show(tag: &str, title: &str, text: &str, picture: Option<PathBuf>, listed: bool, silent: bool, clicked: impl Fn() + Send + 'static) -> Result<Self> {
         let mut new = Self { toast: None, picture };
-        let toast = ToastNotification::CreateToastNotification(&document(title, text, new.picture.as_deref())?)?;
+        let toast = ToastNotification::CreateToastNotification(&document(title, text, new.picture.as_deref(), silent)?)?;
         toast.SetTag(&HSTRING::from(tag.chars().take(64).collect::<String>()))?; // Windows takes no more
         toast.SetSuppressPopup(listed)?;
         toast.Activated(&TypedEventHandler::new(move |_, _| { clicked(); Ok(()) }))?;
@@ -145,7 +145,7 @@ pub fn sound() {
     let _ = unsafe { PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
 }
 
-fn document(title: &str, text: &str, picture: Option<&Path>) -> Result<XmlDocument> {
+fn document(title: &str, text: &str, picture: Option<&Path>, silent: bool) -> Result<XmlDocument> {
     let all = XmlDocument::new()?;
     let element = |name: &HSTRING, attributes: &[(&HSTRING, &HSTRING)]| -> Result<XmlElement> {
         let new = all.CreateElement(name)?;
@@ -164,6 +164,9 @@ fn document(title: &str, text: &str, picture: Option<&Path>) -> Result<XmlDocume
     }
     visual.AppendChild(&binding)?;
     toast.AppendChild(&visual)?;
+    if silent {
+        toast.AppendChild(&element(h!("audio"), &[(h!("silent"), h!("true"))])?)?;
+    }
     all.AppendChild(&toast)?;
     Ok(all)
 }
@@ -224,7 +227,7 @@ mod tests {
 
     #[test]
     fn strange_texts_are_shown_too() {
-        let all = document("a <b> & \u{1}c", "two\nlines \u{1b}[0m", Some(Path::new(r"C:\some where\x.png"))).unwrap().GetXml().unwrap().to_string();
+        let all = document("a <b> & \u{1}c", "two\nlines \u{1b}[0m", Some(Path::new(r"C:\some where\x.png")), false).unwrap().GetXml().unwrap().to_string();
         assert!(all.contains("a &lt;b&gt; &amp; c") && all.contains("two") && all.contains("\nlines [0m") && all.contains(r#"src="C:\some where\x.png""#), "{all}");
     }
 

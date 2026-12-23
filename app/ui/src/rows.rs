@@ -5,7 +5,7 @@ use crate::content::{self, Content, Tools};
 use crate::format::{clock, day, same_day};
 use crate::icons::icon;
 use crate::zoom::unit;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, menu::{ContextMenuExt as _, PopupMenuItem}, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rocketoxide_core::markup::Target;
@@ -52,8 +52,8 @@ pub enum Act {
     Jump(SharedString),
     Thread(SharedString),
     Quote(SharedString),
-    /// Put its text in the message box as a quote, to be changed or cut there.
-    QuoteText(SharedString, Place),
+    /// What a right click offers.
+    Menu { id: SharedString, place: Place, at: Point<Pixels> },
     Edit(SharedString, Place),
     Delete(SharedString),
     /// Choose an emoji to react with.
@@ -195,16 +195,8 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
             if *sending != Sending::Done {
                 return line.into_any_element();
             }
-            let (act, id, place, wordless) = (tools.act.clone(), id.clone(), tools.place, content.body.trim().is_empty());
-            line.context_menu(move |menu, _, _| {
-                let item = |label: &'static str, icon: Icon, what: fn(SharedString, Place) -> Act| {
-                    let (act, id) = (act.clone(), id.clone());
-                    PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| act(what(id.clone(), place), window, cx))
-                };
-                menu.item(item("Quote", icon("reply"), |id, _| Act::Quote(id)))
-                    .item(item("Quote as text", icon("text-quote"), Act::QuoteText).disabled(wordless))
-                    .item(item("React", icon("smile-plus"), |id, _| Act::Pick(id)))
-            }).into_any_element()
+            let (act, id, place) = (tools.act.clone(), id.clone(), tools.place);
+            line.on_mouse_down(MouseButton::Right, move |e, window, cx| act(Act::Menu { id: id.clone(), place, at: e.position }, window, cx)).into_any_element()
         }
     }
 }

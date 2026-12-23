@@ -281,17 +281,12 @@ impl ChatWindow {
     /// Closes the chat, and its side too if there is another one.
     pub(super) fn close_chat(&mut self, i: usize, cx: &mut Context<Self>) {
         self.save_drafts();
+        let boxes = self.panes[i].boxes(cx);
         if self.is_split() {
-            let boxes = self.panes.remove(i).boxes(cx);
+            self.panes.remove(i);
             if self.at > i || self.at == self.panes.len() {
                 self.at -= 1;
             }
-            let (window, this) = (self.window, cx.weak_entity());
-            cx.defer(move |cx| {
-                window.update(cx, |_, window, cx| if boxes.iter().any(|b| b.is_focused(window)) {
-                    this.update(cx, |this, cx| this.focus_chat(window, cx)).ok();
-                }).ok();
-            });
         } else {
             let p = &mut self.panes[i];
             (p.open, p.thread, p.within, p.quoting, p.editing, p.names) = (None, None, None, None, None, None);
@@ -301,6 +296,13 @@ impl ChatWindow {
             p.rows = Rc::default();
             p.scroller.update(cx, |s, cx| s.reset(0, cx));
         }
+        // What had the keyboard is gone, and until something else has it no shortcut works.
+        let (window, this) = (self.window, cx.weak_entity());
+        cx.defer(move |cx| {
+            window.update(cx, |_, window, cx| if boxes.iter().any(|b| b.is_focused(window)) {
+                this.update(cx, |this, cx| if this.session.is_some() { this.focus_chat(window, cx) }).ok();
+            }).ok();
+        });
         self.tell_open();
     }
 

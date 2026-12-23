@@ -15,7 +15,7 @@ use crate::zoom::{self, unit};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -39,6 +39,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 mod home;
 mod list;
 mod listed;
+mod menu;
 mod panes;
 mod picker;
 mod sending;
@@ -171,6 +172,7 @@ pub struct ChatWindow {
     /// It shows all the same until a search is over.
     peek: bool,
     picker: Option<picker::Picker>,
+    menu: Option<menu::Menu>,
     /// The user is asked whether to really delete it.
     deleting: Option<Message>,
     /// Files that go with the next message, under the id of its chat or thread.
@@ -278,7 +280,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: list::was_hidden(cx), peek: false, search,
-            picker: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            picker: None, menu: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -362,6 +364,7 @@ impl ChatWindow {
                 avatars::forget(cx);
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
+                self.menu = None;
                 self.attached.clear();
                 self.uploads.clear();
                 clear_pop_ups(cx);
@@ -716,7 +719,7 @@ impl ChatWindow {
                 self.focus_chat(window, cx);
                 cx.notify();
             }
-            Act::QuoteText(id, place) => self.quote_text(&id, place, window, cx),
+            Act::Menu { id, place, at } => self.message_menu(&id, place, at, window, cx),
             Act::Edit(id, place) => self.edit(&id, place, window, cx),
             Act::Delete(id) => {
                 self.deleting = self.store.message(&id).ok().flatten();
@@ -971,24 +974,9 @@ impl ChatWindow {
             .child(self.dot(r, cx))
             .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
             .when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx)));
-        let (this, rid, marked, favourite) = (cx.weak_entity(), r.rid.clone(), r.unread > 0 || r.alert, r.favourite);
-        div().w_full().px_2().child(row.test_support().context_menu(move |menu, _, _| {
-            let (mark, hide, side, star) = (this.clone(), this.clone(), this.clone(), this.clone());
-            let (rid, other, third, fourth) = (rid.clone(), rid.clone(), rid.clone(), rid.clone());
-            menu.item(PopupMenuItem::new("Open to the side").icon(icon("columns-2")).on_click(move |_, window, cx| {
-                side.update(cx, |this, cx| {
-                    this.aside(&third, window, cx);
-                    this.open_chat(third.clone(), None, window, cx);
-                }).ok();
-            })).item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).icon(if marked { Icon::new(IconName::Check) } else { icon("message-square-dot") }).on_click(move |_, _, cx| {
-                let rid = rid.clone();
-                mark.update(cx, |this, cx| if marked { this.engine.send(Command::Read(rid)) } else { this.mark_unread(rid, None, cx) }).ok();
-            })).item(PopupMenuItem::new(if favourite { "Remove from favourites" } else { "Add to favourites" }).icon(if favourite { IconName::StarOff } else { IconName::Star }).on_click(move |_, _, cx| {
-                star.update(cx, |this, _| this.engine.send(Command::Favourite { rid: fourth.clone(), on: !favourite })).ok();
-            })).item(PopupMenuItem::new("Hide").icon(IconName::EyeOff).on_click(move |_, window, cx| {
-                hide.update(cx, |this, cx| this.hide(other.clone(), window, cx)).ok();
-            }))
-        })).into_any_element()
+        let rid = r.rid.clone();
+        let row = row.on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| this.chat_menu(&rid, e.position, window, cx)));
+        div().w_full().px_2().child(row.test_support()).into_any_element()
     }
 
     fn draw_found(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1171,6 +1159,7 @@ impl Render for ChatWindow {
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
+            .children(self.draw_menu())
             .child(self.themes.clone())
             .child(self.actions.clone())
             .child(avatars::watch(self.engine.clone()))

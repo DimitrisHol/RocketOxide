@@ -1,5 +1,5 @@
 // Clicks and types through the real window against the LOCAL test server.
-// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes]
+// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes avatars]
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, shots] = process.argv, results = [];
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
@@ -166,7 +166,35 @@ const themes = async () => {
   } catch (e) { check('themes: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-themes').catch(() => {}); }
   await w.close(); p.close();
 };
+// Profile photos in the lists, the messages and the suggestions.
+const avatars = async () => {
+  const { png, login, call } = require('./samples.js'), p = await proxy({ port: 3237 }), data = copy(), name = 'avatars-' + Date.now(), folder = path.join(data, 'avatars');
+  const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3237' WHERE key = 'server'"); db.close();
+  const casey = await login('casey.ashford'), eli = await login('eli.ashford'), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), rid = (await call(casey, 'channels.create', { name, members: [env.TESTER_USERNAME, 'eli.ashford'] })).channel._id;
+  let w; const shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), until = async (f, ms = 8000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await f()) return true; await sleep(100); } return false; };
+  const asked = () => p.log.filter(e => e.path.startsWith('/avatar/')), of = n => asked().filter(e => e.path === '/avatar/' + n).length, quiet = async () => { let n; do { n = asked().length; await sleep(4000); } while (asked().length > n); };
+  const start = async () => { w = open(exe, { data }); await sleep(1000); await w.login('http://127.0.0.1:3237'); await w.until('id:chat-' + name, 15_000); await w.do('click id:chat-' + name); };
+  try {
+    const form = new FormData(); form.append('username', 'casey.ashford'); form.append('image', new Blob([png(300, 200, 2)], { type: 'image/png' }), 'photo.png'); await call(admin, 'users.setAvatar', form);
+    await call(admin, 'rooms.saveRoomSettings', { rid, roomAvatar: 'data:image/png;base64,' + png(200, 200, 9).toString('base64') });
+    const first = (await call(casey, 'chat.postMessage', { roomId: rid, text: 'I have a photo' })).message._id, second = (await call(eli, 'chat.postMessage', { roomId: rid, text: 'And I have none' })).message._id;
+    // The window keeps its data for the next start, so it is not closed through close(), which deletes it.
+    await start(); await w.until('id:' + second); check('avatars: a photo shows beside a message', await w.until(`id:photo-casey.ashford within=${first}`, 15_000) !== null); check('avatars: initials for someone without one', !(await w.has(`id:photo-eli.ashford within=${second}`)));
+    check('avatars: the channel shows its photo', await w.until('id:photo-room-' + rid) !== null); await quiet(); await shot('avatars');
+    check('avatars: each is fetched once', of('casey.ashford') === 1 && of('eli.ashford') <= 1 && of('room/' + rid) === 1 && new Set(asked().map(e => e.path)).size === asked().length, `${asked().length} requests`);
+    check('avatars: never more than 20 a minute', asked().every(e => asked().filter(x => x.t >= e.t && x.t < e.t + 59_500).length <= 20));
+    await w.do('appearance dark', 'wait 300'); await shot('avatars-dark');
+    await w.do('click label:Message', 'type hello @casey.ash', 'wait 600'); check('avatars: in the names suggested', await w.has('id:photo-casey.ashford within=name-casey.ashford')); await shot('avatars-names'); await w.do('key escape', 'key ctrl-a', 'key backspace', 'appearance light');
+    await w.do('key ctrl-k', 'type casey', 'wait 600'); await shot('avatars-search'); await w.do('key escape');
+    let n = w.timings().length; for (let i = 0; i < 20; i++) await w.do('key alt-down', 'wait 60'); const opens = w.timings().slice(n).filter(x => x.what === 'open-chat'); check('avatars: switching chats stays under 30 ms of work', opens.length > 10 && opens.every(x => x.work < 30), stats(opens.map(x => x.work)));
+    await quiet(); w.app.stdin.write('quit\n'); await sleep(1500); const had = asked().length, paths = asked().map(e => e.path);
+    await start(); check('avatars: stored ones show at the next start', await w.until(`id:photo-casey.ashford within=${first}`, 5000) !== null); await sleep(4000); const again = asked().slice(had).filter(e => paths.includes(e.path)); check('avatars: and none is asked for again', !again.length, again.map(e => e.path).join(' '));
+    await w.do('click id:log-out', 'wait 200', 'click id:log-out'); check('avatars: logging out deletes the folder', await until(() => !fs.existsSync(folder)));
+    check('avatars: server never said "too many"', !p.log.some(e => e.status === 429));
+  } catch (e) { check('avatars: ran to the end', false, e.message + ' ' + w?.errors().slice(-400)); await shot('failure-avatars').catch(() => {}); }
+  await w?.close(); p.close(); await call(admin, 'users.resetAvatar', { username: 'casey.ashford' }).catch(() => {}); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
+};
 // All parts use the same account. The second group posts messages, which would move the chat list under the first one's mouse.
 // The stored history has to be this user's, or the app rightly throws it away.
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes }, { talking, pictures, sending }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes }, { talking, pictures, sending, avatars }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

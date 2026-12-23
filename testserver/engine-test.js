@@ -1,5 +1,5 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files threads uploads]
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly files threads uploads avatars]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
@@ -10,13 +10,13 @@ const api = async (a, ep, body) => { const r = await fetch(`http://127.0.0.1:300
 const login = async (u, p) => { const { data } = await api(null, 'login', { user: u, password: p }); return { t: data.authToken, u: data.userId }; };
 const check = (who, what, ok, detail = '') => results.push({ who, what, ok: !!ok, detail });
 const start = async (who, port, extra = {}) => {
-  const p = await proxy({ port }), data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-test-')), events = [], waiting = new Set();
+  const p = await proxy({ port }), data = extra.RO_DATA ?? fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-test-')), events = [], waiting = new Set();
   const c = spawn(exe, [], { env: { ...process.env, RO_DATA: data, RO_SERVER: `http://127.0.0.1:${port}`, RO_USER: env.TESTER_USERNAME, RO_PASS: env.TESTER_PASS, ...extra }, stdio: ['pipe', 'pipe', 'inherit'] });
   let rest = ''; c.stdout.on('data', d => { rest += d; const l = rest.split('\n'); rest = l.pop(); for (const x of l) { const e = JSON.parse(x); e.t = Date.now(); events.push(e); waiting.forEach(w => w(e)); } });
   const s = { p, events, data, send: x => c.stdin.write(x + '\n'), check: (...a) => check(who, ...a),
     wait: (f, ms = 10_000, since = 0) => new Promise(r => { const test = typeof f === 'string' ? e => e.e === f : f, old = events.find(e => e.t >= since && test(e)); if (old) return r(old); const w = e => test(e) && done(e), done = e => { clearTimeout(k); waiting.delete(w); r(e); }, k = setTimeout(() => done(null), ms); waiting.add(w); }),
     ask: async (x, e) => { const t = Date.now(); c.stdin.write(x + '\n'); return (await s.wait(e, 5000, t)) || {}; },
-    end: async () => { c.stdin.end(); await sleep(300); c.kill(); p.close(); const log = fs.readFileSync(path.join(data, 'requests.log'), 'utf8'); const many = s.p.log.filter(e => e.status === 429 && e.mode === 'ok').map(e => e.path); s.check('server never said "too many"', !many.length, many.join(', ')); s.check('request log holds no password or token', !log.includes(env.TESTER_PASS) && !/token/i.test(log)); fs.rmSync(data, { recursive: true, force: true }); } };
+    end: async () => { c.stdin.end(); await sleep(300); c.kill(); p.close(); const log = fs.readFileSync(path.join(data, 'requests.log'), 'utf8'); const many = s.p.log.filter(e => e.status === 429 && e.mode === 'ok').map(e => e.path); s.check('server never said "too many"', !many.length, many.join(', ')); s.check('request log holds no password or token', !log.includes(env.TESTER_PASS) && !/token/i.test(log)); if (!extra.RO_DATA) fs.rmSync(data, { recursive: true, force: true }); } };
   return s;
 };
 // Other tests may be adding and removing channels meanwhile, so the server is asked.
@@ -296,10 +296,45 @@ const uploads = async (bot, admin) => {
     const q = Date.now(); e = await end(s, send(s, small), 3000); await sleep(1000); s.check('and then nothing more is sent', e?.e === 'upload-failed' && s.p.count(q, x => x.path !== 'websocket') === 0, e?.why); s.p.set('ok'); await done(s);
   } finally { await room.end(); fs.rmSync(made, { recursive: true, force: true }); }
 };
+// Profile photos, of users and channels made for this part.
+const avatars = async (bot, admin) => {
+  const { png, call } = samples, stamp = Date.now(), data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-test-')), folder = path.join(data, 'avatars'), made = [], rooms = [];
+  const user = async name => { const username = `${name}-${stamp}`, { user } = await api(admin, 'users.create', { username, name: username, email: username + '@example.com', password: 'x' + Math.random(), verified: true }); made.push(user._id); return { name: username, id: user._id }; };
+  const give = async (who, seed) => { const form = new FormData(); form.append('userId', who.id); form.append('image', new Blob([png(300, 200, seed)], { type: 'image/png' }), 'photo.png'); await call(admin, 'users.setAvatar', form); };
+  const stored = (letter, name) => { try { const all = fs.readFileSync(path.join(folder, letter + Buffer.from(name).toString('hex'))); return all.subarray(all.indexOf(10) + 1); } catch { return null; } };
+  const photo = b => b?.length > 100 && b.subarray(1, 4).toString() !== 'svg', none = b => b?.length === 0;
+  const asked = (s, name, since = 0) => s.p.count(since, e => e.path === name), all = (s, since = 0) => s.p.log.filter(e => e.t >= since && e.path.startsWith('/avatar/'));
+  const ready = async () => { const s = await start('avatars', 3217, { RO_DATA: data }); s.send('login'); await s.wait('online'); await s.wait('statuses'); return s; };
+  try {
+    const ann = await user('photo-ann'), bo = await user('photo-bo'), decked = await quiet(bot, 'decked'), plain = await quiet(bot, 'plain'); rooms.push(decked, plain);
+    await give(ann, 1); await api(admin, 'rooms.saveRoomSettings', { rid: decked.id, roomAvatar: 'data:image/png;base64,' + png(200, 200, 3).toString('base64') });
+    const list = `avatars ${ann.name} ${bo.name} #${decked.name} #${plain.name}`, paths = [`/avatar/${ann.name}`, `/avatar/${bo.name}`, `/avatar/room/${decked.id}`];
+    let s = await ready(); s.send(list); await until(() => stored('u', bo.name) && stored('u', ann.name) && stored('r', decked.id), 20_000); await sleep(1500);
+    s.check('a person\'s photo and a channel\'s are fetched once', photo(stored('u', ann.name)) && photo(stored('r', decked.id)) && asked(s, paths[0]) === 1 && asked(s, paths[2]) === 1 && s.events.some(e => e.e === 'avatar' && e.person === ann.name) && s.events.some(e => e.e === 'avatar' && e.room === decked.id));
+    s.check('someone without one costs one request, and no drawing is kept', asked(s, paths[1]) === 1 && none(stored('u', bo.name)), `${asked(s, paths[1])} requests, ${stored('u', bo.name)?.length} bytes`);
+    s.check('a channel known to have none costs no request', asked(s, `/avatar/room/${plain.id}`) === 0 && none(stored('r', plain.id)));
+    s.check('the login is in no address', all(s).length === 3 && all(s).every(e => !/[?]|rc_/.test(e.url)), all(s).map(e => e.url.replace(/[0-9a-zA-Z_-]{30,}/, '…')).join(' '));
+    s.send('avatars'); s.send(list); await sleep(1500); s.check('coming back into view asks for nothing', all(s).length === 3, `${all(s).length} requests`); await s.end();
+
+    s = await ready(); let t = Date.now(); s.send(list); await sleep(3000); s.check('a second start asks for nothing', all(s).length === 0, `${all(s).length} requests`);
+    t = Date.now(); await call(admin, 'users.resetAvatar', { userId: ann.id });
+    s.check('a removed photo goes, without a request', await until(() => none(stored('u', ann.name))) && await s.wait(e => e.e === 'avatar' && e.person === ann.name, 3000, t) && asked(s, paths[0], t) === 0);
+    t = Date.now(); await give(bo, 2); s.check('a new photo comes by itself', await until(() => photo(stored('u', bo.name))) && asked(s, paths[1], t) === 1);
+    // Twenty-five strangers at once.
+    s.send('avatars ' + Array.from({ length: 25 }, (_, i) => `nobody-${i}-${stamp}`).join(' ')); await until(() => all(s).length >= 20, 30_000);
+    const o = Date.now(); s.send('open general-chat-team'); const opened = await until(async () => (await s.ask('last general-chat-team', 'last')).n > 1, 8000); s.check('a chat opens quickly while photos wait', opened, `${Date.now() - o} ms`);
+    await sleep(Math.max(0, 40_000 - (Date.now() - t))); const sent = all(s); s.check('never more than 20 a minute', sent.length === 20, `${sent.length} in ${((Date.now() - t) / 1000).toFixed(0)} s`);
+    s.check('and one at a time', sent.every((e, i) => !i || e.t >= sent[i - 1].done));
+    s.send('logout'); s.check('logging out deletes the folder', await until(() => !fs.existsSync(folder))); await sleep(1000); s.check('and it stays deleted', !fs.existsSync(folder)); await s.end();
+  } finally {
+    for (const r of rooms) await r.end().catch(() => {}); for (const id of made) await api(admin, 'users.delete', { userId: id }).catch(() => {});
+    fs.rmSync(data, { recursive: true, force: true });
+  }
+};
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

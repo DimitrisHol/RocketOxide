@@ -12,6 +12,7 @@ use crate::settings::Settings;
 use crate::taskbar;
 use crate::themes;
 use crate::zoom::{self, unit};
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -24,7 +25,7 @@ use raw_window_handle::RawWindowHandle;
 use rocketoxide_core::engine::{Command, Event, Handle, TRIAL_OVER};
 use rocketoxide_core::files::{Attachment, Progress, Wanted};
 use rocketoxide_core::markup::Target;
-use rocketoxide_core::model::{Card, File, Message, Notification, Person, RoomKind, Status};
+use rocketoxide_core::model::{Card, File, Message, Notification, Person, Rights, Role as ChatRole, RoomKind, Roster, Status};
 use rocketoxide_core::store::{Hit, Room, Store, fold};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod about;
 mod arts;
 mod drag;
 mod home;
@@ -55,6 +57,7 @@ mod writing;
 pub use list::ToggleList;
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use members::ShowMembers;
+pub use about::DescribeChat;
 pub use within::{FindInChat, Newer, Older};
 pub use writing::{Down, Take, Up};
 
@@ -171,6 +174,14 @@ pub struct ChatWindow {
     list_hidden: bool,
     picker: Option<picker::Picker>,
     menu: Option<menu::Menu>,
+    /// The open menu was made before it was known what the user may do.
+    unsure: Option<(menu::Subject, Point<Pixels>)>,
+    /// What the server allows, once it was asked.
+    rights: Option<Rights>,
+    /// The box with the topic and the announcement of a chat.
+    about: Option<about::About>,
+    /// The user is asked whether to really give up a role: in which chat, and which one.
+    leaving_role: Option<(String, ChatRole)>,
     /// Where the chat that is being dragged would land.
     target: Option<drag::Target>,
     /// The user is asked whether to really delete it.
@@ -281,7 +292,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
-            picker: None, menu: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            picker: None, menu: None, unsure: None, rights: None, about: None, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -365,7 +376,7 @@ impl ChatWindow {
                 avatars::forget(cx);
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
-                self.menu = None;
+                (self.menu, self.unsure, self.rights, self.about, self.leaving_role) = (None, None, None, None, None);
                 self.attached.clear();
                 self.uploads.clear();
                 clear_pop_ups(cx);
@@ -394,6 +405,12 @@ impl ChatWindow {
             }
             Event::People => self.more_people(cx),
             Event::Members { rid, result } => self.members_came(rid, result),
+            Event::Role { rid, uid, role, on } => self.role_changed(&rid, uid, role, on),
+            Event::RolesChanged(rid) => self.roles_changed(rid),
+            Event::Rights(rights) => {
+                self.rights = Some(rights);
+                self.menu_again(cx);
+            }
             Event::Upload { key, state, .. } => self.upload_changed(key, state),
             Event::Direct(rid) => {
                 self.expected = Some((rid, None));
@@ -808,7 +825,7 @@ impl ChatWindow {
         if self.searching {
             return self.end_search(window, cx);
         }
-        if self.viewing.take().is_some() {
+        if self.viewing.take().is_some() || self.about.take().is_some() || self.leaving_role.take().is_some() {
             self.focus_chat(window, cx);
             return cx.notify();
         }
@@ -1019,6 +1036,8 @@ impl Render for ChatWindow {
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))
+            .children(self.about.as_ref().and_then(|a| self.draw_about(a, cx)))
+            .children(self.leaving_role.as_ref().map(|(rid, role)| self.draw_leave_role(rid, *role, cx)))
             .children(self.draw_menu())
             .children(self.searching.then(|| self.draw_search(window, cx)))
             .child(self.themes.clone())

@@ -1,6 +1,7 @@
 //! The one door everything we ask of the server goes through. It exists to protect the server:
 //! only listed calls, few per minute, two at a time, and a full stop when the server struggles.
 
+use crate::model::Role;
 use rand::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -28,6 +29,17 @@ pub enum Call {
     /// Who is in a public chat, or in a private one.
     ChannelMembers,
     GroupMembers,
+    /// The same for who has a role there.
+    ChannelRoles,
+    GroupRoles,
+    /// Gives a role in a chat, or takes it away.
+    Role { role: Role, on: bool, private: bool },
+    Topic { private: bool },
+    Announcement { private: bool },
+    /// The user's own account, for the roles they have on the whole server.
+    Me,
+    /// Which roles may do what.
+    Permissions,
     Message,
     Settings,
     React,
@@ -57,6 +69,28 @@ impl Call {
             Self::Thread => "chat.getThreadMessages",
             Self::ChannelMembers => "channels.members",
             Self::GroupMembers => "groups.members",
+            Self::ChannelRoles => "channels.roles",
+            Self::GroupRoles => "groups.roles",
+            Self::Role { role, on, private } => match (role, on, private) {
+                (Role::Owner, true, false) => "channels.addOwner",
+                (Role::Owner, false, false) => "channels.removeOwner",
+                (Role::Owner, true, true) => "groups.addOwner",
+                (Role::Owner, false, true) => "groups.removeOwner",
+                (Role::Moderator, true, false) => "channels.addModerator",
+                (Role::Moderator, false, false) => "channels.removeModerator",
+                (Role::Moderator, true, true) => "groups.addModerator",
+                (Role::Moderator, false, true) => "groups.removeModerator",
+                (Role::Leader, true, false) => "channels.addLeader",
+                (Role::Leader, false, false) => "channels.removeLeader",
+                (Role::Leader, true, true) => "groups.addLeader",
+                (Role::Leader, false, true) => "groups.removeLeader",
+            },
+            Self::Topic { private: false } => "channels.setTopic",
+            Self::Topic { private: true } => "groups.setTopic",
+            Self::Announcement { private: false } => "channels.setAnnouncement",
+            Self::Announcement { private: true } => "groups.setAnnouncement",
+            Self::Me => "me",
+            Self::Permissions => "permissions.listAll",
             Self::Message => "chat.getMessage",
             Self::Settings => "settings.public",
             Self::React => "chat.react",
@@ -75,7 +109,7 @@ impl Call {
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Role { .. } | Self::Topic { .. } | Self::Announcement { .. } | Self::Media | Self::MediaConfirm)
     }
 }
 

@@ -96,6 +96,8 @@ pub struct Subscription {
     /// False when the user has hidden the chat from their list.
     pub open: bool,
     pub favourite: bool,
+    /// The user's own roles in this chat.
+    pub roles: Vec<String>,
 }
 
 impl Subscription {
@@ -112,6 +114,7 @@ impl Subscription {
             alert: v["alert"].as_bool().unwrap_or(false),
             open: v["open"].as_bool().unwrap_or(true),
             favourite: v["f"].as_bool().unwrap_or(false),
+            roles: words(&v["roles"]),
         })
     }
 }
@@ -125,6 +128,9 @@ pub struct RoomInfo {
     pub last_message: Option<Message>,
     /// Whether it is the main room of a team. `None` when we were not told.
     pub team: Option<bool>,
+    /// Empty when there is none, and `None` when we were not told.
+    pub topic: Option<String>,
+    pub announcement: Option<String>,
 }
 
 impl RoomInfo {
@@ -135,7 +141,91 @@ impl RoomInfo {
             uids: v["uids"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             last_message: Message::parse(&v["lastMessage"]),
             team: Some(v["teamMain"].as_bool().unwrap_or(false)),
+            topic: Some(text(v, "topic").unwrap_or_default()),
+            announcement: Some(text(v, "announcement").unwrap_or_default()),
         })
+    }
+}
+
+/// The two texts about a chat that can be changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Topic,
+    Announcement,
+}
+
+/// The roles in a chat that the app shows and can change, the highest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Role {
+    Owner,
+    Moderator,
+    Leader,
+}
+
+impl Role {
+    pub const ALL: [Self; 3] = [Self::Owner, Self::Moderator, Self::Leader];
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "owner" => Some(Self::Owner),
+            "moderator" => Some(Self::Moderator),
+            "leader" => Some(Self::Leader),
+            _ => None,
+        }
+    }
+}
+
+/// Who is in a chat with several people.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Roster {
+    /// Up to a few hundred of them.
+    pub people: Vec<(Person, Status)>,
+    pub total: usize,
+    /// The roles of those who have one, by user id.
+    pub roles: Vec<(String, Vec<Role>)>,
+}
+
+impl Roster {
+    /// From the answer of `channels.roles`.
+    pub fn parse_roles(answer: &Value) -> Vec<(String, Vec<Role>)> {
+        list(&answer["roles"]).filter_map(|v| {
+            let roles: Vec<Role> = list(&v["roles"]).filter_map(|r| Role::from_code(r.as_str()?)).collect();
+            Some((text(&v["u"], "_id")?, roles)).filter(|(_, r)| !r.is_empty())
+        }).collect()
+    }
+}
+
+/// What the app may want to know whether the user is allowed to do in a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Right {
+    EditRoom,
+    SetOwner,
+    SetModerator,
+    SetLeader,
+    PinMessage,
+}
+
+impl Right {
+    const ALL: [(Self, &str); 5] = [(Self::EditRoom, "edit-room"), (Self::SetOwner, "set-owner"), (Self::SetModerator, "set-moderator"), (Self::SetLeader, "set-leader"), (Self::PinMessage, "pin-message")];
+}
+
+/// The user's own roles on the whole server, and which roles may do the things in [`Right`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rights {
+    mine: Vec<String>,
+    by: [Vec<String>; 5],
+}
+
+impl Rights {
+    /// From the answers of `me` and `permissions.listAll`.
+    pub fn parse(me: &Value, permissions: &Value) -> Self {
+        let by = Right::ALL.map(|(_, name)| list(&permissions["update"]).find(|p| p["_id"] == name).map_or_else(Vec::new, |p| words(&p["roles"])));
+        Self { mine: words(&me["roles"]), by }
+    }
+
+    /// `in_chat` are the user's own roles in the chat in question.
+    pub fn may(&self, right: Right, in_chat: &[String]) -> bool {
+        self.by[right as usize].iter().any(|r| self.mine.contains(r) || in_chat.contains(r))
     }
 }
 
@@ -451,6 +541,10 @@ fn list(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 
+fn words(v: &Value) -> Vec<String> {
+    list(v).filter_map(|w| w.as_str().map(str::to_owned)).collect()
+}
+
 fn text(v: &Value, key: &str) -> Option<String> {
     v[key].as_str().map(str::to_owned)
 }
@@ -515,6 +609,36 @@ mod tests {
         for ms in [0, 951_782_400_000, 1_709_209_845_678, 1_798_000_000_001] {
             assert_eq!(time(&json!(to_iso(ms))), Some(ms));
         }
+    }
+
+    #[test]
+    fn reads_what_is_said_about_a_chat_and_the_users_roles_there() {
+        let s = Subscription::parse(&json!({"rid":"r","t":"p","name":"x","roles":["owner","leader"]})).unwrap();
+        assert_eq!(s.roles, ["owner", "leader"]);
+        assert!(Subscription::parse(&json!({"rid":"r","t":"c","name":"x"})).unwrap().roles.is_empty());
+        let room = RoomInfo::parse(&json!({"_id":"r","topic":"Plans","announcement":"Friday"})).unwrap();
+        assert_eq!((room.topic.as_deref(), room.announcement.as_deref()), (Some("Plans"), Some("Friday")));
+        let bare = RoomInfo::parse(&json!({"_id":"r"})).unwrap();
+        assert_eq!((bare.topic.as_deref(), bare.announcement.as_deref()), (Some(""), Some("")), "a removed one is left out");
+    }
+
+    #[test]
+    fn reads_the_roles_of_the_people_in_a_chat() {
+        let answer = json!({"roles":[{"u":{"_id":"a"},"roles":["owner","leader"]},{"u":{"_id":"b"},"roles":["special"]},{"u":{"_id":"c"},"roles":["moderator"]}]});
+        assert_eq!(Roster::parse_roles(&answer), [("a".to_owned(), vec![Role::Owner, Role::Leader]), ("c".to_owned(), vec![Role::Moderator])]);
+        assert_eq!([Role::Leader, Role::Owner, Role::Moderator].iter().min(), Some(&Role::Owner), "the highest comes first");
+    }
+
+    #[test]
+    fn rights_come_from_the_users_roles_on_the_server_and_in_the_chat() {
+        let permissions = json!({"update":[{"_id":"edit-room","roles":["admin","owner","moderator"]},{"_id":"set-owner","roles":["admin","owner"]},{"_id":"other","roles":["user"]}]});
+        let (owner, moderator, none) = (["owner".to_owned()], ["moderator".to_owned()], []);
+        let user = Rights::parse(&json!({"roles":["user"]}), &permissions);
+        assert!(user.may(Right::EditRoom, &owner) && user.may(Right::EditRoom, &moderator) && user.may(Right::SetOwner, &owner));
+        assert!(!user.may(Right::SetOwner, &moderator) && !user.may(Right::EditRoom, &none) && !user.may(Right::PinMessage, &owner));
+        let admin = Rights::parse(&json!({"roles":["user","admin"]}), &permissions);
+        assert!(admin.may(Right::SetOwner, &none));
+        assert!(!Rights::default().may(Right::EditRoom, &owner), "nothing is allowed while nothing is known");
     }
 
     fn message(more: Value) -> Message {

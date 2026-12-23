@@ -2,7 +2,7 @@
 
 use crate::avatars::{Avatar, Told};
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
-use crate::model::{Message, Person, RoomInfo, Rules, Status, Subscription, time, to_iso};
+use crate::model::{Detail, Message, Person, Rights, Role, RoomInfo, Roster, Rules, Status, Subscription, time, to_iso};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
 use serde_json::{Value, json};
@@ -476,9 +476,9 @@ impl Api {
         Ok((all, complete))
     }
 
-    /// Who is in a chat, up to a few hundred, and how many there are. The newer call that also knows the owners is not
-    /// used, because it can make the server write to its database.
-    pub async fn members(&self, s: &Session, rid: &str, private: bool) -> Result<(Vec<(Person, Status)>, usize), Error> {
+    /// Who is in a chat, up to a few hundred, how many there are, and who has a role there. The newer call that gives
+    /// all of it is not used, because it can make the server write to its database.
+    pub async fn members(&self, s: &Session, rid: &str, private: bool) -> Result<Roster, Error> {
         let (call, mut all, mut asked) = (if private { Call::GroupMembers } else { Call::ChannelMembers }, vec![], 0);
         loop {
             let query = [("roomId", rid.to_owned()), ("count", MEMBERS.to_string()), ("offset", asked.to_string())];
@@ -488,9 +488,31 @@ impl Api {
             asked += page.len();
             let total = r["total"].as_u64().map_or(asked, |n| n as usize);
             if page.is_empty() || asked >= total || asked >= MEMBERS * MEMBER_PAGES {
-                return Ok((all, total));
+                let call = if private { Call::GroupRoles } else { Call::ChannelRoles };
+                let r = self.send(&s.server, Some(s), call, Who::User, &[("roomId", rid.to_owned())], None, || ()).await?;
+                return Ok(Roster { people: all, total, roles: Roster::parse_roles(&r) });
             }
         }
+    }
+
+    pub async fn rights(&self, s: &Session) -> Result<Rights, Error> {
+        let me = self.send(&s.server, Some(s), Call::Me, Who::User, &[], None, || ()).await?;
+        let permissions = self.send(&s.server, Some(s), Call::Permissions, Who::User, &[], None, || ()).await?;
+        Ok(Rights::parse(&me, &permissions))
+    }
+
+    /// Changes the topic or the announcement. An empty text removes it.
+    pub async fn describe(&self, s: &Session, rid: &str, private: bool, what: Detail, text: &str) -> Result<(), Error> {
+        let (call, body) = match what {
+            Detail::Topic => (Call::Topic { private }, json!({ "roomId": rid, "topic": text })),
+            Detail::Announcement => (Call::Announcement { private }, json!({ "roomId": rid, "announcement": text })),
+        };
+        self.send(&s.server, Some(s), call, Who::User, &[], Some(body), || ()).await.map(|_| ())
+    }
+
+    pub async fn set_role(&self, s: &Session, rid: &str, private: bool, uid: &str, role: Role, on: bool) -> Result<(), Error> {
+        let call = Call::Role { role, on, private };
+        self.send(&s.server, Some(s), call, Who::User, &[], Some(json!({ "roomId": rid, "userId": uid })), || ()).await.map(|_| ())
     }
 
     pub async fn rules(&self, s: &Session) -> Result<Rules, Error> {

@@ -99,12 +99,14 @@ pub enum Command {
     /// The user pressed "try again" after the app stopped itself.
     Resume,
     Logout,
+    /// The user's own status.
+    SetStatus(Status),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     LoggedOut { reason: Option<String>, code_needed: bool },
-    LoggedIn { username: String, server: String },
+    LoggedIn { username: String, uid: String, server: String },
     Connecting,
     Online,
     Offline { retry_in: Duration },
@@ -168,7 +170,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>), Box<d
         let engine = Engine {
             store, api: Api::new(gate.clone()), gate, events, remember: config.remember && config.trial.is_none(), read_only: config.read_only || config.trial.is_some(), trial: config.trial.map(|t| t.time), ends: None, session: None, live: None, connected: false, synced: false,
             syncing: false, cursor: None, open: vec![], current: HashSet::new(), checked: HashSet::new(),
-            refused: HashSet::new(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
+            refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             data: config.data.clone(), wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
             rules: None, people: HashSet::new(), threads: HashSet::new(),
@@ -195,6 +197,8 @@ enum Done {
     Upload(Result<Option<Message>, NotSent>),
     Rules(Result<Rules, Error>),
     Thread { id: String, rid: String, epoch: u32, result: Result<(Vec<Message>, bool), Error> },
+    /// The status was set, or not.
+    Status { before: Status, chosen: Status, result: Result<(), Error> },
     /// A message was changed, or not. `before` is how it was.
     Changed { before: Box<Message>, what: &'static str, result: Result<(), Error> },
     /// A hidden chat was asked for.
@@ -288,6 +292,8 @@ struct Engine {
     /// Chats whose newest page was compared with the server on this connection, for edits and deletions.
     checked: HashSet<String>,
     refused: HashSet<String>,
+    /// The user's own status, as far as known.
+    mine: Status,
     jobs: FuturesUnordered<LocalBoxFuture<'static, (u32, Done)>>,
     pages: Vec<PageJob>,
     /// Goes up at every login and logout, so late answers for another session are thrown away.
@@ -401,7 +407,7 @@ impl Engine {
         let (out, events) = unbounded_channel();
         tokio::task::spawn_local(live::run(s.clone(), self.gate.clone(), asked, out));
         self.live = Some(LiveLink { asks, events });
-        self.tell(Event::LoggedIn { username: s.username.clone(), server: s.server.clone() });
+        self.tell(Event::LoggedIn { username: s.username.clone(), uid: s.uid.clone(), server: s.server.clone() });
         self.tell(Event::Rooms);
         self.tell(Event::Connecting);
         self.session = Some(s);
@@ -427,6 +433,7 @@ impl Engine {
         self.cursor = None;
         self.open.clear();
         self.refused.clear();
+        self.mine = Status::default();
         if let Some(s) = self.session.take() {
             if let Ok(c) = credential(&s.server, &s.uid) {
                 let _ = c.delete_credential();
@@ -565,7 +572,7 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Show(_) | Command::Unread { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
@@ -619,6 +626,20 @@ impl Engine {
                     self.job(async move {
                         let result = api.react(&s, &id, &emoji, on).await;
                         Done::Changed { before: Box::new(before), what: "Your reaction was not saved.", result }
+                    });
+                }
+            },
+            Command::SetStatus(chosen) => if let Some(s) = self.session.clone() {
+                if let Some(why) = self.cannot_change() {
+                    return self.unchanged(&why);
+                }
+                let before = self.mine;
+                if chosen != before {
+                    self.statuses(vec![(s.uid.clone(), chosen)]);
+                    let api = self.api.clone();
+                    self.job(async move {
+                        let result = api.set_status(&s, chosen).await;
+                        Done::Status { before, chosen, result }
                     });
                 }
             },
@@ -966,7 +987,12 @@ impl Engine {
                 self.photos.ready = true;
                 let (people, statuses): (Vec<Person>, Vec<Status>) = list.into_iter().map(|(p, s, _)| (p, s)).unzip();
                 self.store.save_people(&people)?;
-                self.tell(Event::Statuses(people.into_iter().map(|p| p.uid).zip(statuses).collect()));
+                let mut list: Vec<_> = people.into_iter().map(|p| p.uid).zip(statuses).collect();
+                // Who is offline is left out, and that may be the user.
+                if let Some(me) = self.session.as_ref().map(|s| &s.uid).filter(|me| list.iter().all(|(uid, _)| uid != *me)) {
+                    list.push((me.clone(), Status::Offline));
+                }
+                self.statuses(list);
             }
             Done::Presence(Err(e)) => {
                 self.photos.ready = true;
@@ -1033,6 +1059,15 @@ impl Engine {
             }
             Done::Rules(Ok(r)) => self.rules = Some(r),
             Done::Rules(Err(e)) => self.trouble(e)?, // quotes then use the address the user typed
+            Done::Status { result: Ok(()), .. } => {}
+            Done::Status { before, chosen, result: Err(e) } => {
+                // Unless it has been changed again meanwhile.
+                if let Some(me) = self.session.as_ref().filter(|_| self.mine == chosen).map(|s| s.uid.clone()) {
+                    self.statuses(vec![(me, before)]);
+                }
+                self.unchanged(&format!("Your status was not changed. {e}"))?;
+                self.trouble(e)?;
+            }
             Done::Changed { result: Ok(()), .. } => {}
             Done::Changed { before, what, result: Err(e) } => {
                 self.change_back(&before, &format!("{what} {e}"))?;
@@ -1106,6 +1141,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Passes statuses on, and notes the user's own.
+    fn statuses(&mut self, list: Vec<(String, Status)>) {
+        let me = self.session.as_ref().map(|s| &s.uid);
+        if let Some((_, status)) = list.iter().find(|(uid, _)| Some(uid) == me) {
+            self.mine = *status;
+        }
+        self.tell(Event::Statuses(list));
+    }
+
     // ---- live events
 
     fn live_event(&mut self, e: Live) -> Stored {
@@ -1166,7 +1210,7 @@ impl Engine {
                 self.answered(change, result)?;
             },
             Live::Avatar(who, etag) => self.photos.learn(who, Told::new(etag, Told::No)),
-            Live::Status(uid, status) => self.tell(Event::Statuses(vec![(uid, status)])),
+            Live::Status(uid, status) => self.statuses(vec![(uid, status)]),
             Live::Typing { rid, thread, who, on } => if self.session.as_ref().is_some_and(|s| s.username != who) {
                 self.tell(Event::Typing { rid, thread, who, on });
             },

@@ -19,6 +19,8 @@ pub enum Call {
     Subscriptions,
     Rooms,
     Presence,
+    /// The user's own status.
+    SetStatus,
     /// A chat's messages, asked for the way the official client does. The server counts these per login and
     /// for 10 seconds, and not per network address for a minute like its other calls.
     History,
@@ -46,6 +48,7 @@ impl Call {
             Self::Subscriptions => "subscriptions.get",
             Self::Rooms => "rooms.get",
             Self::Presence => "users.presence",
+            Self::SetStatus => "users.setStatus",
             Self::History => "method.call/loadHistory",
             Self::Thread => "chat.getThreadMessages",
             Self::Message => "chat.getMessage",
@@ -65,7 +68,7 @@ impl Call {
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::History | Self::React | Self::Delete | Self::Show | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Media | Self::MediaConfirm)
     }
 }
 

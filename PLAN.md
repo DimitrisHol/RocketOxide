@@ -50,6 +50,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 16. **Two chats side by side,** each with its own message box, thread and search. The keys go to the side with the line on top. Both count as read while they are in view. Below 900 pixels only that side shows. The code allows for more than two.
 17. **Hiding the chat list** with Ctrl+B. Ctrl+K brings it back until the search is over. While it is hidden, a line above the chat says when the app is offline.
 18. **Teams, Channels and Direct messages** as in the official client, each with the newest chats first. A click on a heading folds it, and it stays that way. Unread chats keep their place. Small icons tell teams, channels and private groups apart.
+19. **Your own photo, name and status** at the bottom of the chat list. A click there sets Online, Away, Busy or Offline, and a change made in another client shows too.
 
 **After that:** commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 

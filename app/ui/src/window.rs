@@ -14,7 +14,7 @@ use crate::themes;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -82,6 +82,8 @@ const NOTICE: Duration = Duration::from_secs(8);
 const PASSING: Duration = Duration::from_millis(200);
 /// The setting that says which groups of the chat list are folded.
 const FOLDED: &str = "folded_groups";
+/// The statuses the user can choose.
+const STATUSES: [(Status, &str); 4] = [(Status::Online, "Online"), (Status::Away, "Away"), (Status::Busy, "Busy"), (Status::Offline, "Offline")];
 
 pub struct Problem(pub SharedString);
 
@@ -144,6 +146,8 @@ pub struct ChatWindow {
     engine: Handle,
     store: Store,
     session: Option<SharedString>,
+    /// The user's own id on the server.
+    me: String,
     connection: Connection,
     login: Login,
     rooms: Vec<Room>,
@@ -263,7 +267,7 @@ impl ChatWindow {
         Self::listen(events, cx);
         let first = panes::Pane::new(window, cx);
         Self {
-            engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
+            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: list::was_hidden(cx), peek: false, search,
             picker: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
@@ -326,8 +330,9 @@ impl ChatWindow {
 
     fn event(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
-            Event::LoggedIn { username, .. } => {
+            Event::LoggedIn { username, uid, .. } => {
                 self.session = Some(username.into());
+                self.me = uid;
                 self.drafts = self.store.drafts().unwrap_or_default().into_iter().collect();
                 (self.login.busy, self.login.error, self.login.code_needed) = (false, None, false);
                 self.take_keyboard(cx);
@@ -1018,12 +1023,41 @@ impl ChatWindow {
             .child(div().key_context("ChatSearch").p_2().child(Input::new(&self.search).id("search").small().cleanable(true).aria_label("Search").prefix(Icon::new(IconName::Search).small().text_color(muted))))
             .children(self.draw_connection(cx))
             .child(list.flex_1().min_h_0().pb_2())
-            .child(h_flex().flex_none().px_3().py_1().gap_2().border_t_1().border_color(border).text_xs().text_color(muted)
-                .child(div().flex_1().min_w_0().truncate().child(if done < total { format!("Storing recent history: {done} of {total} chats") } else { self.session.clone().unwrap_or_default().to_string() }))
+            .child(div().flex_none().px_2().pt_1().border_t_1().border_color(border).child(self.draw_profile(cx)))
+            .child(h_flex().flex_none().px_3().pb_1().gap_2().text_xs().text_color(muted)
+                .child(div().flex_1().min_w_0().truncate().when(done < total && !self.leaving, |d| d.child(format!("Storing recent history: {done} of {total} chats"))))
                 .child(themes::button(&self.themes))
                 .children((!self.leaving).then(actions::button)) // the question needs the room
                 .child(Button::new("log-out").ghost().xsmall().label(if self.leaving { "Delete stored messages and log out?" } else { "Log out" })
                     .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)))))
+    }
+
+    /// The user's photo, name and status. A click on it sets another status.
+    fn draw_profile(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let username = self.session.clone().unwrap_or_default();
+        let name = self.store.name_of(&username).ok().flatten().unwrap_or_else(|| username.to_string());
+        let status = self.statuses.get(&self.me).copied().unwrap_or_default();
+        let word = STATUSES.iter().find(|(s, _)| *s == status).map_or("", |(_, word)| word);
+        let row = h_flex().w_full().gap_2().text_sm()
+            .child(avatars::person(&username, &name, 24., cx))
+            .child(avatars::dot(status, cx))
+            .child(div().min_w_0().truncate().child(name.clone()))
+            .child(div().flex_none().text_xs().text_color(t.muted_foreground).child(word));
+        let label = format!("{name}, {word}");
+        if self.read_only {
+            return div().id("profile").aria_label(label).px_1().py_1().child(row).test_support().into_any_element();
+        }
+        let this = cx.weak_entity();
+        Button::new("profile").ghost().w_full().h(px(32.)).px_1().accessibility_label(label).child(row)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                STATUSES.iter().fold(menu, |menu, &(choice, word)| {
+                    let this = this.clone();
+                    menu.item(PopupMenuItem::element(move |_, cx| h_flex().id(word).gap_2().child(avatars::dot(choice, cx)).child(word).test_support())
+                        .checked(choice == status)
+                        .on_click(move |_, _, cx| { this.update(cx, |this, _| this.engine.send(Command::SetStatus(choice))).ok(); }))
+                })
+            }).into_any_element()
     }
 
     fn draw_connection(&self, cx: &mut Context<Self>) -> Option<Div> {

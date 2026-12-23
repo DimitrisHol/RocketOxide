@@ -48,6 +48,15 @@ impl Status {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Away => "away",
+            Self::Busy => "busy",
+            Self::Offline => "offline",
+        }
+    }
+
     /// The live connection sends statuses as numbers.
     pub fn from_number(n: i64) -> Self {
         match n {

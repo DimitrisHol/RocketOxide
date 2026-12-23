@@ -116,12 +116,7 @@ pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
         }
     };
     let sign = match (room.kind, room.several()) {
-        (RoomKind::Direct, None) => div().size(px(8.)).rounded_full().map(|d| match status {
-            Status::Online => d.bg(t.success),
-            Status::Away => d.bg(t.warning),
-            Status::Busy => d.bg(t.danger),
-            Status::Offline => d.border_1().border_color(t.muted_foreground),
-        }).into_any_element(),
+        (RoomKind::Direct, None) => dot(status, cx).into_any_element(),
         (kind, several) => icon(match (kind, room.team) {
             _ if several.is_some() => "message-circle",
             (RoomKind::Group, true) => "users-lock",
@@ -132,6 +127,17 @@ pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
     };
     div().flex_none().flex().items_center().gap_1p5().child(picture)
         .child(div().size(px(16.)).flex_none().flex().items_center().justify_center().child(sign)).into_any_element()
+}
+
+/// How someone is: a coloured dot, or a ring for offline.
+pub fn dot(status: Status, cx: &App) -> Div {
+    let t = cx.theme();
+    div().size(px(8.)).flex_none().rounded_full().map(|d| match status {
+        Status::Online => d.bg(t.success),
+        Status::Away => d.bg(t.warning),
+        Status::Busy => d.bg(t.danger),
+        Status::Offline => d.border_1().border_color(t.muted_foreground),
+    })
 }
 
 /// What stands in for a photo: some letters on their own colour.

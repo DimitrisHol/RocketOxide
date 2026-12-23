@@ -440,6 +440,11 @@ impl Api {
             .filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str()?), u["avatarETag"].as_str().map(str::to_owned)))).collect())
     }
 
+    /// The status text stays as it is.
+    pub async fn set_status(&self, s: &Session, status: Status) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::SetStatus, Who::User, &[], Some(json!({ "status": status.name() })), || ()).await.map(|_| ())
+    }
+
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.
     pub async fn history(&self, s: &Session, rid: &str, before: Option<i64>, who: Who, on_sent: impl FnOnce()) -> Result<Vec<Message>, Error> {
         // The server leaves out what was written at the end itself, so the end is one later.

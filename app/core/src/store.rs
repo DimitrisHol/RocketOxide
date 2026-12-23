@@ -430,6 +430,16 @@ impl Store {
                 Ok(Hit { message: message(r)?, room: r.get(11)?, kind: RoomKind::from_code(&r.get::<_, String>(12)?).unwrap_or(RoomKind::Channel) })
             })?.collect()
     }
+
+    /// The same in one chat, the newest first.
+    pub fn search_in(&self, rid: &str, typed: &str, limit: usize) -> Result<Vec<Message>> {
+        let Some(query) = fts_query(typed) else { return Ok(Vec::new()) };
+        // Most of what fits is in other chats, and the index tells that without reading those messages.
+        self.db.prepare_cached(&format!("SELECT {MESSAGE} FROM (SELECT t.rowid n FROM message_text t WHERE t.message_text MATCH ?
+                AND EXISTS (SELECT 1 FROM message x INDEXED BY message_by_room WHERE x.rid = ? AND x.n = t.rowid) ORDER BY t.rowid DESC LIMIT ?) f
+            JOIN message m ON m.n = f.n ORDER BY m.n DESC"))?
+            .query_map(params![query, rid, limit as i64], message)?.collect()
+    }
 }
 
 fn room(r: &Row) -> Result<Room> {
@@ -655,6 +665,18 @@ mod tests {
         s.set_outgoing("y", Some("no answer")).unwrap();
         s.save_page("r", &[msg("x", 50, "x"), msg("y", 60, "y")], None, 100).unwrap();
         assert_eq!(s.outbox("r").unwrap(), []);
+    }
+
+    #[test]
+    fn searches_in_one_chat_only() {
+        let mut s = store();
+        s.save_subscriptions(&[sub("other")]).unwrap();
+        s.save_live(&msg("a", 5, "the printer"), true).unwrap();
+        s.save_live(&msg("b", 6, "a Printer again"), true).unwrap();
+        s.save_live(&Message { rid: "other".into(), ..msg("c", 7, "printer elsewhere") }, true).unwrap();
+        assert_eq!(ids(s.search_in("r", "print", 10).unwrap()), ["b", "a"]);
+        assert_eq!(ids(s.search_in("r", "print", 1).unwrap()), ["b"]);
+        assert!(s.search_in("r", " ", 10).unwrap().is_empty());
     }
 
     #[test]

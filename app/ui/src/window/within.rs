@@ -1,0 +1,152 @@
+//! Search in the open chat: a line under its name, and the messages found below it.
+
+use super::*;
+use crate::format::day;
+
+actions!(within, [FindInChat, Older, Newer]);
+
+pub(super) fn keys() -> [KeyBinding; 3] {
+    let here = Some("ChatFind > Input");
+    [KeyBinding::new("ctrl-f", FindInChat, None), KeyBinding::new("down", Older, here), KeyBinding::new("up", Newer, here)]
+}
+
+const LIMIT: usize = 500;
+const LINE: f32 = 44.;
+/// So many lines of the list are in view, and the rest of the room is for the chat itself.
+const VISIBLE: usize = 5;
+
+pub(super) struct Within {
+    pub(super) rid: String,
+    input: Entity<InputState>,
+    /// The newest first. None until something was typed.
+    hits: Option<Vec<Message>>,
+    /// What they were found with.
+    typed: SharedString,
+    /// The one that is shown in the chat.
+    chosen: Option<usize>,
+    scroll: UniformListScrollHandle,
+    /// Counts the letters typed, so that a late answer to an earlier one is not shown.
+    serial: u64,
+    _typed: Subscription,
+}
+
+impl ChatWindow {
+    pub(super) fn find_in_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rid) = self.open.clone() else { return self.search.update(cx, |f, cx| f.focus(window, cx)) };
+        if self.within.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search in this chat"));
+            let typed = cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| match e {
+                InputEvent::Change => this.look_within(cx),
+                InputEvent::PressEnter { shift, .. } => this.step_within(if *shift { -1 } else { 1 }, window, cx),
+                _ => {}
+            });
+            self.within = Some(Within { rid, input, hits: None, typed: "".into(), chosen: None, scroll: UniformListScrollHandle::new(), serial: 0, _typed: typed });
+        }
+        self.focus_within(window, cx);
+        cx.notify();
+    }
+
+    fn focus_within(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(w) = &self.within {
+            w.input.update(cx, |f, cx| f.focus(window, cx));
+        }
+    }
+
+    fn look_within(&mut self, cx: &mut Context<Self>) {
+        let Some(w) = &mut self.within else { return };
+        let (started, typed, rid) = (Instant::now(), w.input.read(cx).value().to_string(), w.rid.clone());
+        w.serial += 1;
+        let serial = w.serial;
+        if typed.trim().is_empty() {
+            (w.hits, w.chosen) = (None, None);
+            return cx.notify();
+        }
+        let store = self.search_store.clone();
+        cx.spawn(async move |this, cx| {
+            let (hits, typed, database) = cx.background_executor().spawn(async move {
+                let t = Instant::now();
+                (store.lock().unwrap().search_in(&rid, &typed, LIMIT).unwrap_or_default(), typed, t.elapsed())
+            }).await;
+            this.update(cx, |this, cx| if let Some(w) = this.within.as_mut().filter(|w| w.serial == serial) {
+                (w.hits, w.typed, w.chosen) = (Some(hits), typed.into(), None);
+                w.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.timing = Some(Timing { what: "find", started, database, work: started.elapsed() });
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    /// Goes to an older or a newer message that was found, and shows it in the chat.
+    pub(super) fn step_within(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = &self.within else { return };
+        let count = w.hits.as_ref().map_or(0, Vec::len);
+        let next = match w.chosen { Some(i) => i as isize + by, None => 0 };
+        if next >= 0 && (next as usize) < count {
+            self.show_within(next as usize, window, cx);
+        }
+    }
+
+    fn show_within(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = &mut self.within else { return };
+        let Some(m) = w.hits.as_ref().and_then(|h| h.get(i)).cloned() else { return };
+        w.chosen = Some(i);
+        w.scroll.scroll_to_item(i, ScrollStrategy::Center);
+        self.open_chat(m.rid.clone(), Some(&m), window, cx);
+        self.focus_within(window, cx);
+    }
+
+    /// True when it was open.
+    pub(super) fn close_within(&mut self) -> bool {
+        self.within.take().is_some()
+    }
+
+    pub(super) fn draw_within(&self, room: &Room, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let w = self.within.as_ref()?;
+        let t = cx.theme();
+        let (muted, border) = (t.muted_foreground, t.border);
+        let count = w.hits.as_ref().map_or(0, Vec::len);
+        let words: Option<SharedString> = w.hits.as_ref().map(|_| match (count, w.chosen) {
+            (0, _) => "Nothing found".into(),
+            (LIMIT.., None) => format!("The newest {LIMIT}").into(),
+            (LIMIT.., Some(i)) => format!("{} of {LIMIT}+", i + 1).into(),
+            (_, None) => format!("{count} found").into(),
+            (_, Some(i)) => format!("{} of {count}", i + 1).into(),
+        });
+        // Older history may never have been fetched, and then "nothing found" says little.
+        let back = room.coverage.as_ref().filter(|c| c.has_older && w.hits.is_some())
+            .map(|c| format!("Messages before {} are not stored on this PC, so they were not searched.", day(c.from)));
+        let step = |id: &'static str, name, tip, by: isize| Button::new(id).ghost().small().icon(name).tooltip(tip).disabled(count == 0)
+            .on_click(cx.listener(move |this, _, window, cx| this.step_within(by, window, cx)));
+        let (newer, older) = (step("newer", IconName::ChevronUp, "Newer (Up)", -1), step("older", IconName::ChevronDown, "Older (Down or Enter)", 1));
+        let shown = count.min(VISIBLE);
+        Some(v_flex().id("find").key_context("ChatFind").flex_none().px_5().py_2().gap_1().border_b_1().border_color(border)
+            .on_action(cx.listener(|this, _: &Older, window, cx| this.step_within(1, window, cx)))
+            .on_action(cx.listener(|this, _: &Newer, window, cx| this.step_within(-1, window, cx)))
+            .child(h_flex().gap_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&w.input).id("find-in-chat").small().aria_label("Search in this chat").prefix(Icon::new(IconName::Search).small().text_color(muted))))
+                .children(words.map(|n| div().flex_none().px_2().text_xs().text_color(muted).child(n)))
+                .child(newer).child(older)
+                .child(Button::new("close-find").ghost().small().icon(IconName::Close).tooltip("Close (Esc)").on_click(cx.listener(|this, _, window, cx| {
+                    this.close_within();
+                    this.focus_chat(window, cx);
+                    cx.notify();
+                }))))
+            .when(shown > 0, |d| d.child(div().h(px(LINE * shown as f32)).child(uniform_list("found-in-chat", count,
+                cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(i, cx)).collect::<Vec<_>>())).size_full().track_scroll(&w.scroll))))
+            .children(back.map(|b| div().text_xs().text_color(muted).child(b))))
+    }
+
+    fn draw_line(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let Some((w, m)) = self.within.as_ref().and_then(|w| Some((w, w.hits.as_ref()?.get(i)?))) else { return div().into_any_element() };
+        let (text, marks) = snippet(&m.all_text(), &w.typed);
+        let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
+        let chosen = w.chosen == Some(i);
+        v_flex().id(("hit", i)).h(px(LINE)).w_full().px_2().justify_center().rounded_md().text_sm().cursor_pointer()
+            .when(chosen, |d| d.bg(t.list_active)).when(!chosen, |d| d.hover(|d| d.bg(t.list_hover)))
+            .on_click(cx.listener(move |this, _, window, cx| this.show_within(i, window, cx)))
+            .child(h_flex().gap_2().text_xs().text_color(t.muted_foreground).child(div().flex_1().min_w_0().truncate().child(m.sender.clone())).child(short(m.ts)))
+            .child(div().truncate().child(StyledText::new(text).with_highlights(marks.into_iter().map(|r| (r, mark)))))
+            .test_support().into_any_element()
+    }
+}

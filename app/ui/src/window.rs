@@ -36,6 +36,7 @@ mod picker;
 mod sending;
 mod thread;
 mod typing;
+mod within;
 mod writing;
 
 actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread]);
@@ -43,7 +44,6 @@ actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, Nex
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-k", FocusSearch, None),
-        KeyBinding::new("ctrl-f", FocusSearch, None),
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
         KeyBinding::new("alt-u", MarkUnread, None),
@@ -52,6 +52,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", PreviousResult, Some("ChatSearch > Input")),
     ]);
     cx.bind_keys(writing::keys());
+    cx.bind_keys(within::keys());
 }
 
 /// Messages put on screen when a chat opens. More are added while scrolling back.
@@ -150,6 +151,7 @@ pub struct ChatWindow {
     error: Option<SharedString>,
 
     thread: Option<thread::Thread>,
+    within: Option<within::Within>,
     picker: Option<picker::Picker>,
     /// The message the next one will quote.
     quoting: Option<Message>,
@@ -269,7 +271,7 @@ impl ChatWindow {
             engine, store, session: None, connection: Connection::Connecting, login, rooms: vec![], hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), open: None, messages: vec![], rows: Rc::default(), marked: None, scroller,
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None, search,
-            thread: None, picker: None, quoting: None, editing: None, deleting: None, names: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            thread: None, within: None, picker: None, quoting: None, editing: None, deleting: None, names: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: UniformListScrollHandle::new(), composer, drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only,
             active: pretend_active().unwrap_or(window.is_window_active()), reading: None, held: None, kept: None, popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -546,6 +548,7 @@ impl ChatWindow {
 
     fn close_chat(&mut self, cx: &mut Context<Self>) {
         self.close_thread();
+        self.close_within();
         self.save_drafts();
         (self.quoting, self.editing, self.names) = (None, None, None);
         self.open = None;
@@ -583,6 +586,7 @@ impl ChatWindow {
         self.held = None;
         if self.open.as_ref() != Some(&rid) {
             self.close_thread();
+            self.close_within();
             (self.quoting, self.editing, self.names, self.expected) = (None, None, None, None);
             self.save_drafts();
             self.engine.send(Command::Open(Some(rid.clone())));
@@ -962,7 +966,7 @@ impl ChatWindow {
         if self.deleting.is_none() && self.picker.is_none() && self.found.is_none() && self.stop_editing(window, cx) {
             return;
         }
-        if self.deleting.take().is_some() || self.picker.take().is_some() || self.found.is_none() && (self.quoting.take().is_some() || self.close_thread()) {
+        if self.deleting.take().is_some() || self.picker.take().is_some() || self.found.is_none() && (self.quoting.take().is_some() || self.close_within() || self.close_thread()) {
             self.focus_chat(window, cx);
             return cx.notify();
         }
@@ -1161,7 +1165,9 @@ impl ChatWindow {
             .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| this.drop_files(Place::Chat, files, window, cx)))
             .child(h_flex().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(border)
                 .child(self.dot(room, cx)).child(div().font_semibold().truncate().child(room.display.clone()))
-                .child(div().flex_1()).children(note.map(|n| div().text_xs().text_color(muted).child(n))))
+                .child(div().flex_1()).children(note.map(|n| div().text_xs().text_color(muted).child(n)))
+                .child(Button::new("find").ghost().small().icon(IconName::Search).tooltip("Search in this chat (Ctrl+F)").on_click(cx.listener(|this, _, window, cx| this.find_in_chat(window, cx)))))
+            .children(self.draw_within(room, cx))
             .child(div().flex_1().min_h_0().child(
                 MessageScroller::new("messages", self.scroller.clone(), move |i, _, cx| match rows.get(i) {
                     Some(row) => rows::draw(row, matches!((row, &marked), (Row::Message { id, .. } | Row::Reply { id, .. }, Some(m)) if id == m), &tools, cx),
@@ -1228,6 +1234,7 @@ impl Render for ChatWindow {
         let t = cx.theme();
         h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |f, cx| f.focus(window, cx))))
+            .on_action(cx.listener(|this, _: &within::FindInChat, window, cx| this.find_in_chat(window, cx)))
             .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
             .on_action(cx.listener(|this, _: &NextResult, _, cx| this.step_result(1, cx)))
             .on_action(cx.listener(|this, _: &PreviousResult, _, cx| this.step_result(-1, cx)))

@@ -1,7 +1,7 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
-use crate::window::{self, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, RightPane, Split, Take, Timing, ToggleList, Up};
+use crate::window::{self, ByType, ClosePane, CloseSearch, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
 use crate::zoom::{self, Bigger, NormalSize, Smaller, unit};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -104,6 +104,8 @@ fn table() -> Vec<Entry> {
         entry("Writing", "Previous suggestion", Up).at("in the list of names or emoji").does(WriteMessage).writes(),
         entry("Writing", "Next suggestion", Down).at("in the list of names or emoji").does(WriteMessage).writes(),
         entry("Window", "Show or hide the chat list", ToggleList).also("sidebar side bar panel toggle"),
+        entry("Window", "Unread chats at the top, or in their place", UnreadFirst).also("chat list sort order filter arrange"),
+        entry("Window", "Group the chats by type, or show them in one list", ByType).also("chat list sort order filter arrange teams channels recent"),
         entry("Window", "Minimise the window", Minimize).also("minimize hide taskbar"),
         entry("Window", "Show the shortcuts", ShowActions).also("help keys actions"),
         entry("Window", "Bigger text", Bigger).also("font size zoom in increase larger"),
@@ -430,9 +432,9 @@ mod tests {
         assert_eq!(found("star", false), ["Add this chat to the favourites, or remove it", "Mark a theme as favourite"]);
         assert!(!found("star", true).contains(&"Add this chat to the favourites, or remove it"));
         assert_eq!(found("colour", false), ["Choose a theme"]);
-        assert_eq!(found("unread", false), ["Mark this chat as unread"]);
+        assert_eq!(found("unread", false), ["Mark this chat as unread", "Unread chats at the top, or in their place"]);
         assert!(found("theme nothing", false).is_empty(), "every word has to fit");
-        assert!(found("unread", true).is_empty() && found("send", true).is_empty(), "nothing that writes in read-only mode");
+        assert!(found("mark unread", true).is_empty() && found("send", true).is_empty(), "nothing that writes in read-only mode");
         assert!(found("log out", true) == ["Log out"]);
     }
 
@@ -465,7 +467,8 @@ mod tests {
         assert_eq!(shortcuts(&map, &Take), ["Enter", "Tab"]);
         assert!(shortcuts(&map, &SendFile).is_empty());
         for e in table() {
-            assert!(!shortcuts(&map, &*e.bound).is_empty() || ["Send a file", "Add this chat to the favourites, or remove it", "Hide this chat", "Log out"].contains(&e.name), "{} has lost its shortcut", e.name);
+            let none = ["Send a file", "Add this chat to the favourites, or remove it", "Hide this chat", "Unread chats at the top, or in their place", "Group the chats by type, or show them in one list", "Log out"];
+            assert!(!shortcuts(&map, &*e.bound).is_empty() || none.contains(&e.name), "{} has lost its shortcut", e.name);
         }
     }
 

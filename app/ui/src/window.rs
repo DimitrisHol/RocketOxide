@@ -52,7 +52,7 @@ mod typing;
 mod within;
 mod writing;
 
-pub use list::ToggleList;
+pub use list::{ByType, ToggleList, UnreadFirst};
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use members::ShowMembers;
 pub use within::{FindInChat, Newer, Older};
@@ -91,6 +91,8 @@ const NOTICE: Duration = Duration::from_secs(8);
 const PASSING: Duration = Duration::from_millis(200);
 /// The setting that says which groups of the chat list are folded.
 const FOLDED: &str = "folded_groups";
+/// How strong the names of chats with nothing new are, so that the others stand out.
+const READ: f32 = 0.75;
 /// The statuses the user can choose.
 const STATUSES: [(Status, &str); 4] = [(Status::Online, "Online"), (Status::Away, "Away"), (Status::Busy, "Busy"), (Status::Offline, "Offline")];
 
@@ -110,7 +112,7 @@ enum Connection {
 }
 
 enum Item {
-    Title { name: &'static str, folded: bool, unread: i64, mentions: bool },
+    Title { name: &'static str, folded: bool, unread: i64, mentions: bool, new: bool },
     Chat(usize),
 }
 
@@ -520,24 +522,16 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// The same groups as the official client, each with the newest chats first. A favourite is only in the first one.
     fn group(&mut self, cx: &App) {
         self.items.clear();
-        let groups: [(&'static str, fn(&Room) -> bool); 4] = [
-            ("Favourites", |r| r.favourite),
-            ("Teams", |r| !r.favourite && r.team),
-            ("Channels", |r| !r.favourite && !r.team && r.kind != RoomKind::Direct),
-            ("Direct messages", |r| !r.favourite && !r.team && r.kind == RoomKind::Direct),
-        ];
-        for (name, belongs) in groups {
-            let chats = || self.rooms.iter().enumerate().filter(|(_, r)| belongs(r));
-            if chats().next().is_none() {
-                continue;
+        for (name, chats) in list::groups(&self.rooms, list::by_type(cx), list::unread_first(cx)) {
+            let folded = name.is_some_and(|name| folded(cx).any(|f| f == name));
+            if let Some(name) = name {
+                let rooms = || chats.iter().map(|i| &self.rooms[*i]);
+                self.items.push(Item::Title { name, folded, unread: rooms().map(|r| r.unread).sum(), mentions: rooms().any(|r| r.mentions > 0), new: rooms().any(list::is_new) });
             }
-            let folded = folded(cx).any(|f| f == name);
-            self.items.push(Item::Title { name, folded, unread: chats().map(|(_, r)| r.unread).sum(), mentions: chats().any(|(_, r)| r.mentions > 0) });
             if !folded {
-                self.items.extend(chats().map(|(i, _)| Item::Chat(i)));
+                self.items.extend(chats.into_iter().map(Item::Chat));
             }
         }
     }
@@ -833,14 +827,14 @@ impl ChatWindow {
     fn draw_item(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
         match &self.items[i] {
-            Item::Title { name, folded, unread, mentions } => {
+            Item::Title { name, folded, unread, mentions, new } => {
                 let name = *name;
                 h_flex().id(name).role(Role::Button).aria_label(name).h(unit(30.)).w_full().px_3().pt_1().gap_2().text_xs().font_semibold().text_color(t.muted_foreground)
                     .cursor_pointer().hover(|d| d.text_color(t.foreground)).on_click(cx.listener(move |this, _, _, cx| this.fold(name, cx)))
                     .child(Icon::new(if *folded { IconName::ChevronRight } else { IconName::ChevronDown }).small())
                     .child(div().flex_1().child(name))
                     // Its chats are out of sight, so this says for them that something is new.
-                    .when(*folded && *unread > 0, |d| d.child(div().px_2().child(count(*unread, *mentions, cx))))
+                    .when(*folded, |d| d.children(news(*new, *unread, *mentions, cx).map(|n| div().px_2().child(n))))
                     .test_support().into_any_element()
             }
             Item::Chat(r) => self.chat_row(&self.rooms[*r], false, cx),
@@ -850,7 +844,7 @@ impl ChatWindow {
     /// A chat in the list, or on the page that shows while none is open.
     fn chat_row(&self, r: &Room, home: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
-        let (shown, unread) = (self.pane_with(&r.rid), r.unread > 0 || r.alert);
+        let (shown, unread) = (self.pane_with(&r.rid), list::is_new(r));
         let selected = if home { self.home_at.as_ref() == Some(&r.rid) } else { shown == Some(self.at) };
         let rid = r.rid.clone();
         let row = h_flex().id(SharedString::from(format!("{}-{}", if home { "home" } else { "chat" }, r.name))).role(Role::Button).aria_label(r.display.clone())
@@ -858,8 +852,8 @@ impl ChatWindow {
             .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| this.click_chat(rid.clone(), e.modifiers(), window, cx)))
             .child(self.dot(r, cx))
-            .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
-            .when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx)));
+            .child(div().flex_1().min_w_0().truncate().map(|d| if unread { d.font_semibold() } else { d.opacity(READ) }).child(r.display.clone()))
+            .children(news(unread, r.unread, r.mentions > 0, cx));
         let rid = r.rid.clone();
         let row = self.draggable(row, r).on_drop(cx.listener({
             let rid = rid.clone();
@@ -876,7 +870,7 @@ impl ChatWindow {
             .track_scroll(&self.list_scroll);
         let (done, total) = self.progress;
         v_flex().id("chat-list").w(unit(list::WIDTH)).flex_none().h_full().border_r_1().border_color(border).bg(side)
-            .child(div().p_2().child(self.search_button(cx)))
+            .child(h_flex().p_2().gap_1().child(div().flex_1().min_w_0().child(self.search_button(cx))).child(self.list_options(cx)))
             .children(self.draw_connection(cx))
             .child(list.flex_1().min_h_0().pb_2())
             .child(div().flex_none().px_2().pt_1().border_t_1().border_color(border).child(self.draw_profile(cx)))
@@ -1077,6 +1071,14 @@ fn is_command(body: &str) -> bool {
     let Some(rest) = body.strip_prefix('/') else { return false };
     let word = rest.split_whitespace().next().unwrap_or("");
     !rest.starts_with(char::is_whitespace) && !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+}
+
+/// That a chat has something new: how much, or a dot where the server doesn't count, as in most channels.
+fn news(new: bool, unread: i64, mentioned: bool, cx: &App) -> Option<AnyElement> {
+    match unread {
+        1.. => Some(count(unread, mentioned, cx).into_any_element()),
+        _ => new.then(|| div().id("new-messages").aria_label("New messages").flex_none().mr_1().size(unit(8.)).rounded_full().bg(cx.theme().link).test_support().into_any_element()),
+    }
 }
 
 #[cfg(test)]

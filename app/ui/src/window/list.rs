@@ -1,14 +1,52 @@
-//! Hiding the chat list, so that the chats get its room. It is there again on the next start.
+//! The chat list: hiding it, so that the chats get its room, and in what order it shows them.
 
 use super::*;
 
-actions!(list, [ToggleList]);
+actions!(list, [ToggleList, UnreadFirst, ByType]);
 
 pub(super) fn keys() -> [KeyBinding; 1] {
     [KeyBinding::new("ctrl-b", ToggleList, None)]
 }
 
 pub(super) const WIDTH: f32 = 300.;
+
+const UNREAD_FIRST: &str = "unread_first";
+const BY_TYPE: &str = "group_by_type";
+
+pub(super) fn unread_first(cx: &App) -> bool {
+    Settings::get(UNREAD_FIRST, cx) == Some("yes")
+}
+
+pub(super) fn by_type(cx: &App) -> bool {
+    Settings::get(BY_TYPE, cx) != Some("no")
+}
+
+/// Has something the user hasn't seen.
+pub(super) fn is_new(r: &Room) -> bool {
+    r.unread > 0 || r.alert
+}
+
+/// The parts of the list with their chats, as places in `rooms`, which has the newest first. By type they are the ones of
+/// the official client, and a chat is only in the first one it fits. A list in one piece needs no name.
+pub(super) fn groups(rooms: &[Room], by_type: bool, unread_first: bool) -> Vec<(Option<&'static str>, Vec<usize>)> {
+    let name = |r: &Room| match r {
+        r if unread_first && is_new(r) => "Unread",
+        _ if !by_type => "Chats",
+        r if r.favourite => "Favourites",
+        r if r.team => "Teams",
+        r if r.kind != RoomKind::Direct => "Channels",
+        _ => "Direct messages",
+    };
+    let mut all: Vec<_> = ["Unread", "Favourites", "Teams", "Channels", "Direct messages", "Chats"].map(|n| (Some(n), vec![])).into();
+    for (i, r) in rooms.iter().enumerate() {
+        all.iter_mut().find(|(n, _)| *n == Some(name(r))).expect("all names are there").1.push(i);
+    }
+    all.retain(|(_, chats)| !chats.is_empty());
+    if let [(name @ Some("Chats"), _)] = all.as_mut_slice() {
+        *name = None;
+    }
+    all
+}
 
 impl ChatWindow {
     pub(super) fn list_shown(&self) -> bool {
@@ -26,11 +64,59 @@ impl ChatWindow {
         cx.notify();
     }
 
+    pub(super) fn turn_unread_first(&mut self, cx: &mut Context<Self>) {
+        self.arrange(UNREAD_FIRST, !unread_first(cx), cx);
+    }
+
+    pub(super) fn turn_by_type(&mut self, cx: &mut Context<Self>) {
+        self.arrange(BY_TYPE, !by_type(cx), cx);
+    }
+
+    fn arrange(&mut self, what: &str, on: bool, cx: &mut Context<Self>) {
+        Settings::set(what, if on { "yes" } else { "no" }, cx);
+        self.group(cx);
+        self.show_in_list();
+        cx.notify();
+    }
+
+    /// Beside the search: what the list shows first.
+    pub(super) fn list_options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        Button::new("list-options").ghost().small().icon(icon("list-filter")).tooltip("Arrange the chat list").dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+            let choice = |name: &'static str, on: bool, turn: fn(&mut Self, &mut Context<Self>)| {
+                let this = this.clone();
+                PopupMenuItem::new(name).checked(on).on_click(move |_, _, cx| { this.update(cx, turn).ok(); })
+            };
+            menu.item(choice("Unread chats at the top", unread_first(cx), Self::turn_unread_first)).item(choice("Group by type", by_type(cx), Self::turn_by_type))
+        })
+    }
+
     /// In the first chat on screen, where it stays whether the list is there or not.
     pub(super) fn list_button(&self, pane: usize, cx: &mut Context<Self>) -> Option<Button> {
         let first = (0..self.panes.len()).find(|i| self.on_screen(*i)) == Some(pane);
         first.then(|| Button::new("list").ghost().small().icon(IconName::PanelLeft)
             .tooltip(if self.list_shown() { "Hide the chat list (Ctrl+B)" } else { "Show the chat list (Ctrl+B)" })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_list(cx))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Room, RoomKind, groups};
+    use core::prelude::v1::test;
+
+    fn room(kind: RoomKind, team: bool, favourite: bool, unread: i64) -> Room {
+        Room { rid: String::new(), kind, name: String::new(), display: String::new(), other_uid: None, unread, mentions: 0, alert: false, last_ts: 0, coverage: None, team, favourite }
+    }
+
+    #[test]
+    fn chats_are_grouped_as_the_user_wants() {
+        use RoomKind::*;
+        let all = [room(Direct, false, false, 0), room(Channel, false, false, 2), room(Group, true, false, 0), room(Direct, false, true, 1), room(Group, false, false, 0)];
+        assert_eq!(groups(&all, true, false), [(Some("Favourites"), vec![3]), (Some("Teams"), vec![2]), (Some("Channels"), vec![1, 4]), (Some("Direct messages"), vec![0])]);
+        assert_eq!(groups(&all, true, true), [(Some("Unread"), vec![1, 3]), (Some("Teams"), vec![2]), (Some("Channels"), vec![4]), (Some("Direct messages"), vec![0])]);
+        assert_eq!(groups(&all, false, false), [(None, vec![0, 1, 2, 3, 4])]);
+        assert_eq!(groups(&all, false, true), [(Some("Unread"), vec![1, 3]), (Some("Chats"), vec![0, 2, 4])]);
+        assert_eq!(groups(&all[2..3], false, true), [(None, vec![0])], "nothing is unread");
     }
 }

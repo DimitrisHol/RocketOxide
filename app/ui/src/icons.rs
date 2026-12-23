@@ -7,7 +7,7 @@ use std::borrow::Cow;
 macro_rules! own {
     ($($name:literal)*) => { const OWN: &[(&str, &[u8])] = &[$((concat!("own/", $name, ".svg"), include_bytes!(concat!("../icons/", $name, ".svg")))),*]; };
 }
-own!("app/oxide-small" "app/orbit-small" "app/pixels-12" "app/close-up-small" "columns-2" "corner-down-right" "hash" "hash-lock" "message-circle" "message-square-dot" "message-square-text" "paperclip" "pencil" "reply" "smile-plus" "square-pen" "trash" "users" "users-lock");
+own!("app/oxide-small" "app/orbit-small" "app/pixels-12" "app/close-up-small" "columns-2" "corner-down-right" "hash" "hash-lock" "message-circle" "message-square-dot" "message-square-text" "paperclip" "pencil" "reply" "smile-plus" "square-pen" "text-quote" "trash" "users" "users-lock");
 
 pub fn icon(name: &str) -> Icon {
     let path = format!("own/{name}.svg");

@@ -118,6 +118,23 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Adds the message as a quote to what is being written, with the cursor after it.
+    pub(super) fn quote_text(&mut self, id: &str, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(m), Some(input)) = (self.store.message(id).ok().flatten(), self.text_box(self.at, place)) else { return };
+        if self.read_only {
+            return;
+        }
+        self.stop_editing(window, cx);
+        input.update(cx, |c, cx| {
+            let text = c.value();
+            let line = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+            c.set_selected_range(text.len()..text.len(), cx);
+            c.insert(format!("{line}{}", crate::rows::as_quote(&m.body)), window, cx);
+            c.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Puts back what was being written before.
     pub(super) fn stop_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((_, place)) = self.here_mut().editing.take() else { return false };

@@ -715,6 +715,7 @@ impl ChatWindow {
                 self.focus_chat(window, cx);
                 cx.notify();
             }
+            Act::QuoteText(id, place) => self.quote_text(&id, place, window, cx),
             Act::Edit(id, place) => self.edit(&id, place, window, cx),
             Act::Delete(id) => {
                 self.deleting = self.store.message(&id).ok().flatten();
@@ -973,17 +974,17 @@ impl ChatWindow {
         div().w_full().px_2().child(row.test_support().context_menu(move |menu, _, _| {
             let (mark, hide, side, star) = (this.clone(), this.clone(), this.clone(), this.clone());
             let (rid, other, third, fourth) = (rid.clone(), rid.clone(), rid.clone(), rid.clone());
-            menu.item(PopupMenuItem::new("Open to the side").on_click(move |_, window, cx| {
+            menu.item(PopupMenuItem::new("Open to the side").icon(icon("columns-2")).on_click(move |_, window, cx| {
                 side.update(cx, |this, cx| {
                     this.aside(&third, window, cx);
                     this.open_chat(third.clone(), None, window, cx);
                 }).ok();
-            })).item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).on_click(move |_, _, cx| {
+            })).item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).icon(if marked { Icon::new(IconName::Check) } else { icon("message-square-dot") }).on_click(move |_, _, cx| {
                 let rid = rid.clone();
                 mark.update(cx, |this, cx| if marked { this.engine.send(Command::Read(rid)) } else { this.mark_unread(rid, None, cx) }).ok();
-            })).item(PopupMenuItem::new(if favourite { "Remove from favourites" } else { "Add to favourites" }).on_click(move |_, _, cx| {
+            })).item(PopupMenuItem::new(if favourite { "Remove from favourites" } else { "Add to favourites" }).icon(if favourite { IconName::StarOff } else { IconName::Star }).on_click(move |_, _, cx| {
                 star.update(cx, |this, _| this.engine.send(Command::Favourite { rid: fourth.clone(), on: !favourite })).ok();
-            })).item(PopupMenuItem::new("Hide").on_click(move |_, window, cx| {
+            })).item(PopupMenuItem::new("Hide").icon(IconName::EyeOff).on_click(move |_, window, cx| {
                 hide.update(cx, |this, cx| this.hide(other.clone(), window, cx)).ok();
             }))
         })).into_any_element()

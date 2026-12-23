@@ -4,7 +4,7 @@ use crate::avatars;
 use crate::content::{self, Content, Tools};
 use crate::format::{clock, day, same_day};
 use crate::icons::icon;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, menu::{ContextMenuExt as _, PopupMenuItem}, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rocketoxide_core::markup::Target;
@@ -51,6 +51,8 @@ pub enum Act {
     Jump(SharedString),
     Thread(SharedString),
     Quote(SharedString),
+    /// Put its text in the message box as a quote, to be changed or cut there.
+    QuoteText(SharedString, Place),
     Edit(SharedString, Place),
     Delete(SharedString),
     /// Choose an emoji to react with.
@@ -129,6 +131,11 @@ pub fn hold(old: &[Row], new: &[Row], replaced: &std::ops::Range<usize>, top: Li
         .then(|| ListOffset { item_ix: is, offset_in_item: if was == top.item_ix { top.offset_in_item } else { px(0.) } })
 }
 
+/// The text of a message as someone would quote it by hand.
+pub fn as_quote(text: &str) -> String {
+    format!("> \"{}\"\n", text.trim().replace("\r\n", "\n").replace('\n', "\n> "))
+}
+
 /// A button of the bar that shows on a message under the mouse. As high as a message of one line allows, and wider, to be easy to hit.
 fn tool(id: &'static str, icon: Icon, tip: &'static str) -> Button {
     Button::new(id).ghost().with_size(px(22.)).w(px(32.)).h(px(25.)).icon(icon).tooltip(tip)
@@ -159,7 +166,7 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                 let (act, id) = (tools.act.clone(), id.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| act(what(id.clone()), window, cx)
             };
-            h_flex().id(id.clone()).test_support().group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
+            let line = h_flex().id(id.clone()).test_support().group("message").relative().items_start().px_5().gap_3().py(px(2.)).when(*first, |d| d.pt_2())
                 .when(marked, |d| d.bg(t.warning.opacity(0.18))).hover(|d| d.bg(t.muted.opacity(0.5)))
                 .child(if *first {
                     side.child(avatars::person(user, sender, 32., cx))
@@ -183,8 +190,20 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                             .child(tool("delete", icon("trash"), "Delete").on_click(on(Act::Delete))) }))
                     .when(!*mine, |d| d.child(tool("unread-from", icon("message-square-dot"), "Mark as unread from here").on_click(on(Act::UnreadFrom))))
                     .child(tool("copy", Icon::new(IconName::Copy), "Copy text")
-                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string())))))
-                .into_any_element()
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string())))));
+            if *sending != Sending::Done {
+                return line.into_any_element();
+            }
+            let (act, id, place, wordless) = (tools.act.clone(), id.clone(), tools.place, content.body.trim().is_empty());
+            line.context_menu(move |menu, _, _| {
+                let item = |label: &'static str, icon: Icon, what: fn(SharedString, Place) -> Act| {
+                    let (act, id) = (act.clone(), id.clone());
+                    PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| act(what(id.clone(), place), window, cx))
+                };
+                menu.item(item("Quote", icon("reply"), |id, _| Act::Quote(id)))
+                    .item(item("Quote as text", icon("text-quote"), Act::QuoteText).disabled(wordless))
+                    .item(item("React", icon("smile-plus"), |id, _| Act::Pick(id)))
+            }).into_any_element()
         }
     }
 }
@@ -200,6 +219,12 @@ mod tests {
 
     fn firsts(rows: &[Row]) -> Vec<bool> {
         rows.iter().filter_map(|r| match r { Row::Message { first, .. } => Some(*first), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_quote_in_text_covers_every_line() {
+        assert_eq!(as_quote("hello\n"), "> \"hello\"\n");
+        assert_eq!(as_quote("one\r\n\ntwo"), "> \"one\n> \n> two\"\n");
     }
 
     #[test]

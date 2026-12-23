@@ -102,7 +102,7 @@ cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions`, `avatars`, `keys`, `home` and `split`. Run `using` alone, because it measures time. `split` does too, and gets its own turn at the end. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions`, `avatars`, `keys`, `home`, `menus` and `split`. Run `using` alone, because it measures time. `split` does too, and gets its own turn at the end. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

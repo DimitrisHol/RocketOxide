@@ -184,6 +184,7 @@ pub fn emoji(code: &str) -> SharedString {
 /// The reactions below a message. A click adds the user's own, or takes it back.
 pub fn reactions(id: &SharedString, c: &Content, tools: &Tools, cx: &App) -> Option<Div> {
     let t = cx.theme();
+    let (more, to) = (tools.act.clone(), id.clone());
     (!c.extra.reactions.is_empty()).then(|| h_flex().flex_wrap().gap_1().pt_1().children(c.extra.reactions.iter().enumerate().map(|(i, (code, who))| {
         let mine = who.iter().any(|w| *w == *tools.me);
         let (act, id, code, names) = (tools.act.clone(), id.clone(), code.clone(), SharedString::from(format!("{} {}", who.join(", "), code)));
@@ -192,7 +193,10 @@ pub fn reactions(id: &SharedString, c: &Content, tools: &Tools, cx: &App) -> Opt
             .child(emoji(&code)).child(div().text_color(if mine { t.link } else { t.muted_foreground }).child(who.len().to_string()))
             .test_support().tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
             .on_click(move |_, window, cx| act(Act::React { id: id.clone(), emoji: code.clone(), on: !mine }, window, cx))
-    })))
+    })).child(h_flex().id("add-reaction").self_stretch().min_h(rems(1.375)).px_2().rounded_full().border_1().border_color(t.border).text_color(t.muted_foreground).cursor_pointer()
+        .hover(|d| d.bg(t.muted.opacity(0.5)).text_color(t.foreground))
+        .child(icon("smile-plus").xsmall()).test_support().tooltip(|window, cx| Tooltip::new("Add a reaction").build(window, cx))
+        .on_click(move |_, window, cx| more(Act::Pick(to.clone()), window, cx))))
 }
 
 /// "2 replies", which opens the thread.

@@ -6348,6 +6348,7 @@ dependencies = [
 name = "rocketoxide"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "image",
  "jiff 1.1.1",

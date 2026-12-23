@@ -103,6 +103,7 @@ fn table() -> Vec<Entry> {
         entry("Window", "Minimise the window", Minimize).also("minimize hide taskbar"),
         entry("Window", "Show the shortcuts", ShowActions).also("help keys actions"),
         entry("Window", "Choose a theme", PickTheme).also("colour color dark light appearance"),
+        entry("Window", "Choose the app icon", PickTheme).also("logo picture taskbar appearance"),
         entry("Window", "Previous theme", PreviousTheme).at("in the theme list").does(PickTheme),
         entry("Window", "Next theme", NextTheme).at("in the theme list").does(PickTheme),
         entry("Window", "Mark a theme as favourite", FavouriteTheme).at("in the theme list").does(PickTheme).also("star favorite"),
@@ -435,7 +436,7 @@ mod tests {
         }
         assert_eq!(found("shift+enter", false), ["Open the search result beside this chat", "New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
-        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Minimise the window", "Show the shortcuts", "Choose a theme", "Mark a theme as favourite"];
+        let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Minimise the window", "Show the shortcuts", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
         assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);

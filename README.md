@@ -46,7 +46,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 | Alt+U | Mark the open chat as unread |
 | Ctrl+B | Hide the chat list, or show it again |
 | Ctrl+M | Minimise the window |
-| Ctrl+T | Pick a colour theme |
+| Ctrl+T | Pick a colour theme, or another icon for the app |
 | Ctrl+Shift+P | List everything that can be done, with its shortcuts. Type a name or a shortcut, or press one to see what it does |
 | Ctrl+F in the list of themes | Add a theme to your favourites, or take it out |
 

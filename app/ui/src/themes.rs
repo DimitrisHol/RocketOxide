@@ -1,5 +1,6 @@
 //! Colour themes: Omarchy's files (MIT, see ../themes), how they become the toolkit's colours, and the list to pick from.
 
+use crate::looks;
 use crate::settings::Settings;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -489,7 +490,7 @@ impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().absolute() };
         let t = cx.theme();
-        let height = (open.shown.len() as f32 * LINE).min(f32::from(window.viewport_size().height) - 135.);
+        let height = (open.shown.len() as f32 * LINE).min(f32::from(window.viewport_size().height) - 235.);
         let lines = uniform_list("themes", open.shown.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(i, cx)).collect::<Vec<_>>()))
             .track_scroll(&self.scroll).h(px(height));
         let panel = v_flex().w(px(320.)).py_2().gap_1().rounded_lg().border_1().border_color(t.input).shadow_lg()
@@ -497,7 +498,10 @@ impl Render for Picker {
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.cancel(window, cx)))
             .child(div().px_2().child(Input::new(&self.filter).id("theme-filter").small().aria_label("Filter themes")))
             .child(lines)
-            .child(div().px_4().text_xs().text_color(t.muted_foreground).child(if open.shown.is_empty() { "No theme has that name" } else { "Enter: use   Ctrl+F: favourite   Esc: cancel" }));
+            .child(div().px_4().text_xs().text_color(t.muted_foreground).child(if open.shown.is_empty() { "No theme has that name" } else { "Enter: use   Ctrl+F: favourite   Esc: cancel" }))
+            .child(v_flex().mt_1().mx_2().px_2().pt_2().gap_1().border_t_1().border_color(t.border)
+                .child(div().text_xs().font_semibold().text_color(t.muted_foreground).child("App icon"))
+                .child(looks::choices(cx)));
         // Off to the right, so that the chat list and the messages show the theme being tried.
         div().absolute().top_0().left_0().size_full().flex().items_start().justify_end().p_4().occlude().key_context("Themes")
             .on_action(cx.listener(|this, _: &NextTheme, window, cx| this.step(1, window, cx)))

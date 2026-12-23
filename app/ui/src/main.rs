@@ -6,6 +6,7 @@ mod content;
 mod files;
 mod format;
 mod icons;
+mod looks;
 mod popups;
 mod rows;
 mod settings;
@@ -60,6 +61,7 @@ fn main() {
         match started {
             Ok((engine, events, store, search)) => gpui_kit::open_window(options, cx, move |window, cx| {
                 themes::apply_saved(window, cx); // before the first picture, so no other theme flashes by
+                looks::apply_saved(window, cx);
                 window::minimize_on_key(window, cx);
                 cx.new(|cx| window::ChatWindow::new(engine, events, store, search, files::Files::new(data), read_only, window, cx))
             }).detach_and_log_err(cx),

@@ -79,6 +79,8 @@ const LOOKED_AT: Duration = Duration::from_secs(1);
 const NOTICE: Duration = Duration::from_secs(8);
 /// Pictures that are in view for less than this are not asked for.
 const PASSING: Duration = Duration::from_millis(200);
+/// The setting that says which groups of the chat list are folded.
+const FOLDED: &str = "folded_groups";
 
 pub struct Problem(pub SharedString);
 
@@ -96,7 +98,7 @@ enum Connection {
 }
 
 enum Item {
-    Title(&'static str),
+    Title { name: &'static str, folded: bool, unread: i64, mentions: bool },
     Chat(usize),
 }
 
@@ -245,7 +247,7 @@ impl ChatWindow {
             }),
             cx.subscribe_in(&search, window, |this, _, e: &InputEvent, window, cx| match e {
                 InputEvent::Change => this.run_search(cx),
-                InputEvent::PressEnter { secondary, .. } => this.open_chosen(*secondary, window, cx),
+                InputEvent::PressEnter { secondary, shift } => this.open_chosen(*secondary || *shift, window, cx),
                 _ => {}
             }),
             cx.observe_window_appearance(window, |_, window, cx| themes::apply_saved(window, cx)),
@@ -459,7 +461,7 @@ impl ChatWindow {
                 self.close_chat(i, cx);
             }
         }
-        self.group();
+        self.group(cx);
         self.show_count(cx);
     }
 
@@ -496,28 +498,36 @@ impl ChatWindow {
         cx.notify();
     }
 
-    fn is_unread(&self, r: &Room) -> bool {
-        self.panes.iter().filter_map(|p| p.kept.as_ref()).find(|(rid, _)| rid == &r.rid).map_or(r.unread > 0 || r.alert, |(_, unread)| *unread)
-    }
-
-    fn group(&mut self) {
-        let mut items = std::mem::take(&mut self.items);
-        items.clear();
-        let unread = |r: &Room| self.is_unread(r);
-        let groups: [(&'static str, &dyn Fn(&Room) -> bool); 3] = [
-            ("Unread", &unread),
-            ("Channels", &|r| !unread(r) && r.kind != RoomKind::Direct),
-            ("Direct messages", &|r| !unread(r) && r.kind == RoomKind::Direct),
+    /// The same groups as the official client, each with the newest chats first.
+    fn group(&mut self, cx: &App) {
+        self.items.clear();
+        let groups: [(&'static str, fn(&Room) -> bool); 3] = [
+            ("Teams", |r| r.team),
+            ("Channels", |r| !r.team && r.kind != RoomKind::Direct),
+            ("Direct messages", |r| !r.team && r.kind == RoomKind::Direct),
         ];
-        for (title, belongs) in groups {
-            let start = items.len();
-            items.push(Item::Title(title));
-            items.extend(self.rooms.iter().enumerate().filter(|(_, r)| belongs(r)).map(|(i, _)| Item::Chat(i)));
-            if items.len() == start + 1 {
-                items.pop();
+        for (name, belongs) in groups {
+            let chats = || self.rooms.iter().enumerate().filter(|(_, r)| belongs(r));
+            if chats().next().is_none() {
+                continue;
+            }
+            let folded = folded(cx).any(|f| f == name);
+            self.items.push(Item::Title { name, folded, unread: chats().map(|(_, r)| r.unread).sum(), mentions: chats().any(|(_, r)| r.mentions > 0) });
+            if !folded {
+                self.items.extend(chats().map(|(i, _)| Item::Chat(i)));
             }
         }
-        self.items = items;
+    }
+
+    /// Folds a group of the chat list, or opens it again. It stays that way.
+    fn fold(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        let mut names: Vec<String> = folded(cx).filter(|f| *f != name).map(str::to_owned).collect();
+        if !folded(cx).any(|f| f == name) {
+            names.push(name.to_owned());
+        }
+        Settings::set(FOLDED, &names.join(","), cx);
+        self.group(cx);
+        cx.notify();
     }
 
     /// The number of unread messages, in the window's title and on its taskbar button.
@@ -715,7 +725,7 @@ impl ChatWindow {
             return;
         }
         if let Some(i) = self.pane_with(&rid) {
-            (self.panes[i].held, self.panes[i].kept) = (Some(rid.clone()), Some((rid.clone(), true)));
+            self.panes[i].held = Some(rid.clone());
         }
         self.engine.send(Command::Unread { rid, from });
         cx.notify();
@@ -900,15 +910,24 @@ impl ChatWindow {
 
     // ---- drawing
 
-    fn dot(&self, r: &Room, ground: Hsla, cx: &App) -> AnyElement {
+    fn dot(&self, r: &Room, cx: &App) -> AnyElement {
         let status = r.other_uid.as_ref().and_then(|u| self.statuses.get(u)).copied().unwrap_or_default();
-        avatars::chat(r, status, ground, cx)
+        avatars::chat(r, status, cx)
     }
 
     fn draw_item(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
         match &self.items[i] {
-            Item::Title(title) => div().h(px(30.)).px_3().pt_2().text_xs().font_semibold().text_color(t.muted_foreground).child(*title).into_any_element(),
+            Item::Title { name, folded, unread, mentions } => {
+                let name = *name;
+                h_flex().id(name).role(Role::Button).aria_label(name).h(px(30.)).w_full().px_3().pt_1().gap_2().text_xs().font_semibold().text_color(t.muted_foreground)
+                    .cursor_pointer().hover(|d| d.text_color(t.foreground)).on_click(cx.listener(move |this, _, _, cx| this.fold(name, cx)))
+                    .child(Icon::new(if *folded { IconName::ChevronRight } else { IconName::ChevronDown }).small())
+                    .child(div().flex_1().child(name))
+                    // Its chats are out of sight, so this says for them that something is new.
+                    .when(*folded && *unread > 0, |d| d.child(div().px_2().child(count(*unread, *mentions, cx))))
+                    .test_support().into_any_element()
+            }
             Item::Chat(r) => {
                 let r = &self.rooms[*r];
                 let (shown, unread) = (self.pane_with(&r.rid), r.unread > 0 || r.alert);
@@ -934,10 +953,9 @@ impl ChatWindow {
                         }
                         this.open_chat(rid.clone(), None, window, cx);
                     }))
-                    .child(self.dot(r, t.sidebar, cx))
+                    .child(self.dot(r, cx))
                     .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
-                    .child(div().flex_none().relative().children(hide).when(r.unread > 0, |d| d.child(div().px_1p5().rounded_full().text_xs().text_color(t.primary_foreground)
-                        .bg(if r.mentions > 0 { t.danger } else { t.primary }).child(r.unread.to_string()))));
+                    .child(div().flex_none().relative().children(hide).when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx))));
                 let (this, rid, marked) = (cx.weak_entity(), r.rid.clone(), r.unread > 0 || r.alert);
                 div().w_full().px_2().child(row.test_support().context_menu(move |menu, _, _| {
                     let (mark, hide, side) = (this.clone(), this.clone(), this.clone());
@@ -973,7 +991,7 @@ impl ChatWindow {
         let row = match f {
             Found::Person(p) => row.child(avatars::person(&p.username, &p.name, 20., cx)).child(v_flex().flex_1().min_w_0()
                 .child(div().truncate().child(p.name.clone())).child(div().text_xs().text_color(t.muted_foreground).truncate().child(p.username.clone()))),
-            Found::Chat(r) => row.child(self.dot(r, t.sidebar, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
+            Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
             Found::Message { line, marks, about, time, .. } => {
                 let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
                 row.child(v_flex().flex_1().min_w_0()
@@ -1141,6 +1159,16 @@ pub fn clear_pop_ups(cx: &mut App) {
 /// Lets a test say whether the window is in front: it is while the file RO_ACTIVE names exists.
 fn pretend_active() -> Option<bool> {
     if cfg!(feature = "driver") { std::env::var_os("RO_ACTIVE").map(|f| std::path::Path::new(&f).exists()) } else { None }
+}
+
+fn folded(cx: &App) -> impl Iterator<Item = &str> {
+    Settings::get(FOLDED, cx).unwrap_or("").split(',').filter(|n| !n.is_empty())
+}
+
+/// A number of unread messages.
+fn count(unread: i64, mentioned: bool, cx: &App) -> Div {
+    let t = cx.theme();
+    div().px_1p5().rounded_full().text_xs().text_color(t.primary_foreground).bg(if mentioned { t.danger } else { t.primary }).child(unread.to_string())
 }
 
 /// "/invite someone" and the like. Other clients act on these, and sending them as text could embarrass someone.

@@ -48,8 +48,6 @@ pub(super) struct Pane {
     reading: Option<(String, Task<()>)>,
     /// Marked as unread by the user, so it stays that way until they open it again.
     pub(super) held: Option<String>,
-    /// The chat keeps its place in the list: whether that is under "Unread".
-    pub(super) kept: Option<(String, bool)>,
     _typed: Subscription,
 }
 
@@ -73,7 +71,7 @@ impl Pane {
         Self {
             open: None, messages: vec![], rows: Rc::default(), marked: None, scroller: cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom)),
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None,
-            thread: None, within: None, composer, quoting: None, editing: None, names: None, reveal: None, seen: Rc::default(), reading: None, held: None, kept: None, _typed: typed,
+            thread: None, within: None, composer, quoting: None, editing: None, names: None, reveal: None, seen: Rc::default(), reading: None, held: None, _typed: typed,
         }
     }
 
@@ -189,7 +187,6 @@ impl ChatWindow {
     pub(super) fn close_pane(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.is_split() {
             self.close_chat(i, cx);
-            self.group();
             cx.notify();
         }
     }
@@ -269,7 +266,7 @@ impl ChatWindow {
         } else {
             let p = &mut self.panes[i];
             (p.open, p.thread, p.within, p.quoting, p.editing, p.names) = (None, None, None, None, None, None);
-            (p.held, p.kept, p.reading, p.loading, p.error) = (None, None, None, None, None);
+            (p.held, p.reading, p.loading, p.error) = (None, None, None, None);
             p.messages.clear();
             p.rows = Rc::default();
             p.scroller.update(cx, |s, cx| s.reset(0, cx));
@@ -317,15 +314,12 @@ impl ChatWindow {
             self.save_drafts();
             self.tell_open();
             if let Some(room) = self.rooms.iter().find(|r| r.rid == rid) {
-                let (unread, text, hint) = (self.is_unread(room), self.drafts.get(&rid).cloned().unwrap_or_default(), format!("Message {}", room.display));
-                let p = &mut self.panes[self.at];
-                p.kept = Some((rid.clone(), unread));
-                p.composer.update(cx, |c, cx| {
+                let (text, hint) = (self.drafts.get(&rid).cloned().unwrap_or_default(), format!("Message {}", room.display));
+                self.panes[self.at].composer.update(cx, |c, cx| {
                     writing::put(c, text, window, cx);
                     c.set_placeholder(hint, window, cx);
                 });
             }
-            self.group();
         }
         self.peek &= self.found.is_some();
         self.remove_pop_up(&rid, cx);
@@ -499,7 +493,7 @@ impl ChatWindow {
                 this.go_to_pane(i, window, cx);
                 this.drop_files(Place::Chat, files, window, cx);
             }))
-            .child(head.child(self.dot(room, t.background, cx)).child(div().min_w_0().font_semibold().truncate().when(!active, |d| d.text_color(muted)).child(room.display.clone()))
+            .child(head.child(self.dot(room, cx)).child(div().min_w_0().font_semibold().truncate().when(!active, |d| d.text_color(muted)).child(room.display.clone()))
                 .child(div().flex_1()).children(note.map(|n| div().min_w_0().truncate().text_xs().text_color(muted).child(n)))
                 .child(Button::new("find").ghost().small().icon(IconName::Search).tooltip("Search in this chat (Ctrl+F)").on_click(cx.listener(|this, _, window, cx| this.find_in_chat(window, cx))))
                 .when(!self.is_split() || self.narrow, |d| d.child(Button::new("split").ghost().small().icon(icon("columns-2"))

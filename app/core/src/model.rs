@@ -112,6 +112,8 @@ pub struct RoomInfo {
     pub last_ts: Option<i64>,
     pub uids: Vec<String>,
     pub last_message: Option<Message>,
+    /// Whether it is the main room of a team. `None` when we were not told.
+    pub team: Option<bool>,
 }
 
 impl RoomInfo {
@@ -121,6 +123,7 @@ impl RoomInfo {
             last_ts: time(&v["lm"]),
             uids: v["uids"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             last_message: Message::parse(&v["lastMessage"]),
+            team: Some(v["teamMain"].as_bool().unwrap_or(false)),
         })
     }
 }

@@ -1147,7 +1147,7 @@ impl Engine {
                 self.store.save_subscriptions(std::slice::from_ref(&s))?;
                 if new {
                     // Its first message may have arrived before we knew the chat, so have its history fetched.
-                    self.store.save_rooms(&[RoomInfo { rid: s.rid, last_ts: Some(now_ms()), uids: vec![], last_message: None }], "")?;
+                    self.store.save_rooms(&[RoomInfo { rid: s.rid, last_ts: Some(now_ms()), uids: vec![], last_message: None, team: None }], "")?;
                 }
                 self.tell(Event::Rooms);
             }

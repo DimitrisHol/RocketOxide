@@ -27,6 +27,15 @@ pub struct Room {
     pub alert: bool,
     pub last_ts: i64,
     pub coverage: Option<Coverage>,
+    /// The main room of a team.
+    pub team: bool,
+}
+
+impl Room {
+    /// How many people a direct chat has when there are more than two. The server names it after the others.
+    pub fn several(&self) -> Option<usize> {
+        (self.kind == RoomKind::Direct && self.name.contains(',')).then(|| self.name.split(',').count() + 1)
+    }
 }
 
 /// The stretch of a chat's history that is stored without gaps.
@@ -74,7 +83,8 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHO
 CREATE TABLE IF NOT EXISTS room(
   rid TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, display TEXT NOT NULL, other_uid TEXT,
   unread INTEGER NOT NULL, mentions INTEGER NOT NULL, alert INTEGER NOT NULL, open INTEGER NOT NULL,
-  last_ts INTEGER NOT NULL DEFAULT 0, covered_from INTEGER, covered_to INTEGER, has_older INTEGER NOT NULL DEFAULT 1
+  last_ts INTEGER NOT NULL DEFAULT 0, covered_from INTEGER, covered_to INTEGER, has_older INTEGER NOT NULL DEFAULT 1,
+  team INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS message(
   n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
@@ -121,6 +131,9 @@ impl Store {
         if !db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'thread'")?.exists([])? {
             db.execute_batch("ALTER TABLE outbox ADD COLUMN thread TEXT; ALTER TABLE outbox ADD COLUMN quote TEXT")?;
         }
+        if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = 'team'")?.exists([])? {
+            db.execute_batch("ALTER TABLE room ADD COLUMN team INTEGER NOT NULL DEFAULT 0")?;
+        }
         db.set_prepared_statement_cache_capacity(64);
         Ok(Self { db })
     }
@@ -160,8 +173,8 @@ impl Store {
         let tx = self.db.transaction()?;
         for r in rooms {
             let other = r.uids.iter().find(|u| *u != me).or(r.uids.first());
-            let known = tx.prepare_cached("UPDATE room SET last_ts = max(last_ts, ifnull(?2, 0)), other_uid = ifnull(?3, other_uid) WHERE rid = ?1")?
-                .execute(params![r.rid, r.last_ts, other])?;
+            let known = tx.prepare_cached("UPDATE room SET last_ts = max(last_ts, ifnull(?2, 0)), other_uid = ifnull(?3, other_uid), team = ifnull(?4, team) WHERE rid = ?1")?
+                .execute(params![r.rid, r.last_ts, other, r.team])?;
             if let (1, Some(m)) = (known, &r.last_message) {
                 put(&tx, m)?;
             }
@@ -200,7 +213,7 @@ impl Store {
     }
 
     fn listed(&self, open: bool) -> Result<Vec<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team
             FROM room WHERE open = ? ORDER BY last_ts DESC, rid")?.query_map([open], room)?.collect()
     }
 
@@ -210,7 +223,7 @@ impl Store {
     }
 
     pub fn room(&self, rid: &str) -> Result<Option<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team
             FROM room WHERE rid = ?")?.query_row([rid], room).optional()
     }
 
@@ -449,7 +462,7 @@ fn room(r: &Row) -> Result<Room> {
     };
     Ok(Room {
         rid: r.get(0)?, kind: RoomKind::from_code(&r.get::<_, String>(1)?).unwrap_or(RoomKind::Channel), name: r.get(2)?, display: r.get(3)?,
-        other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage,
+        other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage, team: r.get(12)?,
     })
 }
 
@@ -714,6 +727,18 @@ mod tests {
         let s = Store::prepare(db).unwrap();
         assert_eq!(s.outbox("r").unwrap(), [Outgoing { id: "x".into(), rid: "r".into(), body: "hello".into(), made: 5, error: Some("offline".into()), thread: None, quote: None }]);
         assert_eq!(s.message_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_team_is_known_by_its_room_and_an_older_file_learns_about_it() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&SCHEMA.replace(",\n  team INTEGER NOT NULL DEFAULT 0", "")).unwrap();
+        db.pragma_update(None, "user_version", VERSION).unwrap();
+        db.execute_batch("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open) VALUES('r', 'p', 'r', 'r', 0, 0, 0, 1)").unwrap();
+        let mut s = Store::prepare(db).unwrap();
+        let info = |team| RoomInfo { rid: "r".into(), last_ts: None, uids: vec![], last_message: None, team };
+        let mut told = |team| { s.save_rooms(&[info(team)], "").unwrap(); s.rooms().unwrap()[0].team };
+        assert_eq!([None, Some(true), None, Some(false)].map(&mut told), [false, true, true, false]);
     }
 
     #[test]

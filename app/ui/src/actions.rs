@@ -74,6 +74,7 @@ impl Entry {
 /// A new action is one line here, under its group. Its key goes where the others of its part are bound, not here.
 fn table() -> Vec<Entry> {
     let (send, new_line) = (Enter { secondary: false, shift: false }, Enter { secondary: false, shift: true });
+    let aside = new_line.clone();
     vec![
         entry("Chats", "Search chats and messages", FocusSearch).also("find"),
         entry("Chats", "Previous chat", PreviousChat),
@@ -84,6 +85,7 @@ fn table() -> Vec<Entry> {
         entry("Chats", "Previous search result", PreviousResult).at("in search").does(FocusSearch),
         entry("Chats", "Next search result", NextResult).at("in search").does(FocusSearch),
         entry("Two chats", "Open another chat beside this one", Split).also("split screen side vertical second"),
+        entry("Two chats", "Open the search result beside this chat", aside).at("in search").does(FocusSearch).also("split screen side"),
         entry("Two chats", "Go to the chat on the left", LeftPane).also("split side switch focus"),
         entry("Two chats", "Go to the chat on the right", RightPane).also("split side switch focus"),
         entry("Two chats", "Close this side", ClosePane).also("split screen remove"),
@@ -430,14 +432,14 @@ mod tests {
         for typed in ["ctrl f", "Ctrl+F", "ctrl + f", "CTRL-F", "control f", " ctrl+f "] {
             assert_eq!(found(typed, false), ctrl_f, "{typed}");
         }
-        assert_eq!(found("shift+enter", false), ["New line"]);
+        assert_eq!(found("shift+enter", false), ["Open the search result beside this chat", "New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
         let all_ctrl = ["Search chats and messages", "Search in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Show the shortcuts", "Choose a theme", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
         assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);
         assert_eq!(found("ctrl \\", false), ["Open another chat beside this one"]);
-        assert_eq!(found("split", false).len(), 4);
+        assert_eq!(found("split", false).len(), 5);
         assert_eq!(found("ctrl+sh", false), ["Show the shortcuts"], "half a key");
         assert_eq!(found("esc", false), ["Close the theme list", "Close, or stop quoting or editing"]);
         assert!(found("ctrl q", false).is_empty());

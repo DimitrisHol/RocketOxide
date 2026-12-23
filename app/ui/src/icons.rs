@@ -1,4 +1,4 @@
-//! The icons the toolkit leaves out. They are from Lucide (ISC licence, see `icons/LICENSE`).
+//! The icons the toolkit leaves out. They are from Lucide (ISC licence, see `icons/LICENSE`), and the two with a lock are made from its icons.
 
 use gpui_kit::component::Icon;
 use gpui_kit::{AssetSource, SharedString, assets::Assets};
@@ -7,7 +7,7 @@ use std::borrow::Cow;
 macro_rules! own {
     ($($name:literal)*) => { const OWN: &[(&str, &[u8])] = &[$((concat!("own/", $name, ".svg"), include_bytes!(concat!("../icons/", $name, ".svg")))),*]; };
 }
-own!("columns-2" "corner-down-right" "message-square-dot" "message-square-text" "paperclip" "pencil" "reply" "smile-plus" "square-pen" "trash");
+own!("columns-2" "corner-down-right" "hash" "hash-lock" "message-circle" "message-square-dot" "message-square-text" "paperclip" "pencil" "reply" "smile-plus" "square-pen" "trash" "users" "users-lock");
 
 pub fn icon(name: &str) -> Icon {
     let path = format!("own/{name}.svg");

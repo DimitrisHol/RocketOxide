@@ -3,7 +3,8 @@
 //! Drawing never touches the disk. A photo not in memory is read and made small in the background, and the
 //! initials or the sign stand there until it is ready.
 
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
+use crate::icons::icon;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use image::imageops::FilterType;
@@ -100,28 +101,42 @@ pub fn draw(who: Avatar, side: f32, other: Div, cx: &App) -> AnyElement {
 
 /// Someone's photo, or their initials on their own colour.
 pub fn person(username: &str, name: &str, side: f32, cx: &App) -> AnyElement {
-    let tile = div().text_size(px(if side < 30. { 9. } else { 12. })).font_semibold().text_color(white())
-        .bg(hsla(crate::format::hue(name), 0.45, 0.42, 1.)).child(crate::format::initials(name));
-    draw(Avatar::Person(username.to_owned()), side, tile, cx)
+    draw(Avatar::Person(username.to_owned()), side, tile(name, crate::format::initials(name), side), cx)
 }
 
-/// The picture of a chat in the lists. Direct chats have the status in the corner.
-/// `ground` is the colour behind it.
-pub fn chat(room: &Room, status: Status, ground: Hsla, cx: &App) -> AnyElement {
+/// The picture of a chat, and what kind of chat it is: a team, a channel, or how the other person is.
+pub fn chat(room: &Room, status: Status, cx: &App) -> AnyElement {
     let t = cx.theme();
-    if room.kind != RoomKind::Direct {
-        let sign = div().bg(t.muted).text_xs().text_color(t.muted_foreground).child(if room.kind == RoomKind::Channel { "#" } else { "◆" });
-        return draw(Avatar::Room(room.rid.clone()), 20., sign, cx);
-    }
-    let dot = div().size(px(8.)).rounded_full().map(|d| match status {
-        Status::Online => d.bg(t.success),
-        Status::Away => d.bg(t.warning),
-        Status::Busy => d.bg(t.danger),
-        Status::Offline => d.bg(ground).border_1().border_color(t.muted_foreground),
-    });
-    div().relative().flex_none().child(person(&room.name, &room.display, 20., cx))
-        .child(div().absolute().right(px(-3.)).bottom(px(-3.)).size(px(11.)).rounded_full().bg(ground).flex().items_center().justify_center().child(dot))
-        .into_any_element()
+    let picture = match (room.kind, room.several()) {
+        (RoomKind::Direct, None) => person(&room.name, &room.display, 20., cx),
+        (_, Some(people)) => tile(&room.name, people.to_string(), 20.).size(px(20.)).flex_none().rounded_md().flex().items_center().justify_center().into_any_element(),
+        _ => {
+            let letter = room.display.chars().find(|c| c.is_alphanumeric()).map_or("#".to_owned(), |c| c.to_uppercase().collect());
+            draw(Avatar::Room(room.rid.clone()), 20., tile(&room.display, letter, 20.), cx)
+        }
+    };
+    let sign = match (room.kind, room.several()) {
+        (RoomKind::Direct, None) => div().size(px(8.)).rounded_full().map(|d| match status {
+            Status::Online => d.bg(t.success),
+            Status::Away => d.bg(t.warning),
+            Status::Busy => d.bg(t.danger),
+            Status::Offline => d.border_1().border_color(t.muted_foreground),
+        }).into_any_element(),
+        (kind, several) => icon(match (kind, room.team) {
+            _ if several.is_some() => "message-circle",
+            (RoomKind::Group, true) => "users-lock",
+            (_, true) => "users",
+            (RoomKind::Group, false) => "hash-lock",
+            _ => "hash",
+        }).with_size(px(16.)).text_color(t.muted_foreground).into_any_element(),
+    };
+    div().flex_none().flex().items_center().gap_1p5().child(picture)
+        .child(div().size(px(16.)).flex_none().flex().items_center().justify_center().child(sign)).into_any_element()
+}
+
+/// What stands in for a photo: some letters on their own colour.
+fn tile(name: &str, letters: String, side: f32) -> Div {
+    div().text_size(px(if side < 30. { 9. } else { 12. })).font_semibold().text_color(white()).bg(hsla(crate::format::hue(name), 0.45, 0.42, 1.)).child(letters)
 }
 
 /// The stored photo is different now. The old one stays on screen until the new one has been read.

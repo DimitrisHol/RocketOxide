@@ -38,7 +38,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 | Ctrl+\ | Open a second chat beside this one |
 | Alt+Left, Alt+Right | Go to the chat on the left or right |
 | Ctrl+W | Close one of the two |
-| Ctrl+Enter in the search, Ctrl+click in the chat list | Open that chat beside this one |
+| Shift+Enter in the search, Ctrl+click in the chat list | Open that chat beside this one |
 | Enter, Shift+Enter | Send, or start a new line |
 | Up at the start of the message box | Edit your last message. Again, and it goes to the one before. Down at the end goes back |
 | @ and some letters, then Enter or Tab | Complete a name |

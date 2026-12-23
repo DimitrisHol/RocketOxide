@@ -19,9 +19,9 @@ pub enum Call {
     Subscriptions,
     Rooms,
     Presence,
-    ChannelHistory,
-    GroupHistory,
-    DirectHistory,
+    /// A chat's messages, asked for the way the official client does. The server counts these per login and
+    /// for 10 seconds, and not per network address for a minute like its other calls.
+    History,
     Thread,
     Message,
     Settings,
@@ -46,9 +46,7 @@ impl Call {
             Self::Subscriptions => "subscriptions.get",
             Self::Rooms => "rooms.get",
             Self::Presence => "users.presence",
-            Self::ChannelHistory => "channels.history",
-            Self::GroupHistory => "groups.history",
-            Self::DirectHistory => "im.history",
+            Self::History => "method.call/loadHistory",
             Self::Thread => "chat.getThreadMessages",
             Self::Message => "chat.getMessage",
             Self::Settings => "settings.public",
@@ -62,8 +60,12 @@ impl Call {
         }
     }
 
+    fn window(self) -> Duration {
+        if self == Self::History { HISTORY_WINDOW } else { WINDOW }
+    }
+
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::React | Self::Delete | Self::Show | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::History | Self::React | Self::Delete | Self::Show | Self::Media | Self::MediaConfirm)
     }
 }
 
@@ -111,7 +113,11 @@ pub const WINDOW: Duration = Duration::from_secs(60);
 pub const PER_CALL: usize = 5;
 /// Background work leaves the rest of each call's allowance to the user.
 pub const BACKGROUND_PER_CALL: usize = 3;
-pub const BACKGROUND_TOTAL: usize = 5;
+/// The server allows 10 of these in 10 seconds. So a chat the user opens hardly ever waits, and never for long.
+pub const HISTORY_WINDOW: Duration = Duration::from_secs(10);
+pub const HISTORY_PER_WINDOW: usize = 8;
+/// Filling in history goes on for minutes, so it stays well below that.
+pub const BACKGROUND_HISTORY: usize = 3;
 pub const AT_ONCE: usize = 2;
 pub const ERRORS_BEFORE_STOP: u32 = 3;
 /// Files are counted apart, so a long download never holds up opening a chat. The server has no limit of its own on them.
@@ -120,7 +126,7 @@ pub const FILES_AT_ONCE: usize = 2;
 /// One file is sent at a time. It may take minutes, so it must not hold one of the ordinary places.
 const UPLOADS_AT_ONCE: usize = 1;
 /// Profile photos matter least: one at a time, and never in anyone's way.
-pub const AVATARS_PER_WINDOW: usize = 20;
+pub const AVATARS_PER_WINDOW: usize = 60;
 /// Pictures leave this many for what the user clicks.
 const FILES_KEPT_FOR_USER: usize = 2;
 
@@ -138,7 +144,6 @@ pub enum Outcome {
 #[derive(Default)]
 struct State {
     sent: HashMap<Call, VecDeque<Instant>>,
-    background: VecDeque<Instant>,
     written: HashMap<Write, VecDeque<Instant>>,
     waiting_users: HashMap<Call, usize>,
     paused_until: Option<Instant>,
@@ -169,30 +174,28 @@ fn prune(q: &mut VecDeque<Instant>, window: Duration, now: Instant) {
 }
 
 /// How long until fewer than `limit` of these are inside the window.
-fn room_in(q: &VecDeque<Instant>, limit: usize, now: Instant) -> Duration {
-    if q.len() < limit { Duration::ZERO } else { (q[q.len() - limit] + WINDOW).saturating_duration_since(now) }
+fn room_in(q: &VecDeque<Instant>, limit: usize, window: Duration, now: Instant) -> Duration {
+    if q.len() < limit { Duration::ZERO } else { (q[q.len() - limit] + window).saturating_duration_since(now) }
 }
 
 impl State {
     fn wait(&mut self, call: Call, who: Who, now: Instant) -> Duration {
         let mut wait = self.paused_until.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
         let q = self.sent.entry(call).or_default();
-        prune(q, WINDOW, now);
-        prune(&mut self.background, WINDOW, now);
+        prune(q, call.window(), now);
         let file = call == Call::File;
         let avatar = call == Call::Avatar;
         let limit = match who {
             _ if avatar => AVATARS_PER_WINDOW,
             Who::User if file => FILES_PER_WINDOW,
             Who::Background if file => FILES_PER_WINDOW - FILES_KEPT_FOR_USER,
+            Who::User if call == Call::History => HISTORY_PER_WINDOW,
+            Who::Background if call == Call::History => BACKGROUND_HISTORY,
             Who::User => PER_CALL,
             Who::Background => BACKGROUND_PER_CALL,
         };
-        wait = wait.max(room_in(q, limit, now));
+        wait = wait.max(room_in(q, limit, call.window(), now));
         if who == Who::Background {
-            if !file && !avatar {
-                wait = wait.max(room_in(&self.background, BACKGROUND_TOTAL, now));
-            }
             // A photo waits for whatever the user waits for, the other calls only for their own kind.
             if self.waiting_users.iter().any(|(c, n)| *n > 0 && (avatar || *c == call)) {
                 wait = wait.max(Duration::from_secs(1));
@@ -246,9 +249,6 @@ impl Gate {
                 let wait = s.wait(call, who, now);
                 if wait.is_zero() {
                     s.sent.entry(call).or_default().push_back(now);
-                    if who == Who::Background && !matches!(call, Call::File | Call::Avatar) {
-                        s.background.push_back(now);
-                    }
                     return Ok(Pass(slot));
                 }
                 wait
@@ -369,27 +369,26 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn never_more_than_five_a_minute_per_call() {
         let gate = Gate::new(None);
-        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::User, Duration::from_secs(59)).await, 5);
-        assert!(gate.delay(Call::ChannelHistory, Who::User) > Duration::ZERO);
-        assert_eq!(gate.delay(Call::DirectHistory, Who::User), Duration::ZERO, "other calls have their own allowance");
+        assert_eq!(count_within(&gate, Call::Thread, Who::User, Duration::from_secs(59)).await, 5);
+        assert!(gate.delay(Call::Thread, Who::User) > Duration::ZERO);
+        assert_eq!(gate.delay(Call::Rooms, Who::User), Duration::ZERO, "other calls have their own allowance");
     }
 
     #[tokio::test(start_paused = true)]
     async fn background_leaves_room_for_the_user() {
         let gate = Gate::new(None);
-        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::Background, Duration::from_secs(59)).await, 3);
-        assert_eq!(gate.delay(Call::ChannelHistory, Who::User), Duration::ZERO);
-        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::User, Duration::from_millis(500)).await, 2);
+        assert_eq!(count_within(&gate, Call::History, Who::Background, Duration::from_millis(9500)).await, BACKGROUND_HISTORY);
+        assert_eq!(gate.delay(Call::History, Who::User), Duration::ZERO);
+        assert_eq!(count_within(&gate, Call::History, Who::User, Duration::from_millis(400)).await, HISTORY_PER_WINDOW - BACKGROUND_HISTORY);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn background_total_is_capped_across_calls() {
+    async fn a_chat_never_waits_longer_than_ten_seconds() {
         let gate = Gate::new(None);
-        let mut n = 0;
-        for call in [Call::ChannelHistory, Call::GroupHistory, Call::DirectHistory] {
-            n += count_within(&gate, call, Who::Background, Duration::from_secs(1)).await;
-        }
-        assert_eq!(n, BACKGROUND_TOTAL);
+        assert_eq!(count_within(&gate, Call::History, Who::User, Duration::from_millis(9900)).await, HISTORY_PER_WINDOW);
+        assert!(gate.delay(Call::History, Who::User) <= HISTORY_WINDOW);
+        assert_eq!(count_within(&gate, Call::History, Who::User, Duration::from_secs(50)).await, HISTORY_PER_WINDOW * 5);
+        assert_eq!(gate.delay(Call::Thread, Who::User), Duration::ZERO, "the other calls keep their own allowance");
     }
 
     #[tokio::test(start_paused = true)]
@@ -473,7 +472,7 @@ mod tests {
         let gate = Gate::new(None);
         assert_eq!(count_within(&gate, Call::File, Who::Background, Duration::from_secs(59)).await, 18);
         assert_eq!(count_within(&gate, Call::File, Who::User, Duration::from_millis(500)).await, 2);
-        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::Background, Duration::from_millis(100)).await, 3, "pictures take nothing from the history");
+        assert_eq!(count_within(&gate, Call::History, Who::Background, Duration::from_millis(100)).await, 3, "pictures take nothing from the history");
     }
 
     #[tokio::test(start_paused = true)]
@@ -486,10 +485,10 @@ mod tests {
         let _b = gate.enter(Call::File, Who::User).await.unwrap();
         drop(first);
         assert_eq!(count_within(&gate, Call::Avatar, Who::Background, Duration::from_secs(50)).await, AVATARS_PER_WINDOW - 1);
-        assert_eq!(count_within(&gate, Call::ChannelHistory, Who::Background, Duration::from_millis(100)).await, 3, "photos take nothing from the history");
+        assert_eq!(count_within(&gate, Call::History, Who::Background, Duration::from_millis(100)).await, 3, "photos take nothing from the history");
 
         let gate = Gate::new(None);
-        gate.state.lock().unwrap().waiting_users.insert(Call::ChannelHistory, 1);
+        gate.state.lock().unwrap().waiting_users.insert(Call::History, 1);
         assert_eq!(count_within(&gate, Call::Avatar, Who::Background, Duration::from_secs(5)).await, 0, "the user waits for something");
         gate.state.lock().unwrap().waiting_users.clear();
         gate.report(Outcome::TooMany(None));

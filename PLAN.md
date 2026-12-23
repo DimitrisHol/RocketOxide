@@ -59,7 +59,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - **Opening a chat** reads from SQLite. The server is asked only if something is missing.
 - **After being offline,** the app asks which chats changed and fetches only those.
 - **Edits and deletions** that were missed: once the chat on screen has been open for 2 seconds, it is compared with the server.
-- **Fetching history marks nothing as read.** Checked on 8.5.5 for the three calls the app uses: `channels.history`, `groups.history` and `im.history`. Only the rule above does.
+- **Fetching history marks nothing as read.** Checked on 8.5.5 for the call the app uses, `loadHistory`, which is the one the official client uses too. Only the rule above does.
 - **Sending** goes over the live connection, one message at a time, so the order holds. A message shows at once in grey, and counts as sent only when the server returns it or it comes back live.
 - **A message that fails** stays, with the reason, "Try again" and "Delete". Nothing is sent again by itself. If the connection dropped halfway, the app can't know whether it arrived. "Try again" keeps the message's id, so the server can't store it twice.
 - **Edits, reactions and deletions** show at once, and are taken back with the reason if the server refuses.
@@ -70,11 +70,11 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 
 ### Filling in history
 
-A request brings up to 100 messages (the server's default maximum). Background downloads make at most 3 calls a minute per endpoint and 5 a minute in total. Your own clicks and scrolling can use what is left, up to 5 a minute per endpoint.
+A request brings up to 100 messages (the server's default maximum). It is the same request the official client makes for every chat it opens. The server allows a login 10 of them in 10 seconds. The app makes at most 8, and background downloads only go out while there were fewer than 3.
 
-So on the first day, clicking quickly through many chats that aren't stored yet can mean waiting up to about a minute. The window shows a countdown. Stored chats are never affected. Going to another chat cancels the request for the one you left, if it hasn't been sent yet.
+So only the ninth new chat within 10 seconds has to wait, and never longer than 10 seconds. The window shows a countdown. Until 23 December 2026 the app used `channels.history` and its two sisters, where the server allows only 10 a minute, and the wait could be a minute. Stored chats are never affected. Going to another chat cancels the request for the one you left, if it hasn't been sent yet.
 
-- **First run:** the latest messages of every chat, newest chats first. About 110 chats take roughly 22 minutes, once.
+- **First run:** the latest messages of every chat, newest chats first. About 15 to 18 chats a minute, so 110 chats take roughly 7 minutes, once.
 - **Scrolling back:** older messages load as you scroll and are kept. This goes ahead of everything else in the queue.
 - **Chosen chats:** pick chats to download completely in the background.
 - **Overnight:** a time window for the big downloads, when few people are online. Eight hours is at most 240,000 messages. The PC and the app have to stay on.
@@ -132,8 +132,9 @@ Every request goes through one limiter inside the app:
 |---|---|
 | Allowed calls | Short fixed list. Anything else is refused inside the app. |
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
+| Messages of a chat | At most 8 requests in 10 seconds, of the 10 the server allows each login. Others behind the same address keep their share. |
 | Pictures and files | A lane of their own, so they never hold up a chat: 2 at a time and at most 20 a minute, of which 18 for pictures |
-| Profile photos | A lane of their own: 1 at a time, at most 20 a minute, always in the background and behind whatever the user waits for. Only for what is on screen, at most 1 MB each. Logging out deletes them. |
+| Profile photos | A lane of their own: 1 at a time, at most 60 a minute, always in the background and behind whatever the user waits for. Only for what is on screen, at most 1 MB each. Logging out deletes them. |
 | Sending files | One at a time, in a lane of its own, at most 5 a minute. The size is checked against the server's limit first, and nothing is sent again by itself. |
 | Pop-ups | When many chats write at once, one summary instead of a pile, so Windows stays usable |
 | Changes | Sending, editing, marking as read or unread, hiding or showing a chat, looking for people and starting a chat: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |
@@ -158,8 +159,8 @@ In the `testserver` folder. Rocket.Chat 8.5.5, with rate limits on.
 2. ~~Install Rust and the C++ build tools~~ done
 3. ~~Build version 1 against the test server~~ done
 4. Test the bad cases. Server down, slow, refusing requests and the connection dropping are covered by `testserver/engine-test.js`. Running for hours is `testserver/long-run.js`.
-5. Try it read-only on a real server for 5 minutes, then read the request log together. The admin has said yes to this. The app has a trial for it: one address, only reading, and it logs out by itself.
-6. Sending, read marks and pop-ups: work against the test server. On a real server only after step 5.
+5. ~~Try it read-only on a real server for 5 minutes, then read the request log together~~ done on 23 December 2026, for 2 minutes: 59 requests, all answered, none refused. A chat took 0.3 s, typically. The trial stays in the app: one address, only reading, and it logs out by itself.
+6. Sending, read marks and pop-ups: work against the test server. On a real server only when its admin agrees to more than the trial.
 
 ## Open questions
 

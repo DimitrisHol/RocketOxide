@@ -1,5 +1,5 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly trial files threads uploads avatars]
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly trial cold files threads uploads avatars]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
@@ -26,6 +26,15 @@ const until = async (f, ms = 6000) => { const t = Date.now(); while (Date.now() 
 // A channel with only the test user in it, so that nobody else gets pop-ups.
 const quiet = async (bot, name) => { const { channel } = await api(bot, 'channels.create', { name: `${name}-${Date.now()}`, members: [env.TESTER_USERNAME] }); await api(bot, 'chat.postMessage', { roomId: channel._id, text: 'first' }); return { name: channel.name, id: channel._id, end: () => api(bot, 'channels.delete', { roomId: channel._id }) }; };
 
+// Pages of messages, counted where the server is. The way there may take a little longer or shorter each time.
+const pages = s => s.p.log.filter(e => e.path === 'method.call/loadHistory'), busiest = s => Math.max(...pages(s).map(e => pages(s).filter(x => x.t >= e.t && x.t < e.t + 9900).length));
+// The very first start, with nothing stored. Clicking through chats must not mean waiting.
+const cold = async () => {
+  const s = await start('cold', 3242); s.send('login'); const on = await s.wait('online'), took = [];
+  for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help', 'drivers-team', 'support-team']) { const t = Date.now(); s.send('open ' + n); await until(async () => (await s.ask('last ' + n, 'last')).n > 1, 20_000); took.push(Date.now() - t); await sleep(700); }
+  s.check('the first five chats open without waiting', took.slice(0, 5).every(ms => ms < 1500), took.slice(0, 5).join(', ') + ' ms'); s.check('and even the tenth in a row within 10 seconds', took.every(ms => ms < 11_000), took.slice(5).join(', ') + ' ms');
+  await sleep(Math.max(0, 60_000 - (Date.now() - on.t))); const { covered } = await s.ask('state', 'state'); s.check('after a minute others are stored too, though filling in steps aside for clicks', covered >= 15, `${covered} chats`); s.check('never more than 8 pages in 10 seconds', busiest(s) <= 8, `${busiest(s)}`); await s.end();
+};
 const normal = async (bot, admin) => {
   const room = await quiet(bot, 'normal');
   const s = await start('normal', 3211), stamp = Date.now(), t0 = Date.now();
@@ -50,9 +59,8 @@ const normal = async (bot, admin) => {
   // Jumping through chats fast must not queue a request for each.
   const h = Date.now(); for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help']) { s.send('open ' + n); await sleep(40); }
   await sleep(Math.max(0, 62_000 - (Date.now() - t))); const per = {}; for (const e of s.p.log.filter(e => e.path !== 'websocket')) { const n = s.p.log.filter(x => x.path === e.path && x.t >= e.t && x.t < e.t + 59_500).length; per[e.path] = Math.max(per[e.path] || 0, n); }
-  s.check('never more than 5 a minute per call', Object.values(per).every(n => n <= 5), JSON.stringify(per)); s.check('one live connection', s.p.count(0, e => e.path === 'websocket') === 1);
-  // The allowance for this is used up in the first seconds, and again a minute later.
-  let end; await until(async () => (end = await s.ask('state', 'state')).covered >= 8, 10_000); s.check('history fills in by itself', end.covered >= 8, `${end.covered} chats after a good minute`); await s.end(); await room.end();
+  s.check('never more than 5 a minute per call', Object.entries(per).every(([k, n]) => n <= 5 || k === 'method.call/loadHistory'), JSON.stringify(per)); s.check('never more than 8 pages in 10 seconds', busiest(s) <= 8, `${busiest(s)}`); s.check('one live connection', s.p.count(0, e => e.path === 'websocket') === 1);
+  const end = await s.ask('state', 'state'); s.check('history fills in by itself', end.covered >= 15, `${end.covered} chats after a good minute`); await s.end(); await room.end();
 };
 const trouble = async (mode, port) => {
   const s = await start(mode, port); s.send('login'); await s.wait('logged-in'); s.p.set(mode); const t = Date.now(); const stop = await s.wait('stopped', 60_000);
@@ -106,7 +114,7 @@ const trial = async (bot, me) => {
   const over = await s.wait('stopped', 15_000); s.check('it ends by itself', /trial is over/.test(over?.why) && Math.abs(over.t - on.t - 12_000) < 3000, over && `after ${((over.t - on.t) / 1000).toFixed(1)} s`);
   s.check('and ends the login on the server', await until(() => s.p.log.some(e => e.path === 'logout' && e.status === 200))); s.check('and the live connection', await until(() => !s.p.connected()));
   const t = Date.now(); for (const x of ['resume', 'open it-help', 'older general-chat-team', 'avatars bree.ashford', 'login']) s.send(x); await sleep(4000); s.check('after that nothing brings it back', s.p.count(t) === 0, s.p.log.filter(e => e.t >= t).map(e => e.path).join(' '));
-  const paths = [...new Set(s.p.log.map(e => e.path.replace(/^(.avatar).*/, '$1')))], reads = ['login', 'websocket', 'subscriptions.get', 'rooms.get', 'users.presence', 'settings.public', 'channels.history', 'groups.history', 'im.history', '/avatar', 'logout'];
+  const paths = [...new Set(s.p.log.map(e => e.path.replace(/^(.avatar).*/, '$1')))], reads = ['login', 'websocket', 'subscriptions.get', 'rooms.get', 'users.presence', 'settings.public', 'method.call/loadHistory', '/avatar', 'logout'];
   s.check('it only asked for what it reads', paths.every(p => reads.includes(p)), `${s.p.log.length} requests: ${paths.join(' ')}`); s.check('and changed nothing over the live connection', !/sendMessage|updateMessage|readMessages|unreadMessages|hideRoom|spotlight|createDirect/.test(fs.readFileSync(path.join(s.data, 'requests.log'), 'utf8'))); await s.end();
 };
 const threads = async (bot, me, admin) => {
@@ -344,10 +352,10 @@ const avatars = async (bot, admin) => {
     t = Date.now(); await call(admin, 'users.resetAvatar', { userId: ann.id });
     s.check('a removed photo goes, without a request', await until(() => none(stored('u', ann.name))) && await s.wait(e => e.e === 'avatar' && e.person === ann.name, 3000, t) && asked(s, paths[0], t) === 0);
     t = Date.now(); await give(bo, 2); s.check('a new photo comes by itself', await until(() => photo(stored('u', bo.name))) && asked(s, paths[1], t) === 1);
-    // Twenty-five strangers at once.
-    s.send('avatars ' + Array.from({ length: 25 }, (_, i) => `nobody-${i}-${stamp}`).join(' ')); await until(() => all(s).length >= 20, 30_000);
+    // More strangers at once than a minute allows.
+    s.send('avatars ' + Array.from({ length: 70 }, (_, i) => `nobody-${i}-${stamp}`).join(' ')); await until(() => all(s, t).length >= 10, 30_000);
     const o = Date.now(); s.send('open general-chat-team'); const opened = await until(async () => (await s.ask('last general-chat-team', 'last')).n > 1, 8000); s.check('a chat opens quickly while photos wait', opened, `${Date.now() - o} ms`);
-    await sleep(Math.max(0, 40_000 - (Date.now() - t))); const sent = all(s); s.check('never more than 20 a minute', sent.length === 20, `${sent.length} in ${((Date.now() - t) / 1000).toFixed(0)} s`);
+    await sleep(Math.max(0, 50_000 - (Date.now() - t))); const sent = all(s); s.check('never more than 60 a minute', sent.length === 60, `${sent.length} in ${((Date.now() - t) / 1000).toFixed(0)} s`);
     s.check('and one at a time', sent.every((e, i) => !i || e.t >= sent[i - 1].done));
     s.send('logout'); s.check('logging out deletes the folder', await until(() => !fs.existsSync(folder))); await sleep(1000); s.check('and it stays deleted', !fs.existsSync(folder)); await s.end();
   } finally {
@@ -358,7 +366,7 @@ const avatars = async (bot, admin) => {
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), trial: () => trial(bot, me), files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin) };
+  const all = { normal: () => normal(bot, admin), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), trial: () => trial(bot, me), cold, files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

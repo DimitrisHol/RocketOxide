@@ -36,6 +36,9 @@ services:
       OVERWRITE_SETTING_Accounts_EmailVerification: "false"
       # Only for loading the made-up data. Rate limits are on in normal use.
       OVERWRITE_SETTING_API_Enable_Rate_Limiter: ${RATE_LIMITS:-true}
+      # The tests run many copies of the app as one user. The server allows a user 20 calls of a kind in 10 seconds,
+      # over all logins. Its limit for each login, 10 in 10 seconds, stays as it is.
+      OVERWRITE_SETTING_DDP_Rate_Limit_User_By_Method_Requests_Allowed: "300"
 
 volumes:
   mongo-data:

@@ -2,7 +2,7 @@
 
 use crate::avatars::{Avatar, Told};
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
-use crate::model::{Message, Person, RoomInfo, RoomKind, Rules, Status, Subscription, time, to_iso};
+use crate::model::{Message, Person, RoomInfo, Rules, Status, Subscription, time, to_iso};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
 use serde_json::{Value, json};
@@ -320,14 +320,17 @@ impl Api {
         self.gate.note(call.path(), &status.to_string(), started.elapsed(), bytes.len());
         let json: Option<Value> = serde_json::from_slice(&bytes).ok();
         let reason = json.as_ref().and_then(|j| j["error"].as_str().or(j["message"].as_str())).unwrap_or("").to_owned();
-        if status == 429 || reason.contains("error-too-many-requests") {
+        // The refusal of a method comes as JSON inside the text.
+        let refusal: Value = serde_json::from_str(&reason).unwrap_or_default();
+        let reason = refusal["error"]["reason"].as_str().map_or(reason.clone(), str::to_owned);
+        if status == 429 || reason.contains("error-too-many-requests") || refusal["error"]["error"] == "too-many-requests" {
             let number = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
             let asked = number("retry-after").map(|s| s * 1000).or(number("x-ratelimit-reset").map(|t| t - now)).filter(|ms| *ms > 0);
             self.gate.report(Outcome::TooMany(asked.map(|ms| Duration::from_millis(ms as u64))));
             return Err(Error::TooMany);
         }
-        if status >= 500 {
+        if status >= 500 || refusal["error"]["error"] == 500 {
             self.gate.report(Outcome::ServerTrouble);
             return Err(Error::Server(format!("HTTP {status}")));
         }
@@ -438,15 +441,16 @@ impl Api {
     }
 
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.
-    pub async fn history(&self, s: &Session, rid: &str, kind: RoomKind, before: Option<i64>, who: Who, on_sent: impl FnOnce()) -> Result<Vec<Message>, Error> {
-        // Without being asked, the server leaves replies in threads out, and the app would take them for deleted.
-        let mut query = vec![("roomId", rid.to_owned()), ("count", PAGE.to_string()), ("showThreadMessages", "true".into())];
-        if let Some(ts) = before {
-            query.push(("latest", to_iso(ts)));
-            query.push(("inclusive", "true".into()));
-        }
-        let r = self.send(&s.server, Some(s), history_call(kind), who, &query, None, on_sent).await?;
-        Ok(r["messages"].as_array().into_iter().flatten().filter_map(Message::parse).collect())
+    pub async fn history(&self, s: &Session, rid: &str, before: Option<i64>, who: Who, on_sent: impl FnOnce()) -> Result<Vec<Message>, Error> {
+        // The server leaves out what was written at the end itself, so the end is one later.
+        let end = before.map(|ts| json!({ "$date": ts + 1 }));
+        // Null: don't count what is unread, which would be work for nothing. True: with the replies in threads, or
+        // the app would take them for deleted.
+        let ask = json!({ "msg": "method", "id": "1", "method": "loadHistory", "params": [rid, end, PAGE, null, true] });
+        let r = self.send(&s.server, Some(s), Call::History, who, &[], Some(json!({ "message": ask.to_string() })), on_sent).await?;
+        let answer: Value = r["message"].as_str().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
+        let messages = answer["result"]["messages"].as_array().ok_or_else(|| Error::Rejected("The server does not let you read this chat.".into()))?;
+        Ok(messages.iter().filter_map(Message::parse).collect())
     }
 }
 
@@ -505,14 +509,6 @@ async fn read(request: RequestBuilder) -> reqwest::Result<Reply> {
     let response = request.send().await?;
     let (status, headers) = (response.status().as_u16(), response.headers().clone());
     Ok((status, headers, response.bytes().await?.to_vec()))
-}
-
-pub fn history_call(kind: RoomKind) -> Call {
-    match kind {
-        RoomKind::Channel => Call::ChannelHistory,
-        RoomKind::Group => Call::GroupHistory,
-        RoomKind::Direct => Call::DirectHistory,
-    }
 }
 
 #[cfg(test)]

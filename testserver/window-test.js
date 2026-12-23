@@ -233,7 +233,7 @@ const avatars = async () => {
     await start(); await w.until('id:' + second); check('avatars: a photo shows beside a message', await w.until(`id:photo-casey.ashford within=${first}`, 15_000) !== null); check('avatars: initials for someone without one', !(await w.has(`id:photo-eli.ashford within=${second}`)));
     check('avatars: the channel shows its photo', await w.until('id:photo-room-' + rid) !== null); await quiet(); await shot('avatars');
     check('avatars: each is fetched once', of('casey.ashford') === 1 && of('eli.ashford') <= 1 && of('room/' + rid) === 1 && new Set(asked().map(e => e.path)).size === asked().length, `${asked().length} requests`);
-    check('avatars: never more than 20 a minute', asked().every(e => asked().filter(x => x.t >= e.t && x.t < e.t + 59_500).length <= 20));
+    check('avatars: never more than 60 a minute', asked().every(e => asked().filter(x => x.t >= e.t && x.t < e.t + 59_500).length <= 60));
     await w.do('appearance dark', 'wait 300'); await shot('avatars-dark');
     await w.do('click label:Message', 'type hello @casey.ash', 'wait 600'); check('avatars: in the names suggested', await w.has('id:photo-casey.ashford within=name-casey.ashford')); await shot('avatars-names'); await w.do('key escape', 'key ctrl-a', 'key backspace', 'appearance light');
     await w.do('key ctrl-k', 'type casey', 'wait 600'); await shot('avatars-search'); await w.do('key escape');

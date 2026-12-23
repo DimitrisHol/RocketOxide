@@ -2,9 +2,9 @@
 //! The window never waits for it. It reads the same database directly.
 
 use crate::avatars::{self, Avatar, Photos, Told};
-use crate::api::{Api, Error, Lists, Miss, Session, allow_trial, file_url, history_call};
+use crate::api::{Api, Error, Lists, Miss, Session, allow_trial, file_url};
 use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage, Wanted, picture_file};
-use crate::gate::{FILES_AT_ONCE, Gate, Who, Write};
+use crate::gate::{Call, FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
 use crate::model::{Message, Notification, Person, RoomInfo, RoomKind, Rules, Status};
 use crate::store::{Marks, Outgoing, Room, Store};
@@ -1223,8 +1223,12 @@ impl Engine {
             self.tell(Event::Progress { done: progress.0, total: progress.1 });
         }
         // Then their edits and deletions, once they have been open for a moment. Then everything else, newest first.
+        // Only if it may go out right now, because by the time it may, something else can matter more.
+        if !self.gate.delay(Call::History, Who::Background).is_zero() {
+            return Ok(());
+        }
         let recheck = self.open.iter().filter(|(s, since)| self.current.contains(&s.rid) && !self.checked.contains(&s.rid) && !self.refused.contains(&s.rid)
-            && since.elapsed() > Duration::from_secs(2)).filter_map(|(s, _)| rooms.iter().find(|r| r.rid == s.rid)).find(|r| self.may_fill(r)).map(|r| r.rid.clone());
+            && since.elapsed() > Duration::from_secs(2)).find_map(|(s, _)| rooms.iter().find(|r| r.rid == s.rid)).map(|r| r.rid.clone());
         if let Some(rid) = &recheck {
             self.cancel(|p| p.who == Who::Background && &p.rid != rid);
         }
@@ -1232,8 +1236,8 @@ impl Engine {
             return Ok(());
         }
         let next = recheck.or_else(|| rooms.iter()
-            .filter(|r| !self.current.contains(&r.rid) && !self.refused.contains(&r.rid) && !self.pages.iter().any(|p| p.rid == r.rid))
-            .find(|r| self.may_fill(r)).map(|r| r.rid.clone()));
+            .find(|r| !self.current.contains(&r.rid) && !self.refused.contains(&r.rid) && !self.pages.iter().any(|p| p.rid == r.rid))
+            .map(|r| r.rid.clone()));
         match next {
             Some(rid) => self.fetch(&rid, None, Who::Background),
             None => Ok(()),
@@ -1245,11 +1249,6 @@ impl Engine {
         if let Some(l) = &self.live {
             let _ = l.asks.send(Ask::Open(self.open.iter().map(|(s, _)| s.rid.clone()).collect()));
         }
-    }
-
-    /// Background work starts only if it may go out right now. Each kind of chat has a limit of its own, and one that waits would hold up the rest.
-    fn may_fill(&self, r: &Room) -> bool {
-        self.gate.delay(history_call(r.kind), Who::Background).is_zero()
     }
 
     fn next_pictures(&mut self, s: &Session) {
@@ -1317,7 +1316,7 @@ impl Engine {
     }
 
     fn fetch(&mut self, rid: &str, before: Option<i64>, who: Who) -> Stored {
-        let (Some(s), Some(room)) = (self.session.clone(), self.store.room(rid)?) else { return Ok(()) };
+        let (Some(s), Some(_)) = (self.session.clone(), self.store.room(rid)?) else { return Ok(()) };
         if let Some(p) = self.pages.iter().find(|p| p.rid == rid && p.before == before) {
             if p.who == Who::User || who == Who::Background || p.sent.get() {
                 return Ok(());
@@ -1326,12 +1325,12 @@ impl Engine {
             self.cancel(|p| p.rid == rid && p.before == before);
         }
         if who == Who::User {
-            self.tell(Event::Loading { rid: rid.to_owned(), wait: self.gate.delay(history_call(room.kind), Who::User) });
+            self.tell(Event::Loading { rid: rid.to_owned(), wait: self.gate.delay(Call::History, Who::User) });
         }
         let sent = Rc::new(Cell::new(false));
-        let (api, rid, kind, mark, epoch) = (self.api.clone(), rid.to_owned(), room.kind, sent.clone(), self.epoch);
+        let (api, rid, mark, epoch) = (self.api.clone(), rid.to_owned(), sent.clone(), self.epoch);
         let id = rid.clone();
-        let (page, abort) = abortable(async move { api.history(&s, &id, kind, before, who, || mark.set(true)).await });
+        let (page, abort) = abortable(async move { api.history(&s, &id, before, who, || mark.set(true)).await });
         self.pages.push(PageJob { rid: rid.clone(), before, who, sent: sent.clone(), abort });
         self.job(async move {
             match page.await {

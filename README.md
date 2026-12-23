@@ -86,7 +86,10 @@ docker compose up -d
 | `engine-test.js` | Tests the engine, normally and with each kind of trouble |
 | `window-test.js` | Clicks and types through the real window |
 | `long-run.js` | Leaves the window open for hours and writes down memory use and lost messages |
-| `bench.js`, `bench-chart.js` | Measures the app next to the official client, and draws a chart. Being replaced: some of its numbers are not fair |
+| `bench.js`, `bench-chart.js` | Does the same day's work in this app and in the official desktop app, times both, and draws a chart. See [Benchmark](#benchmark) |
+| `stopwatch/` | Used by `bench.js`: types and clicks for real, and says when the result was on the screen |
+| `far-server.js` | Used by `bench.js`: the test server over https with HTTP/2, as far away as wanted, also for opening a connection |
+| `day-data.js` | Makes a dozen livelier chats: people with photos, pictures, code, links, quotes, reactions and threads |
 | `cost.js` | Measures what typing, scrolling, the mouse and opening chats cost in processor time |
 | `stale.js`, `photo.py` | Checks that nothing on screen stays old, since only what changed is drawn again |
 | `window.js` | Used by `window-test.js` to drive the window |
@@ -127,6 +130,28 @@ node ../testserver/window-test.js target/release/rocketoxide.exe <data folder> <
 ```
 
 What the app stores is encrypted, so the tests look into it with the `peek` example. Build again without `--features driver` before normal use. Wait a minute between window tests, because of the server's limit.
+
+## Benchmark
+
+`bench.js` compares what using the two apps feels like. It starts a second copy of the installed official app, with a data folder of its own, and never touches the one you use. Both apps do the same work in the same chats, one after the other: start, open chats, find a chat, type, send, receive, scroll back, and catch up after a lost connection.
+
+- One stopwatch for both. A time runs from the click or key press until the result is on the screen, read from the pictures Windows puts together for each window.
+- The test server is reached over https, 135 ms away, also for opening a connection.
+- It runs again with the server next door, and with nothing stored in either app. That shows how much comes from the distance and how much from what is stored.
+- A try counts only if the right chat or message is there in the end. Failed tries are counted and shown.
+- The report gives the typical, the fastest and the slowest time. It names a winner only if even its slowest try beat the other app's fastest, and it shows where this app is worse.
+
+```
+node testserver/add-tester.js bench1
+node testserver/day-data.js bench1
+cd testserver/stopwatch && cargo build --release
+cd ../../app && cargo build --release -p rocketoxide-core --example fill && cargo build --release -p rocketoxide --features driver
+cd ../testserver
+TESTER=bench1 node bench.js ../app/target/release/rocketoxide.exe <data folder>
+node bench-chart.js <data folder>/result.json
+```
+
+It uses the real mouse and keyboard, so leave the PC alone while it runs, for about 25 minutes. If another window comes to the front, it stops.
 
 ## Licence
 

@@ -74,7 +74,7 @@ impl Pane {
             }
         });
         Self {
-            open: None, messages: vec![], rows: Rc::default(), marked: None, scroller: cx.new(|cx| MessageScrollerState::new(0, cx).with_alignment(ListAlignment::Bottom)),
+            open: None, messages: vec![], rows: Rc::default(), marked: None, scroller: ChatWindow::new_scroller(0, cx),
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None,
             thread: None, members: None, kept: None, within: None, composer, quoting: None, editing: None, names: None, reveal: None, seen: Rc::default(), reading: None, held: None, _typed: typed,
         }
@@ -528,24 +528,32 @@ impl ChatWindow {
 
     // ---- drawing
 
-    pub(super) fn draw_panes(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn draw_pane(&self, i: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (border, beside) = (cx.theme().border, self.beside(window));
-        (0..self.panes.len()).filter(|i| self.on_screen(*i)).map(|i| {
-            let p = &self.panes[i];
-            let (thread, members) = (p.thread.as_ref(), p.members.as_ref().and_then(|m| self.draw_members(i, m, window, cx)));
-            let kept = p.kept.as_ref().and_then(|k| self.draw_kept(i, k, window, cx));
-            // The name keeps what is in one side apart from the same things in the other.
-            let side = h_flex().id(("pane", i)).flex_1().h_full().min_w_0().items_start().when(i > 0 && !self.narrow, |d| d.border_l_1().border_color(border))
-                .capture_any_mouse_down(cx.listener(move |this, _, window, cx| this.go_to_pane(i, window, cx)))
-                .when(thread.is_none() && members.is_none() && kept.is_none() || beside, |d| d.child(div().flex_1().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Chat, cx)).child(self.draw_chat(i, cx))))
-                .children(thread.map(|t| self.draw_thread(i, t, window, cx))).children(members).children(kept);
-            self.landing_place(i, side, cx).test_support().into_any_element()
-        }).collect()
+        let p = &self.panes[i];
+        let (thread, members) = (p.thread.as_ref(), p.members.as_ref().and_then(|m| self.draw_members(i, m, window, cx)));
+        let kept = p.kept.as_ref().and_then(|k| self.draw_kept(i, k, window, cx));
+        // The name keeps what is in one side apart from the same things in the other.
+        let side = h_flex().id(("pane", i)).size_full().min_w_0().items_start().when(i > 0 && !self.narrow, |d| d.border_l_1().border_color(border))
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| this.go_to_pane(i, window, cx)))
+            .when(thread.is_none() && members.is_none() && kept.is_none() || beside, |d| d.child(div().flex_1().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Chat, cx)).child(self.draw_chat(i, cx))))
+            .children(thread.map(|t| self.draw_thread(i, t, window, cx))).children(members).children(kept);
+        self.landing_place(i, side, cx).test_support().into_any_element()
+    }
+
+    pub(super) fn draw_messages(&self, i: usize, place: Place, cx: &mut Context<Self>) -> AnyElement {
+        let (p, tools) = (&self.panes[i], self.tools(i, place, cx));
+        let (id, scroller, rows) = match (place, &p.thread) {
+            (Place::Chat, _) => ("messages", &p.scroller, &p.rows),
+            (_, Some(t)) => ("thread", &t.scroller, &t.rows),
+            _ => return div().into_any_element(),
+        };
+        MessageScroller::new(id, scroller.clone(), p.drawer(place, rows.clone(), tools)).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.))).into_any_element()
     }
 
     fn draw_chat(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.panes[i];
-        let (tools, list, active) = (self.tools(i, Place::Chat, cx), self.list_button(i, cx), i == self.at);
+        let (list, active) = (self.list_button(i, cx), i == self.at);
         let t = cx.theme();
         let (muted, border, over, accent) = (t.muted_foreground, t.border, t.link.opacity(0.08), t.link);
         let note: Option<SharedString> = match (&self.notice, &p.error, p.loading) {
@@ -600,8 +608,7 @@ impl ChatWindow {
                 .children(close))
             .children(self.draw_announcement(i, room, cx))
             .children(self.draw_within(i, room, cx))
-            .child(div().flex_1().min_h_0().child(
-                MessageScroller::new("messages", p.scroller.clone(), p.drawer(Place::Chat, p.rows.clone(), tools)).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
+            .children(self.part(What::Messages(i, Place::Chat), StyleRefinement::default().w_full().flex_1().min_h_0()))
             .when(!p.at_latest, |d| d.child(h_flex().flex_none().justify_center().py_1().child(Button::new("newest").small().label("Show newest messages")
                 .on_click(cx.listener(|this, _, window, cx| if let Some(rid) = this.here().open.clone() { this.open_chat(rid, None, window, cx) })))))
             .child(if self.read_only {

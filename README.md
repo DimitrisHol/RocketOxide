@@ -86,6 +86,8 @@ docker compose up -d
 | `engine-test.js` | Tests the engine, normally and with each kind of trouble |
 | `window-test.js` | Clicks and types through the real window |
 | `long-run.js` | Leaves the window open for hours and writes down memory use and lost messages |
+| `cost.js` | Measures what typing, scrolling, the mouse and opening chats cost in processor time |
+| `stale.js`, `photo.py` | Checks that nothing on screen stays old, since only what changed is drawn again |
 | `window.js` | Used by `window-test.js` to drive the window |
 | `typing.js` | Used by the tests: pretends that someone is writing |
 | `dump.js` | Prints one user's chats and messages, for the `fill` example |

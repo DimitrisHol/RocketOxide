@@ -22,7 +22,8 @@ pub struct Files {
     data: PathBuf,
     /// Pictures looked for since the start: stored, or why not.
     known: HashMap<String, Result<(), SharedString>>,
-    /// Pictures in view that are not stored yet, collected while drawing.
+    /// Pictures that were looked for and are not stored yet, collected while drawing. Those of parts of the window that
+    /// were not drawn again are still in it.
     pub wanted: Vec<Wanted>,
     pub downloads: HashMap<String, Progress>,
 }
@@ -58,6 +59,7 @@ impl Files {
     }
 
     pub fn arrived(&mut self, id: String, error: Option<String>) {
+        self.wanted.retain(|w| w.id != id);
         self.known.insert(id, error.map_or(Ok(()), |e| Err(e.into())));
     }
 
@@ -125,6 +127,8 @@ impl ImageCache for Kept {
             let old = self.order.pop_front().and_then(|r| self.items.remove(&r));
             if let Some(Ok(picture)) = old.and_then(|i| i.get()) {
                 cx.drop_image(picture, Some(window));
+                // It may still be on screen, in a part that is not being drawn now.
+                window.defer(cx, |window, _| window.refresh());
             }
         }
         shown

@@ -22,8 +22,11 @@ use std::time::Duration;
 
 /// Pixels of a side in memory: the largest tile, twice as sharp. 16 KB each.
 const SMALL: u32 = 64;
-/// Photos in memory, about 4 MB at most.
+/// Photos in memory, about 4 MB at most. When there are more, some go at once, so that it happens rarely.
 const KEPT: usize = 256;
+const AFTER_TRIM: usize = 200;
+/// The engine looks after so many of them, the last ones that were looked for.
+const WANTED: usize = 120;
 /// Photos in view for less than this are not asked for.
 const PASSING: Duration = Duration::from_millis(200);
 
@@ -43,7 +46,7 @@ struct Cache {
     slots: HashMap<Avatar, Slot>,
     frame: u64,
     readings: u64,
-    /// Those on screen, collected while drawing.
+    /// Those that were looked for while drawing, the newest first. What is on screen is among them.
     wanted: Vec<Avatar>,
     to_read: Vec<Avatar>,
     /// The list last sent to the engine, and the short wait before that.
@@ -54,7 +57,8 @@ struct Cache {
 impl Cache {
     fn look(&mut self, who: &Avatar) -> Option<Arc<RenderImage>> {
         if !self.wanted.contains(who) {
-            self.wanted.push(who.clone());
+            self.wanted.insert(0, who.clone());
+            self.wanted.truncate(WANTED);
         }
         let new = !self.slots.contains_key(who);
         let slot = self.slots.entry(who.clone()).or_default();
@@ -68,7 +72,10 @@ impl Cache {
     /// Makes room, the longest unseen first.
     fn trim(&mut self) -> Vec<Arc<RenderImage>> {
         let mut dropped = vec![];
-        while self.slots.len() > KEPT {
+        if self.slots.len() <= KEPT {
+            return dropped;
+        }
+        while self.slots.len() > AFTER_TRIM {
             let Some(old) = self.slots.iter().filter(|(_, s)| s.drawn < self.frame).min_by_key(|(_, s)| s.drawn).map(|(who, _)| who.clone()) else { break };
             dropped.extend(self.slots.remove(&old).and_then(|s| s.picture));
         }
@@ -172,12 +179,8 @@ pub fn forget(cx: &mut App) {
     dropped.into_iter().for_each(|p| cx.drop_image(p, None));
 }
 
-/// Goes after everything else in the window, so that by then every photo on screen has been looked for.
-pub fn watch(engine: Handle) -> impl IntoElement {
-    canvas(|_, _, _| (), move |_, _, _, cx| cx.defer(move |cx| drawn(engine, cx))).absolute().size_0()
-}
-
-fn drawn(engine: Handle, cx: &mut App) {
+/// To be called after drawing, when every photo there has been looked for.
+pub fn drawn(engine: Handle, cx: &mut App) {
     let (vault, read, wanted, dropped) = {
         let mut c = cx.global::<Photos>().0.borrow_mut();
         let dropped = c.trim();
@@ -187,10 +190,13 @@ fn drawn(engine: Handle, cx: &mut App) {
             let reading = c.readings;
             c.slots.get_mut(&who).map(|s| { s.reading = reading; (who, reading) })
         }).collect();
-        let wanted = std::mem::take(&mut c.wanted);
-        (c.vault.clone(), read, (wanted != c.asked).then_some(wanted), dropped)
+        (c.vault.clone(), read, (c.wanted != c.asked).then(|| c.wanted.clone()), dropped)
     };
-    dropped.into_iter().for_each(|p| cx.drop_image(p, None));
+    if !dropped.is_empty() {
+        dropped.into_iter().for_each(|p| cx.drop_image(p, None));
+        // One of them may still be on screen, in a part that was not drawn now.
+        cx.refresh_windows();
+    }
     if let Some(wanted) = wanted {
         let list = wanted.clone();
         let asking = cx.spawn(async move |cx| {
@@ -282,7 +288,7 @@ mod tests {
             c.look(&Avatar::Person(format!("p{i}")));
         }
         c.trim();
-        assert_eq!(c.slots.len(), KEPT);
-        assert!(!c.slots.contains_key(&Avatar::Person("p0".into())) && c.slots.contains_key(&Avatar::Person("p2".into())));
+        assert_eq!((c.slots.len(), c.wanted.len()), (AFTER_TRIM, WANTED));
+        assert!(!c.slots.contains_key(&Avatar::Person("p0".into())) && c.slots.contains_key(&Avatar::Person(format!("p{}", KEPT + 1))));
     }
 }

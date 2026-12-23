@@ -1,4 +1,6 @@
 // What the app's work costs in processor time, one kind of action after the other. Needs the LOCAL test server.
+// Mouse and keys go in as Windows would send them (RO_EVENTS), 60 times a second. The driver only finds things and opens the first chat,
+// because its commands draw the whole window every time.
 // Usage: node cost.js <exe built with --features driver> <folder made by the "fill" example> [port]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, port = 3270] = process.argv;
@@ -10,16 +12,17 @@ const meter = pid => {
 };
 (async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-cost-')); fs.cpSync(filled, data, { recursive: true }); const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec(`UPDATE meta SET value = 'http://127.0.0.1:${port}' WHERE key = 'server'`); db.close();
-  const p = await proxy({ port: +port }), front = path.join(data, 'front'); fs.writeFileSync(front, ''); const w = open(exe, { data, size: '1300x820', extra: { RO_ACTIVE: front } }), m = meter(w.app.pid), rows = [];
+  const p = await proxy({ port: +port }), front = path.join(data, 'front'); fs.writeFileSync(front, ''); const w = open(exe, { data, size: '1300x820', extra: { RO_ACTIVE: front, RO_EVENTS: +port + 100 } }), m = meter(w.app.pid), rows = [];
   const cost = async (what, times, f) => { await sleep(700); const [a] = await m.now(), t = Date.now(); await f(); await sleep(150); const [b, set] = await m.now(), ms = Date.now() - t; rows.push({ what, times, 'processor ms': Math.round(b - a), 'each ms': +((b - a) / times).toFixed(2), 'of one core': ((b - a) / ms * 100).toFixed(1) + ' %', 'memory MB': Math.round(set / 1048576) }); };
-  const repeat = (n, ...l) => async () => { for (let i = 0; i < n; i++) await w.do(...l.map(x => typeof x === 'function' ? x(i) : x)); };
+  let input; const repeat = (n, line, pause = 16) => async () => { for (let i = 0; i < n; i++) { const t = performance.now(); input.write(line(i) + '\n'); while (performance.now() - t < pause) await new Promise(r => setImmediate(r)); } };
   try {
     await sleep(1000); await w.login(`http://127.0.0.1:${port}`); await w.until('id:chat-general-chat-team', 15_000); for (let i = 0; i < 120 && p.log.filter(e => e.t > Date.now() - 4000).length; i++) await sleep(500);
+    input = require('net').connect(+port + 100, '127.0.0.1'); await new Promise((r, no) => input.on('connect', r).on('error', no)); input.setNoDelay(true);
     await cost('nothing, home page (second)', 5, () => sleep(5000));
     await w.do('click id:chat-general-chat-team', 'wait 500'); await cost('nothing, cursor in the message box (second)', 5, () => sleep(5000));
-    await cost('a letter', 60, async () => { await w.do('type delay=40 ' + 'some words to be written '.repeat(3).slice(0, 60)); }); await w.do('key ctrl-a', 'key backspace');
-    await cost('moving the mouse over messages', 100, repeat(100, i => `move ${500 + i * 5} ${150 + (i * 37) % 550}`, 'wait 16')); await cost('moving the mouse over the chats', 100, repeat(100, i => `move ${40 + i} ${100 + (i * 29) % 600}`, 'wait 16'));
-    await cost('scrolling the messages', 100, repeat(100, () => 'scroll 700 400 0 120', 'wait 16')); await cost('scrolling the chats', 100, repeat(100, i => `scroll 150 400 0 ${i < 50 ? -120 : 120}`, 'wait 16'));
-    await cost('next chat', 40, repeat(40, 'key alt-down', 'wait 60'));
+    const words = 'some words to be written '.repeat(6).slice(0, 120); await cost('a letter', 120, repeat(120, i => 'key ' + (words[i] === ' ' ? 'space' : words[i]), 40)); await w.do('key ctrl-a', 'key backspace');
+    await cost('moving the mouse over messages', 300, repeat(300, i => `move ${500 + i} ${150 + (i * 7) % 550}`)); await cost('moving the mouse over the chats', 300, repeat(300, i => `move ${40 + i % 100} ${100 + (i * 7) % 600}`));
+    await cost('scrolling the messages', 300, repeat(300, () => 'wheel 700 400 -60')); await cost('scrolling the chats', 300, repeat(300, i => `wheel 150 400 ${i % 100 < 50 ? 30 : -30}`));
+    const chats = (await w.do('find role:Button')).elements.filter(e => JSON.stringify(e.path).includes('chat-') && e.bounds.x < 20 && e.bounds.y > 100 && e.bounds.y < 600).map(e => e.bounds.y + 10); await cost('opening a chat', 60, repeat(60, i => `click 120 ${chats[i % chats.length]}`, 100));
   } finally { console.table(rows); await w.close(); m.end(); p.close(); }
 })().catch(e => { console.error(e.message); process.exit(1); });

@@ -4,6 +4,8 @@ mod actions;
 mod avatars;
 mod banners;
 mod content;
+#[cfg(feature = "driver")]
+mod events;
 mod files;
 mod fonts;
 mod format;
@@ -84,6 +86,8 @@ fn main() {
                 if driven() {
                     taskbar::to_the_back(window);
                 }
+                #[cfg(feature = "driver")]
+                events::listen(window, cx);
                 window::minimize_on_key(window, cx);
                 cx.set_global(Main(window.window_handle().window_id()));
                 cx.new(|cx| window::ChatWindow::new(engine, events, store, search, files::Files::new(vault.folder().to_owned()), read_only, window, cx))

@@ -57,6 +57,7 @@ mod members;
 mod menu;
 mod options;
 mod panes;
+mod parts;
 mod picker;
 mod search;
 mod sending;
@@ -69,6 +70,7 @@ pub use list::{ByType, ToggleList, UnreadFirst};
 pub use options::ShowSettings;
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use members::ShowMembers;
+use parts::What;
 pub use about::DescribeChat;
 pub use alerts::{ChatAlerts, MuteChat};
 pub use within::{FindInChat, Newer, Older};
@@ -190,6 +192,7 @@ pub struct ChatWindow {
     panes: Vec<panes::Pane>,
     /// The active one.
     at: usize,
+    parts: parts::Parts,
     /// There is no room for all of them, so only the active one shows.
     narrow: bool,
     /// The chat list was hidden by the user.
@@ -229,9 +232,13 @@ pub struct ChatWindow {
     expected: Option<(String, Option<Message>)>,
     files: Rc<RefCell<Files>>,
     pictures: Entity<files::Kept>,
-    /// The pictures last asked for, and the short wait before that, so that scrolling past doesn't ask.
+    /// The pictures last asked for.
     asked: Vec<Wanted>,
+    /// New ones on screen, and the short wait before asking for them, so that scrolling past doesn't ask.
+    passing: Vec<Wanted>,
     asking: Option<Task<()>>,
+    /// After that wait everything is drawn again, to see which pictures are still there.
+    counting: bool,
     /// A picture shown large, over everything else.
     viewing: Option<File>,
 
@@ -326,11 +333,12 @@ impl ChatWindow {
         }
         Self::listen(events, cx);
         let first = panes::Pane::new(window, cx);
+        let pictures = cx.new(|_| files::Kept::default());
         let preferences = store.preferences().unwrap_or_default();
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], own: Rc::default(), hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
-            list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: false, search,
-            picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
+            list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, parts: parts::all(&pictures, cx), narrow: false, list_hidden: false, search,
+            picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -725,17 +733,26 @@ impl ChatWindow {
         self.notice = Some((what.into(), Instant::now() + NOTICE));
     }
 
-    /// Asks for the pictures on screen that are not stored yet, the newest first.
-    fn want_pictures(&mut self, mut wanted: Vec<Wanted>, cx: &mut Context<Self>) {
-        wanted.reverse();
-        if wanted == self.asked {
-            return;
+    /// Asks for the pictures that are on screen and not on this PC, once they have been there for a moment.
+    fn want_pictures(&mut self, cx: &mut Context<Self>) {
+        let wanted: Vec<_> = self.files.borrow().wanted.iter().rev().cloned().collect();
+        if std::mem::take(&mut self.counting) {
+            if wanted != self.asked {
+                self.asked = wanted.clone();
+                self.engine.send(Command::Pictures(wanted));
+            }
+        } else if wanted.iter().any(|w| !self.asked.contains(w)) && wanted != self.passing {
+            self.passing = wanted;
+            self.asking = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(PASSING).await;
+                this.update(cx, |this, cx| {
+                    this.files.borrow_mut().wanted.clear();
+                    this.passing.clear();
+                    this.counting = true;
+                    cx.notify();
+                }).ok();
+            }));
         }
-        self.asked = wanted.clone();
-        self.asking = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PASSING).await;
-            this.update(cx, |this, _| this.engine.send(Command::Pictures(wanted))).ok();
-        }));
     }
 
     fn follow(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -971,7 +988,7 @@ impl ChatWindow {
         let list = uniform_list("chats", self.items.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_item(i, cx)).collect::<Vec<_>>()))
             .track_scroll(&self.list_scroll);
         let (done, total) = self.progress;
-        v_flex().id("chat-list").w(unit(list::WIDTH)).flex_none().h_full().border_r_1().border_color(border).bg(side)
+        v_flex().id("chat-list").size_full().border_r_1().border_color(border).bg(side)
             .child(h_flex().p_2().gap_1().child(div().flex_1().min_w_0().child(self.search_button(cx))).child(self.list_options(cx)))
             .children(self.draw_connection(cx))
             .child(list.flex_1().min_h_0().pb_2())
@@ -1105,7 +1122,6 @@ impl ChatWindow {
         }
         self.notice_reading(cx);
         self.look_for_edited();
-        self.files.borrow_mut().wanted.clear();
         let t = cx.theme();
         let root = h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus);
         self.listed(root, cx)
@@ -1119,11 +1135,12 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
             .on_action(cx.listener(|this, _: &MarkUnread, _, cx| if let Some(rid) = this.here().open.clone() { this.mark_unread(rid, None, cx) }))
             .on_key_down(cx.listener(|this, e, window, cx| this.typed_nowhere(e, window, cx)))
-            .children(self.list_shown().then(|| self.draw_side(cx)))
+            .children(self.list_shown().then(|| self.part(What::List, StyleRefinement::default().w(unit(list::WIDTH)).flex_none().h_full())).flatten())
             .child(v_flex().flex_1().h_full().min_w_0()
                 // Without the list, this is the only place that says so.
                 .children(self.draw_connection(cx).filter(|_| !self.list_shown()).map(|d| div().id("connection").flex_none().pt_2().child(d).test_support()))
-                .child(h_flex().flex_1().w_full().min_h_0().items_start().children(self.draw_panes(window, cx))))
+                .child(h_flex().flex_1().w_full().min_h_0().items_start().children((0..self.panes.len()).filter(|i| self.on_screen(*i))
+                    .map(|i| div().flex_1().h_full().min_w_0().child(self.draw_pane(i, window, cx))).collect::<Vec<_>>())))
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.forwarding.as_ref().map(|f| self.draw_forward(f, cx)))
@@ -1136,14 +1153,11 @@ impl ChatWindow {
             .children(self.searching.then(|| self.draw_search(window, cx)))
             .child(self.themes.clone())
             .child(self.actions.clone())
-            .child(avatars::watch(self.engine.clone()))
-            // By now everything on screen has its place, and every picture there has been looked for.
+            .child(self.after_drawing(cx))
+            // By now everything on screen has its place.
             .child({
-                let (files, this) = (self.files.clone(), cx.weak_entity());
-                canvas(|_, _, _| (), move |_, _, _, cx| {
-                    let wanted = std::mem::take(&mut files.borrow_mut().wanted);
-                    cx.defer(move |cx| { this.update(cx, |this, cx| { this.want_pictures(wanted, cx); this.show_edited(cx); }).ok(); });
-                }).absolute().size_0()
+                let this = cx.weak_entity();
+                canvas(|_, _, _| (), move |_, _, _, cx| cx.defer(move |cx| { this.update(cx, |this, cx| this.show_edited(cx)).ok(); })).absolute().size_0()
             })
             // Painted last, so everything else is done by then.
             .children(self.timing.take().or_else(|| self.actions.update(cx, |a, _| a.timing.take())).map(|mut t| canvas(|_, _, _| (), move |_, _, _, _| {

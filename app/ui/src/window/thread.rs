@@ -48,7 +48,7 @@ impl ChatWindow {
         });
         let rows = Rc::new(self.thread_lines(&id, &rid));
         let count = rows.len();
-        let scroller = cx.new(|cx| MessageScrollerState::new(count, cx).with_alignment(ListAlignment::Bottom));
+        let scroller = ChatWindow::new_scroller(count, cx);
         (self.here_mut().members, self.here_mut().kept) = (None, None); // the same place
         self.here_mut().thread = Some(Thread { id, rid, rows, scroller, composer, _typed: typed });
         self.tell_open();
@@ -120,7 +120,7 @@ impl ChatWindow {
     }
 
     pub(super) fn draw_thread(&self, i: usize, t: &Thread, window: &Window, cx: &mut Context<Self>) -> Div {
-        let (tools, beside) = (self.tools(i, Place::Thread, cx), self.beside(window));
+        let beside = self.beside(window);
         let list = self.list_button(i, cx).filter(|_| !beside);
         let theme = cx.theme();
         let over = theme.link.opacity(0.08);
@@ -139,8 +139,7 @@ impl ChatWindow {
                 .child(div().min_w_0().font_semibold().truncate().when(alone && i != self.at, |d| d.text_color(theme.muted_foreground)).child(title)).child(div().flex_1())
                 .child(Button::new("close-thread").ghost().small().icon(IconName::Close).tooltip("Close the thread (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| { this.close_thread(); this.focus_chat(window, cx); cx.notify(); }))))
-            .child(div().flex_1().min_h_0().child(
-                MessageScroller::new("thread", t.scroller.clone(), self.panes[i].drawer(Place::Thread, t.rows.clone(), tools)).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
+            .children(self.part(What::Messages(i, Place::Thread), StyleRefinement::default().w_full().flex_1().min_h_0()))
             .when(!self.read_only, |d| d.child(self.draw_compose(i, Place::Thread, Textarea::new(&t.composer).accessibility_id("compose-reply").aria_label("Reply"), cx)))
     }
 }

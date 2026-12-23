@@ -9,6 +9,13 @@ pub(super) fn keys() -> [KeyBinding; 1] {
     [KeyBinding::new("ctrl-,", ShowSettings, None)]
 }
 
+/// The setting that turns previews of links off.
+const PREVIEWS: &str = "previews";
+
+pub(super) fn previews(cx: &App) -> bool {
+    Settings::get(PREVIEWS, cx) != Some("no")
+}
+
 /// Stands in the pop-ups while the user has written nothing else.
 const EXAMPLE: &str = "Lunch at one? The usual place.";
 /// How large the pop-ups are here, compared with the real ones.
@@ -82,6 +89,17 @@ impl ChatWindow {
         }
     }
 
+    fn preview_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const NAME: &str = "Show previews of links and GIFs";
+        let turn = |cx: &mut Context<Self>| {
+            Settings::set(PREVIEWS, if previews(cx) { "no" } else { "yes" }, cx);
+            cx.notify();
+        };
+        h_flex().h(unit(30.)).gap_2().text_sm()
+            .child(div().id("switch-previews-name").flex_1().cursor_pointer().child(NAME).on_click(cx.listener(move |_, _, _, cx| turn(cx))))
+            .child(Switch::new("switch-previews").small().checked(previews(cx)).accessibility_label(NAME).accessibility_id("switch-previews").on_click(cx.listener(move |_, _, _, cx| turn(cx))))
+    }
+
     fn myself(&self) -> (String, String) {
         let username = self.session.clone().unwrap_or_default().to_string();
         let name = self.store.name_of(&username).ok().flatten().unwrap_or_else(|| username.clone());
@@ -115,6 +133,7 @@ impl ChatWindow {
         let themes = self.themes.clone();
         v_flex().gap_4()
             .child(v_flex().gap_1().child(title("Chat list", cx)).child(self.list_switches(cx)))
+            .child(v_flex().gap_1().child(title("Messages", cx)).child(self.preview_switch(cx)))
             .child(v_flex().gap_2().child(title("Font", cx)).child(fonts::section(cx)))
             .child(h_flex().justify_between().child(title("Theme and app icon", cx))
                 .child(Button::new("settings-theme").small().label("Choose…").on_click(cx.listener(move |this, _, window, cx| {

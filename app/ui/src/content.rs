@@ -4,6 +4,7 @@ use crate::avatars;
 use crate::files::{Files, Kept, Look};
 use crate::format::{clock, same_day, short, size};
 use crate::icons::icon;
+use crate::previews;
 use crate::rows::{Act, OnAct, Place};
 use crate::words::Words;
 use crate::zoom::unit;
@@ -62,6 +63,16 @@ pub struct Tools {
     pub files: Rc<RefCell<Files>>,
     pub pictures: Entity<Kept>,
     pub place: Place,
+    /// The open chat as it stands in links, to tell what was forwarded from elsewhere.
+    pub chat: SharedString,
+    /// Messages can be passed on to other chats.
+    pub forwards: bool,
+    /// Links get previews, when the user has that switched on.
+    pub previews: bool,
+    /// The addresses of the server, whose links get none.
+    pub own: Rc<Vec<String>>,
+    /// The window is in front, so moving pictures move.
+    pub animate: bool,
 }
 
 /// No picture in a chat is larger than this. The server's own previews are at most this large too.
@@ -75,10 +86,11 @@ pub fn draw(c: &Content, tools: &Tools, cx: &App) -> Div {
     v_flex().text_sm().gap_1()
         .children(if c.body.is_empty() { vec![] } else { blocks(text, &mut n, tools, cx) })
         .children(c.extra.cards.iter().zip(cards).filter(|(c, _)| c.quoted.is_none()).map(|(c, b)| card(c, b, &mut n, tools, cx)).collect::<Vec<_>>())
-        .children(c.extra.files.iter().enumerate().map(|(i, f)| match &f.picture {
-            Some(p) => picture(i, f, p, tools, cx),
-            None => file(i, f, tools, cx),
-        }))
+        .children(c.extra.cards.iter().zip(cards).filter(|(card, _)| card.quoted.is_some()).zip(&c.quoted).enumerate()
+            .filter(|(_, ((card, _), _))| whole(c, card, tools))
+            .map(|(i, ((card, text), (user, name)))| forwarded(i, card, text, user, name, &mut n, tools, cx)).collect::<Vec<_>>())
+        .children(c.extra.files.iter().enumerate().map(|(i, f)| attached(i, f, tools, cx)))
+        .children(if tools.previews { previews::draw(&c.extra.links, tools, cx) } else { vec![] })
 }
 
 /// Each piece of text needs a name of its own to be selected and clicked.
@@ -192,12 +204,45 @@ fn joined(all: &[Block]) -> Rich {
     out
 }
 
+/// A quote with nothing said to it, or from another chat, is what the message is about, and shows in full.
+fn whole(c: &Content, card: &Card, tools: &Tools) -> bool {
+    c.body.is_empty() || !card.from.is_empty() && card.from != *tools.chat
+}
+
+/// A message that was passed on, with who wrote it. A click on that goes to the message.
+#[allow(clippy::too_many_arguments)]
+fn forwarded(i: usize, c: &Card, text: &[Block], user: &SharedString, name: &SharedString, n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let (act, id) = (tools.act.clone(), SharedString::from(c.quoted.clone().unwrap_or_default()));
+    let chat = c.from.split_once('/').filter(|(kind, _)| *kind != "direct").map(|(_, chat)| format!("in #{chat}"));
+    let header = h_flex().id("forwarded-from").self_start().max_w_full().gap_1p5().text_xs().cursor_pointer()
+        .child(avatars::person(user, name, 16., cx))
+        .child(div().min_w_0().truncate().font_semibold().child(name.clone()))
+        .children(chat.map(|chat| div().min_w_0().truncate().text_color(t.muted_foreground).child(chat)))
+        .test_support().on_click(move |_, window, cx| act(Act::Jump(id.clone()), window, cx));
+    v_flex().id(("forwarded", i)).test_support().pl_3().py_0p5().gap_1().border_l_2().border_color(t.border)
+        .child(header)
+        .when(!text.is_empty(), |d| d.child(v_flex().gap_1().children(blocks(text, n, tools, cx))))
+        .children(c.files.iter().enumerate().map(|(i, f)| attached(i, f, tools, cx)))
+        .into_any_element()
+}
+
+fn attached(i: usize, f: &File, tools: &Tools, cx: &App) -> AnyElement {
+    match &f.picture {
+        Some(p) => picture(i, f, p, tools, cx),
+        None => file(i, f, tools, cx),
+    }
+}
+
 /// The quoted messages, each as one line above the answer, with a line to the photo of who answers. A click goes there.
 pub fn quotes(c: &Content, tools: &Tools, cx: &App) -> Vec<AnyElement> {
     let t = cx.theme();
-    c.extra.quotes().zip(&c.quoted).enumerate().map(|(i, (card, (user, name)))| {
+    c.extra.quotes().zip(&c.quoted).enumerate().filter(|(_, (card, _))| !whole(c, card, tools)).map(|(i, (card, (user, name)))| {
         let (act, id) = (tools.act.clone(), SharedString::from(card.quoted.clone().unwrap_or_default()));
-        let text = flat(&parse(&card.text));
+        let mut text = flat(&parse(&card.text));
+        for f in &card.files {
+            text = format!("{text} [file: {}]", f.name).trim_start().to_owned();
+        }
         h_flex().h(unit(20.)).gap_3().text_xs().text_color(t.muted_foreground)
             .child(div().relative().w(unit(36.)).h_full().flex_none().child(
                 div().absolute().left(unit(15.)).top(unit(9.)).right(unit(-6.)).bottom_0().border_l_2().border_t_2().rounded_tl(unit(6.)).border_color(t.muted_foreground.opacity(0.4))))
@@ -333,18 +378,23 @@ fn file(i: usize, f: &File, tools: &Tools, cx: &App) -> AnyElement {
         Some(Progress::Done(_)) => "Downloaded".into(),
         None => f.size.map(size).unwrap_or_default(),
     };
-    let button = match state {
-        Some(Progress::Running { .. }) => None,
+    let download = |id: &'static str, label: &'static str| {
+        let (act, wanted) = (act.clone(), wanted.clone());
+        Button::new((id, i)).ghost().xsmall().label(label).on_click(move |_, window, cx| act(Act::Download(wanted.clone()), window, cx))
+    };
+    let buttons = match state {
+        Some(Progress::Running { .. }) => vec![],
         Some(Progress::Done(file)) => {
             let (act, file) = (act.clone(), file.clone());
-            Some(Button::new(("show-file", i)).ghost().xsmall().label("Show in folder").on_click(move |_, window, cx| act(Act::ShowInFolder(file.clone()), window, cx)))
+            let show = Button::new(("show-file", i)).ghost().xsmall().label("Show in folder").on_click(move |_, window, cx| act(Act::ShowInFolder(file.clone()), window, cx));
+            vec![show, download("download-again", "Download again")]
         }
-        _ => Some(Button::new(("download", i)).ghost().xsmall().icon(IconName::ArrowDown).label("Download").on_click(move |_, window, cx| act(Act::Download(wanted.clone()), window, cx))),
+        _ => vec![download("download", "Download").icon(IconName::ArrowDown)],
     };
     h_flex().self_start().max_w(px(LARGEST.0)).px_3().py_1p5().gap_2().rounded_md().border_1().border_color(t.border)
         .child(Icon::new(IconName::File).small().text_color(t.muted_foreground))
         .child(div().min_w_0().truncate().child(SharedString::from(f.name.clone())))
-        .child(div().flex_none().text_xs().text_color(t.muted_foreground).child(about)).children(button)
+        .child(div().flex_none().text_xs().text_color(t.muted_foreground).child(about)).children(buttons)
         .into_any_element()
 }
 

@@ -554,6 +554,17 @@ fn written(alerts: &Alerts) -> String {
     if *alerts == Alerts::default() { String::new() } else { serde_json::to_string(alerts).unwrap_or_default() }
 }
 
+impl Room {
+    /// As it stands in a link to one of its messages.
+    pub fn path(&self) -> String {
+        match self.kind {
+            RoomKind::Channel => format!("channel/{}", self.name),
+            RoomKind::Group => format!("group/{}", self.name),
+            RoomKind::Direct => format!("direct/{}", self.rid),
+        }
+    }
+}
+
 fn room(r: &Row) -> Result<Room> {
     let coverage = match (r.get::<_, Option<i64>>(9)?, r.get::<_, Option<i64>>(10)?) {
         (Some(from), Some(to)) => Some(Coverage { from, to, has_older: r.get(11)? }),
@@ -581,7 +592,7 @@ fn put(db: &Connection, m: &Message) -> Result<()> {
         // The same for pins and stars of messages that an older version stored without them.
         let more_came = || {
             let old = extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default();
-            !m.extra.cards.is_empty() && old.cards.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
+            !m.extra.cards.is_empty() && old.cards.is_empty() || !m.extra.links.is_empty() && old.links.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
         };
         if updated_at > m.updated_at || updated_at == m.updated_at && !more_came() {
             return Ok(()); // already have this version or a newer one

@@ -10,6 +10,7 @@ use crate::alerts::{Alerts, Preferences};
 use crate::model::{Detail, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
 use crate::store::{self, Marks, Outgoing, Room, Store};
 use crate::vault::Vault;
+use crate::web::{self, Web};
 use futures_util::future::{AbortHandle, LocalBoxFuture, abortable};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::cell::Cell;
@@ -65,6 +66,8 @@ pub enum Command {
     Older(String),
     /// A new message, or an answer in the thread of another one. `quote` is the id of a message in the same chat.
     Send { rid: String, body: String, thread: Option<String>, quote: Option<String> },
+    /// Passes a message on to other chats, with an optional text of one's own: a message there that quotes it.
+    Forward { rids: Vec<String>, id: String, body: String },
     /// Changes the text of one of the user's own messages.
     Edit { id: String, body: String },
     Delete(String),
@@ -227,7 +230,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
             syncing: false, cursor: None, open: vec![], current: HashSet::new(), checked: HashSet::new(),
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
-            wanted: Vec::new(), pictures: Vec::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
+            wanted: Vec::new(), pictures: Vec::new(), web: Web::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
             rules: None, preferences_asked: false, rights_asked: false, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(own.clone()), photo: None, vault: own,
@@ -282,6 +285,8 @@ struct PageJob {
 
 struct PictureJob {
     id: String,
+    /// From another site.
+    web: bool,
     sent: Rc<Cell<bool>>,
     abort: AbortHandle,
 }
@@ -325,6 +330,9 @@ struct Mark {
     what: Write,
     params: Value,
 }
+
+/// A message is forwarded to at most this many chats at once.
+pub const FORWARD_MOST: usize = 10;
 
 /// How long the server may take to answer a change.
 const ANSWER: Duration = Duration::from_secs(15);
@@ -375,6 +383,8 @@ struct Engine {
     /// The pictures on screen.
     wanted: Vec<Wanted>,
     pictures: Vec<PictureJob>,
+    /// For the pictures of link previews, which come from other sites.
+    web: Web,
     /// Pictures the server refused, or that can't be shown. Not asked for again in this login.
     no_picture: HashMap<String, String>,
     /// Pictures that failed for another reason. Not asked for again on this connection.
@@ -643,12 +653,27 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Alerts { .. } | Command::Prefer(_) | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Forward { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Alerts { .. } | Command::Prefer(_) | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
                     self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.to_owned(), made: now_ms(), error: self.cannot_send(), thread, quote })?;
                     self.tell(Event::Messages(rid));
+                }
+            }
+            Command::Forward { rids, id, body } => {
+                // Said at once, rather than left as a failed message in each of the chats.
+                if let Some(why) = self.cannot_send() {
+                    return self.unchanged(&format!("Not forwarded. {why}"));
+                }
+                if !self.store.message(&id)?.is_some_and(|m| m.can_forward()) {
+                    return self.unchanged("Not forwarded. That message is no longer here.");
+                }
+                for rid in rids.into_iter().take(FORWARD_MOST) {
+                    if self.store.room(&rid)?.is_some() {
+                        self.store.queue(&Outgoing { id: new_id(), rid: rid.clone(), body: body.trim_end().to_owned(), made: now_ms(), error: None, thread: None, quote: Some(id.clone()) })?;
+                        self.tell(Event::Messages(rid));
+                    }
                 }
             }
             Command::FindPeople(_) if self.trial.is_some() => {}
@@ -737,7 +762,7 @@ impl Engine {
                 }
                 if self.change(&before, |m| { m.body = body.to_owned(); m.edited = true; })? {
                     // The server builds quotes again from their links, so those have to stay.
-                    let quoted: Vec<_> = before.extra.cards.iter().filter_map(|c| c.quoted.clone()).collect();
+                    let quoted: Vec<_> = before.extra.cards.iter().filter_map(|c| Some((c.quoted.clone()?, Some(c.from.clone()).filter(|f| !f.is_empty())))).collect();
                     let msg = self.with_quotes(&before.rid, &quoted, body)?;
                     self.ask(Change::Edit { before: Box::new(before.clone()) }, Write::Edit, json!([{"_id": id, "rid": before.rid, "msg": msg}]));
                 }
@@ -866,7 +891,8 @@ impl Engine {
             Command::Pictures(list) => {
                 // Asked for again below in the new order.
                 self.cancel_pictures();
-                self.wanted = list.into_iter().filter(|w| files::file_id(&w.path).as_ref() == Some(&w.id)).collect();
+                // A file of the server, or a picture that a link preview shows.
+                self.wanted = list.into_iter().filter(|w| files::file_id(&w.path).or_else(|| web::id(&self.vault, &w.path)).as_ref() == Some(&w.id)).collect();
                 for w in &self.wanted {
                     if let Some(why) = self.no_picture.get(&w.id).or(self.not_now.get(&w.id)) {
                         self.tell(Event::Picture { id: w.id.clone(), error: Some(why.clone()) });
@@ -987,21 +1013,36 @@ impl Engine {
         self.unchanged(why)
     }
 
-    /// The text as the server wants it: first a link to every quoted message.
-    fn with_quotes(&self, rid: &str, quoted: &[String], body: &str) -> rusqlite::Result<String> {
+    /// The text as the server wants it: first a link to every quoted message, each with where it is, if that is known.
+    fn with_quotes(&self, rid: &str, quoted: &[(String, Option<String>)], body: &str) -> rusqlite::Result<String> {
         let mut text = String::new();
-        if let (Some(room), Some(s)) = (self.store.room(rid)?.filter(|_| !quoted.is_empty()), &self.session) {
+        if let Some(s) = self.session.as_ref().filter(|_| !quoted.is_empty()) {
             let site = self.rules.as_ref().map(|r| r.site.as_str()).filter(|u| !u.is_empty()).unwrap_or(&s.server);
-            let (place, name) = match room.kind {
-                RoomKind::Channel => ("channel", &room.name),
-                RoomKind::Group => ("group", &room.name),
-                RoomKind::Direct => ("direct", &room.rid),
-            };
-            for id in quoted {
-                text.push_str(&format!("[ ]({site}/{place}/{name}?msg={id})\n"));
+            for (id, from) in quoted {
+                let place = match from {
+                    Some(place) => Some(place.clone()),
+                    None => {
+                        let chat = self.store.message(id)?.map_or_else(|| rid.to_owned(), |m| m.rid);
+                        self.store.room(&chat)?.map(|r| r.path())
+                    }
+                };
+                if let Some(place) = place {
+                    text.push_str(&format!("[ ]({site}/{place}?msg={id})\n"));
+                }
             }
         }
         Ok(text + body)
+    }
+
+    /// A forwarded message that failed is in another chat than the one in view, so it has to be said.
+    fn forward_failed(&mut self, m: &Outgoing, why: &str) -> Stored {
+        let Some(quoted) = &m.quote else { return Ok(()) };
+        if self.store.message(quoted)?.is_some_and(|q| q.rid != m.rid) {
+            if let Some(room) = self.store.room(&m.rid)? {
+                self.tell(Event::Refused(format!("Not forwarded to {}. {why}", room.display)));
+            }
+        }
+        Ok(())
     }
 
     /// Marks a chat here at once, and then on the server.
@@ -1037,8 +1078,15 @@ impl Engine {
                         self.store.save_live(&sent, self.current.contains(&sent.rid))?;
                         self.tell(Event::Rooms);
                     }
-                    Ok(None) => self.store.set_outgoing(&id, Some(if m.body.len() > 5000 { "The server did not accept this message. It may be too long." } else { "The server did not accept this message." }))?,
-                    Err(why) => self.store.set_outgoing(&id, Some(&why))?,
+                    Ok(None) => {
+                        let why = if m.body.len() > 5000 { "The server did not accept this message. It may be too long." } else { "The server did not accept this message." };
+                        self.store.set_outgoing(&id, Some(why))?;
+                        self.forward_failed(&m, why)?;
+                    }
+                    Err(why) => {
+                        self.store.set_outgoing(&id, Some(&why))?;
+                        self.forward_failed(&m, &why)?;
+                    }
                 }
                 self.tell(Event::Messages(m.rid));
             }
@@ -1083,6 +1131,7 @@ impl Engine {
         }
         while let Some(m) = self.store.next_outgoing()? {
             self.store.set_outgoing(&m.id, Some(why))?;
+            self.forward_failed(&m, why)?;
             self.tell(Event::Messages(m.rid));
         }
         Ok(())
@@ -1099,7 +1148,8 @@ impl Engine {
         if !self.writing.values().any(|(c, _)| matches!(c, Change::Send { .. })) {
             if let Some(m) = self.store.next_outgoing()? {
                 if self.gate.may_write(Write::Send) {
-                    let msg = self.with_quotes(&m.rid, m.quote.as_slice(), &m.body)?;
+                    let quoted: Vec<_> = m.quote.iter().map(|id| (id.clone(), None)).collect();
+                    let msg = self.with_quotes(&m.rid, &quoted, &m.body)?;
                     let mut new = json!({"_id": m.id, "rid": m.rid, "msg": msg});
                     if let Some(thread) = m.thread {
                         new["tmid"] = json!(thread);
@@ -1242,7 +1292,11 @@ impl Engine {
                     }
                 }
             }
-            Done::Rules(Ok(r)) => self.rules = Some(r),
+            Done::Rules(Ok(r)) => {
+                self.store.set_meta("site", &r.site)?;
+                self.rules = Some(r);
+                self.tell(Event::Rooms);
+            }
             Done::Rules(Err(e)) => self.trouble(e)?, // quotes then use the address the user typed
             Done::Status { result: Ok(()), .. } => {}
             Done::Status { before, chosen, result: Err(e) } => {
@@ -1604,14 +1658,29 @@ impl Engine {
     }
 
     fn next_pictures(&mut self, s: &Session) {
-        while self.pictures.len() < FILES_AT_ONCE {
-            let Some(w) = self.wanted.iter().find(|w| !self.no_picture.contains_key(&w.id) && !self.not_now.contains_key(&w.id)
-                && !self.pictures.iter().any(|p| p.id == w.id) && !picture_file(self.vault.folder(), &w.id).exists()) else { return };
+        for i in 0..self.wanted.len() {
+            let w = &self.wanted[i];
+            // Those of the server have paths, and those from elsewhere whole addresses.
+            let web = !w.path.starts_with('/');
+            // A trial talks to its server and to nothing else.
+            if web && self.trial.is_some() || self.pictures.iter().filter(|p| p.web == web).count() >= if web { web::AT_ONCE } else { FILES_AT_ONCE }
+                || self.no_picture.contains_key(&w.id) || self.not_now.contains_key(&w.id) || self.pictures.iter().any(|p| p.id == w.id)
+                || picture_file(self.vault.folder(), &w.id).exists() || web && !self.web.may_start(std::time::Instant::now()) {
+                continue;
+            }
             let (w, api, s, epoch) = (w.clone(), self.api.clone(), s.clone(), self.epoch);
             let sent = Rc::new(Cell::new(false));
             let (mark, id) = (sent.clone(), w.id.clone());
-            let (picture, abort) = abortable(async move { files::fetch_picture(&api, &s, &w.path, || mark.set(true)).await });
-            self.pictures.push(PictureJob { id: id.clone(), sent, abort });
+            let client = self.web.client();
+            let (picture, abort) = abortable(async move {
+                if web {
+                    mark.set(true);
+                    web::fetch(client, w.path).await.ok_or_else(|| Miss::Refused("No picture.".into()))
+                } else {
+                    files::fetch_picture(&api, &s, &w.path, || mark.set(true)).await
+                }
+            });
+            self.pictures.push(PictureJob { id: id.clone(), web, sent, abort });
             self.job(async move { picture.await.map_or(Done::Nothing, |result| Done::Picture { id, epoch, result }) });
         }
     }

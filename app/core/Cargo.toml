@@ -5,6 +5,10 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Lets the window test serve pictures for link previews from this PC.
+driver = []
+
 [dependencies]
 # SQLCipher in place of SQLite. The encrypting itself is done by Windows, see `src/cng.rs` and `../.cargo/config.toml`.
 rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }

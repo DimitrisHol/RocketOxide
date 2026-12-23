@@ -10,7 +10,7 @@ const MOST: usize = 8;
 
 impl ChatWindow {
     /// The chats the user talked in last: where they wrote, or where someone wrote to them alone. Then the others.
-    fn recent(&self) -> Vec<&Room> {
+    pub(super) fn recent(&self) -> Vec<&Room> {
         let mut talked: Vec<(i64, &Room)> = self.rooms.iter().map(|r| {
             let wrote = self.wrote.get(&r.rid).copied().unwrap_or(0);
             (if r.kind == RoomKind::Direct { wrote.max(r.last_ts) } else { wrote }, r)

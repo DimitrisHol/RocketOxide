@@ -116,6 +116,9 @@ impl ChatWindow {
             self.item("Quote as text", icon("text-quote"), id, as_text, cx).disabled(wordless),
             self.item("React", icon("smile-plus"), id, |this, id, window, cx| this.pick(id, window, cx), cx),
         ];
+        if !self.read_only && message.as_ref().is_some_and(Message::can_forward) {
+            items.push(self.item("Forward…", icon("forward"), id, |this, id, window, cx| this.forward(&id, window, cx), cx));
+        }
         // Everyone may star, and only some may pin.
         let star = message.as_ref().is_some_and(|m| self.stars(&m.rid));
         if let Some(m) = message.filter(|m| self.may_keep(&m.rid)) {

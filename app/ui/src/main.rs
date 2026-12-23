@@ -10,6 +10,7 @@ mod format;
 mod icons;
 mod looks;
 mod popups;
+mod previews;
 mod rows;
 mod settings;
 mod taskbar;

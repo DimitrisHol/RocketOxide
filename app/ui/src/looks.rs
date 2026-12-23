@@ -12,11 +12,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, PostMessageW, SM_CXICON, SM_CXSMICON, WM_SETICON};
 use windows::core::{PCWSTR, Result};
 
-/// Key, name and drawing, in the order of `rocketoxide.rc`, which numbers them from 1. The exe file itself always shows the first.
-const ICONS: [(&str, &str, &str); 3] = [
-    ("oxide", "O for Oxide", "own/app/oxide.svg"),
-    ("orbit", "Orbit", "own/app/orbit.svg"),
-    ("pixels", "Pixels", "own/app/pixels.svg"),
+/// Key, name and the drawing for small sizes, in the order of `rocketoxide.rc`, which numbers them from 1. The exe file itself always shows the first.
+const ICONS: [(&str, &str, &str); 4] = [
+    ("oxide", "O for Oxide", "own/app/oxide-small.svg"),
+    ("orbit", "Orbit", "own/app/orbit-small.svg"),
+    ("pixels", "Pixels", "own/app/pixels-12.svg"),
+    ("close-up", "Close-up", "own/app/close-up-small.svg"),
 ];
 
 fn saved(cx: &App) -> usize {
@@ -32,8 +33,8 @@ fn load() -> Result<[Pair; ICONS.len()]> {
     unsafe {
         let module = GetModuleHandleW(None)?;
         for (i, pair) in all.iter_mut().enumerate() {
-            for ((_, icon), side) in pair.iter_mut().zip([SM_CXICON, SM_CXSMICON]) {
-                let side = GetSystemMetrics(side);
+            // The taskbar would shrink a full-sized one to three quarters, and blur it.
+            for ((_, icon), side) in pair.iter_mut().zip([GetSystemMetrics(SM_CXICON) * 3 / 4, GetSystemMetrics(SM_CXSMICON)]) {
                 *icon = LoadImageW(Some(module.into()), PCWSTR((i + 1) as _), IMAGE_ICON, side, side, LR_DEFAULTCOLOR)?.0 as isize;
             }
         }

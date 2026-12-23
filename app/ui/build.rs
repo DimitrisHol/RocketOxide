@@ -3,7 +3,7 @@
 use std::env::var;
 
 fn main() {
-    for file in ["rocketoxide.rc", "icons/app/oxide.ico", "icons/app/orbit.ico", "icons/app/pixels.ico"] {
+    for file in ["rocketoxide.rc", "icons/app/oxide.ico", "icons/app/orbit.ico", "icons/app/pixels.ico", "icons/app/close-up.ico"] {
         println!("cargo:rerun-if-changed={file}");
     }
     let [major, minor, patch, text] = ["MAJOR", "MINOR", "PATCH", ""].map(|part| var(format!("CARGO_PKG_VERSION_{part}").trim_end_matches('_')).unwrap());

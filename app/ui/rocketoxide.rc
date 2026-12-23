@@ -5,6 +5,7 @@
 1 ICON "icons/app/oxide.ico"
 2 ICON "icons/app/orbit.ico"
 3 ICON "icons/app/pixels.ico"
+4 ICON "icons/app/close-up.ico"
 
 1 VERSIONINFO
 FILEVERSION VERSION_NUMBERS

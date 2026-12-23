@@ -34,6 +34,11 @@ fn trial_time() -> Duration {
     Duration::from_secs(test.unwrap_or(300))
 }
 
+/// A window that a test drives stays behind the others and leaves the keyboard alone: someone may be working on this PC.
+fn driven() -> bool {
+    cfg!(feature = "driver") && std::env::var_os("GPUI_KIT_DRIVER").is_some() && std::env::var_os("GPUI_KIT_DRIVER_FOREGROUND").is_none()
+}
+
 fn main() {
     let settings = settings::Settings::load(&data_folder());
     // Set in settings.txt, or for one start only with --read-only.
@@ -56,12 +61,16 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(640.), px(400.))),
             titlebar: Some(TitlebarOptions { title: Some("RocketOxide".into()), ..Default::default() }),
+            focus: !driven(),
             ..Default::default()
         };
         match started {
             Ok((engine, events, store, search)) => gpui_kit::open_window(options, cx, move |window, cx| {
                 themes::apply_saved(window, cx); // before the first picture, so no other theme flashes by
                 looks::apply_saved(window, cx);
+                if driven() {
+                    taskbar::to_the_back(window);
+                }
                 window::minimize_on_key(window, cx);
                 cx.new(|cx| window::ChatWindow::new(engine, events, store, search, files::Files::new(data), read_only, window, cx))
             }).detach_and_log_err(cx),

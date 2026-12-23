@@ -1,8 +1,11 @@
 // Makes the .ico files from the drawings beside this script. Run it after changing one: node make.js
 const fs = require('fs'), os = require('os'), path = require('path'), zlib = require('zlib'), { spawnSync } = require('child_process');
-const NAMES = ['oxide', 'orbit', 'pixels'], SIZES = [16, 20, 24, 32, 40, 48, 64, 256];
-// The pixel one is 16 by 16 squares. Sizes that don't fit are drawn larger, where they do, and averaged down.
-const DRAWN = { 20: 80, 24: 48, 40: 80 };
+const SIZES = [16, 20, 24, 30, 32, 36, 40, 48, 64, 256];
+// Up to 48 there is no tile, which a dark taskbar would swallow, and the rocket is as large as it can be.
+const small = (name, size) => name + (size > 48 ? '' : '-small');
+const ICONS = { oxide: s => small('oxide', s), orbit: s => small('orbit', s), 'close-up': s => small('close-up', s), pixels: s => s > 48 ? 'pixels' : s === 16 || s === 32 ? 'pixels-16' : 'pixels-12' };
+// The small ones of "pixels" are 12 or 16 squares high. Sizes that don't fit are drawn larger, where they do, and averaged down.
+const DRAWN = { 20: 60, 30: 60, 40: 120 };
 const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 
 /** The pixels of a PNG with 8 bits each of red, green, blue and alpha. */
@@ -46,10 +49,10 @@ const bitmap = (rgba, size) => {
 };
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-icons-')), wait = new Int32Array(new SharedArrayBuffer(4));
-for (const name of NAMES) {
-  const svg = fs.readFileSync(path.join(__dirname, name + '.svg')).toString('base64'), page = path.join(work, name + '.html'), shot = path.join(work, name + '.png');
+for (const [name, drawing] of Object.entries(ICONS)) {
+  const svg = size => fs.readFileSync(path.join(__dirname, drawing(size) + '.svg')).toString('base64'), page = path.join(work, name + '.html'), shot = path.join(work, name + '.png');
   let left = 0; const places = SIZES.map(size => { const drawn = name === 'pixels' && DRAWN[size] || size, place = { size, by: drawn / size, left }; left += drawn + 4; return { ...place, drawn }; });
-  fs.writeFileSync(page, `<body style="margin:0">${places.map(p => `<img src="data:image/svg+xml;base64,${svg}" width="${p.drawn}" height="${p.drawn}" style="position:absolute;top:0;left:${p.left}px">`).join('')}`);
+  fs.writeFileSync(page, `<body style="margin:0">${places.map(p => `<img src="data:image/svg+xml;base64,${svg(p.size)}" width="${p.drawn}" height="${p.drawn}" style="position:absolute;top:0;left:${p.left}px">`).join('')}`);
   spawnSync(EDGE, ['--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--force-device-scale-factor=1', '--default-background-color=00000000', `--user-data-dir=${work}/edge`, `--window-size=${left},300`, `--screenshot=${shot}`, 'file:///' + page.replace(/\\/g, '/')], { stdio: 'ignore', timeout: 30_000 });
   for (let i = 0; i < 100 && !(fs.existsSync(shot) && fs.readFileSync(shot).includes('IEND')); i++) Atomics.wait(wait, 0, 0, 100); // Edge writes it a moment later
   const picture = read(fs.readFileSync(shot)), images = places.map(p => { const rgba = cut(picture, p.left, p.size, p.by); return p.size === 256 ? png(rgba, 256) : bitmap(rgba, p.size); });

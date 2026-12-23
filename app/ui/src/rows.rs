@@ -3,7 +3,7 @@
 use crate::content::{self, Content, Tools};
 use crate::format::{clock, day, hue, initials, same_day};
 use crate::icons::icon;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::{Button, ButtonVariants as _}, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rocketoxide_core::markup::Target;
@@ -106,6 +106,11 @@ pub fn difference(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, u
     (start + end < old.len() || start + end < new.len()).then(|| (start..old.len() - end, new.len() - end - start))
 }
 
+/// A button of the bar that shows on a message under the mouse. As high as a message of one line allows, and wider, to be easy to hit.
+fn tool(id: &'static str, icon: Icon, tip: &'static str) -> Button {
+    Button::new(id).ghost().with_size(px(22.)).w(px(32.)).h(px(25.)).icon(icon).tooltip(tip)
+}
+
 pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
     let t = cx.theme();
     let muted = t.muted_foreground;
@@ -149,14 +154,14 @@ pub fn draw(row: &Row, marked: bool, tools: &Tools, cx: &App) -> AnyElement {
                             .child(Button::new("discard").ghost().xsmall().label("Delete").on_click(on(Act::Discard)))))
                     .when(content.edited, |d| d.child(div().text_xs().text_color(muted).child("edited")))
                     .children(content::reactions(id, content, tools, cx)).children((tools.place == Place::Chat).then(|| content::replies(id, content, tools, cx)).flatten()))
-                .child(h_flex().absolute().top_0().right_4().invisible().group_hover("message", |d| d.visible())
-                    .when(*sending == Sending::Done, |d| d.child(Button::new("react").ghost().xsmall().icon(icon("smile-plus")).tooltip("Add a reaction").on_click(on(Act::Pick))).when(tools.place == Place::Chat, |d| d.child(Button::new("answer").ghost().xsmall().icon(icon("message-square-text")).tooltip("Reply in a thread").on_click(on(Act::Thread))))
-                        .child(Button::new("quote").ghost().xsmall().icon(icon("reply")).tooltip("Quote in a reply").on_click(on(Act::Quote)))
+                .child(h_flex().absolute().top_0().right_4().rounded_md().border_1().border_color(t.border).bg(t.background).invisible().group_hover("message", |d| d.visible())
+                    .when(*sending == Sending::Done, |d| d.child(tool("react", icon("smile-plus"), "Add a reaction").on_click(on(Act::Pick))).when(tools.place == Place::Chat, |d| d.child(tool("answer", icon("message-square-text"), "Reply in a thread").on_click(on(Act::Thread))))
+                        .child(tool("quote", icon("reply"), "Quote in a reply").on_click(on(Act::Quote)))
                         .when(*mine, |d| { let (act, id, place) = (tools.act.clone(), id.clone(), tools.place); d
-                            .child(Button::new("edit").ghost().xsmall().icon(icon("pencil")).tooltip("Edit").on_click(move |_, window, cx| act(Act::Edit(id.clone(), place), window, cx)))
-                            .child(Button::new("delete").ghost().xsmall().icon(icon("trash")).tooltip("Delete").on_click(on(Act::Delete))) }))
-                    .when(!*mine, |d| d.child(Button::new("unread-from").ghost().xsmall().icon(IconName::EyeOff).tooltip("Mark as unread from here").on_click(on(Act::UnreadFrom))))
-                    .child(Button::new("copy").ghost().xsmall().icon(IconName::Copy).tooltip("Copy text")
+                            .child(tool("edit", icon("pencil"), "Edit").on_click(move |_, window, cx| act(Act::Edit(id.clone(), place), window, cx)))
+                            .child(tool("delete", icon("trash"), "Delete").on_click(on(Act::Delete))) }))
+                    .when(!*mine, |d| d.child(tool("unread-from", icon("message-square-dot"), "Mark as unread from here").on_click(on(Act::UnreadFrom))))
+                    .child(tool("copy", Icon::new(IconName::Copy), "Copy text")
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string())))))
                 .into_any_element()
         }

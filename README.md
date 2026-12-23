@@ -22,7 +22,7 @@ cargo build --release -p rocketoxide
 target/release/rocketoxide.exe
 ```
 
-The database, fetched pictures and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
+The database, fetched pictures, profile photos and `requests.log` are in `%LOCALAPPDATA%\RocketOxide`. The login is kept in Windows Credential Manager. Logging out deletes the stored messages.
 
 With `--read-only`, or a line `read_only = yes` in `settings.txt` in that folder, the app sends nothing and marks nothing as read.
 
@@ -83,14 +83,14 @@ cd app
 cargo test --workspace
 ```
 
-Engine, against the test server. Names at the end run only those parts, such as `writing readonly`:
+Engine, against the test server. Names at the end run only those parts, such as `writing readonly avatars`:
 
 ```
 cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending` and `themes`. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes` and `avatars`. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

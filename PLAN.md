@@ -42,6 +42,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 8. **Editing and deleting** your own messages. Deleting asks first.
 9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing.
 10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
+11. **Profile photos** of people, channels and private groups, in the chat list, the messages and the suggestions. Without one there are initials, or `#` and `◆`.
 
 **After that:** commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 
@@ -57,8 +58,9 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - **A message that fails** stays, with the reason, "Try again" and "Delete". Nothing is sent again by itself. If the connection dropped halfway, the app can't know whether it arrived. "Try again" keeps the message's id, so the server can't store it twice.
 - **Edits, reactions and deletions** show at once, and are taken back with the reason if the server refuses.
 - **Pictures** are fetched only when they are on screen for a moment, and kept on this PC. Nothing is fetched from other websites, so no link previews with pictures.
+- **Profile photos** are asked for only for who is on screen. The server says in the list of who is online, and in the list of chats, who has one and when it changed. Someone offline is asked once, and "no photo" is remembered for 7 days. `/avatar` is not part of the API and takes the login as cookies, never in the address.
 - **Text that looks like a command,** such as `/invite`, is not sent, because the server would post it as plain text.
-- **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages and pictures, and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
+- **On your PC:** the database is in `%LOCALAPPDATA%\RocketOxide` and the login token in Windows Credential Manager. Logging out deletes all stored messages, pictures and photos, and ends the login on the server. If the server can't be reached, the app says that the login stays valid there until it expires.
 
 ### Filling in history
 
@@ -125,6 +127,7 @@ Every request goes through one limiter inside the app:
 | Allowed calls | Short fixed list. Anything else is refused inside the app. |
 | Rate | At most 5 calls a minute per endpoint and 2 at a time. Rocket.Chat 8.5.5's default limit is 10 a minute per endpoint. |
 | Pictures and files | A lane of their own, so they never hold up a chat: 2 at a time and at most 20 a minute, of which 18 for pictures |
+| Profile photos | A lane of their own: 1 at a time, at most 20 a minute, always in the background and behind whatever the user waits for. Only for what is on screen, at most 1 MB each. Logging out deletes them. |
 | Sending files | One at a time, in a lane of its own, at most 5 a minute. The size is checked against the server's limit first, and nothing is sent again by itself. |
 | Pop-ups | When many chats write at once, one summary instead of a pile, so Windows stays usable |
 | Changes | Sending, editing, marking as read or unread, looking for people and starting a chat: at most 5 of each in 10 seconds, over the live connection. Rocket.Chat 8.5.5 allows 10. More messages than that wait their turn. Changes also stop while the app is paused or stopped. |

@@ -5,6 +5,7 @@
 
 use crate::model::{Extra, Message, Person, RoomInfo, RoomKind, Subscription};
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::HashMap;
 use std::path::Path;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -93,6 +94,7 @@ CREATE TABLE IF NOT EXISTS message(
   extra TEXT);
 CREATE INDEX IF NOT EXISTS message_by_thread ON message(thread, n) WHERE thread IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
+CREATE INDEX IF NOT EXISTS message_by_author ON message(username, rid, n) WHERE system IS NULL;
 CREATE TABLE IF NOT EXISTS person(username TEXT PRIMARY KEY, name TEXT NOT NULL, uid TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT, thread TEXT, quote TEXT);
 CREATE TABLE IF NOT EXISTS draft(rid TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
@@ -209,6 +211,12 @@ impl Store {
 
     pub fn rooms(&self) -> Result<Vec<Room>> {
         self.listed(true)
+    }
+
+    /// The chats someone wrote in, and when they last did.
+    pub fn wrote(&self, username: &str) -> Result<HashMap<String, i64>> {
+        self.db.prepare_cached("SELECT rid, max(n) FROM message WHERE username = ? AND system IS NULL GROUP BY rid")?
+            .query_map([username], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.div_euclid(SLOTS))))?.collect()
     }
 
     /// The chats the user has hidden.
@@ -752,6 +760,18 @@ mod tests {
         assert!(s.room("r").unwrap().unwrap().favourite);
         s.favourite("r", false).unwrap();
         assert!(!s.rooms().unwrap()[0].favourite);
+    }
+
+    #[test]
+    fn it_knows_where_someone_wrote_last() {
+        let mut s = store();
+        s.save_subscriptions(&[sub("q")]).unwrap();
+        let by = |id: &str, rid: &str, ts, who: &str| Message { rid: rid.into(), username: who.into(), ..msg(id, ts, id) };
+        for m in [by("1", "r", 10, "bo"), by("2", "r", 20, "bo"), by("3", "r", 30, "al"), by("4", "q", 5, "bo"), Message { system: Some("uj".into()), ..by("5", "q", 40, "bo") }] {
+            s.save_live(&m, true).unwrap();
+        }
+        assert_eq!(s.wrote("bo").unwrap(), HashMap::from([("r".into(), 20), ("q".into(), 5)]));
+        assert!(s.wrote("nobody").unwrap().is_empty());
     }
 
     #[test]

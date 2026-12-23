@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod home;
 mod list;
 mod listed;
 mod panes;
@@ -194,6 +195,13 @@ pub struct ChatWindow {
     found: Option<Vec<Found>>,
     chosen: usize,
     found_scroll: UniformListScrollHandle,
+    /// The search box has the keyboard.
+    searching: bool,
+    /// When the user last wrote in a chat.
+    wrote: HashMap<String, i64>,
+    /// The chat picked with the keyboard on the page that shows while none is open.
+    home_at: Option<String>,
+    home_scroll: ScrollHandle,
 
     drafts: HashMap<String, String>,
     unsaved: HashSet<String>,
@@ -251,7 +259,7 @@ impl ChatWindow {
                 }
             }),
             cx.subscribe_in(&search, window, |this, _, e: &InputEvent, window, cx| match e {
-                InputEvent::Change => this.run_search(cx),
+                InputEvent::Change => this.run_search(window, cx),
                 InputEvent::PressEnter { secondary, shift } => this.open_chosen(*secondary || *shift, window, cx),
                 _ => {}
             }),
@@ -271,7 +279,7 @@ impl ChatWindow {
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, narrow: false, list_hidden: list::was_hidden(cx), peek: false, search,
             picker: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
-            found_scroll: UniformListScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
+            found_scroll: UniformListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
@@ -462,6 +470,7 @@ impl ChatWindow {
     fn load_rooms(&mut self, cx: &mut Context<Self>) {
         self.rooms = self.store.rooms().unwrap_or_default();
         self.hidden = self.store.hidden().unwrap_or_default();
+        self.wrote = self.session.as_ref().and_then(|me| self.store.wrote(me).ok()).unwrap_or_default();
         for i in (0..self.panes.len()).rev() {
             if self.panes[i].open.as_ref().is_some_and(|rid| !self.rooms.iter().any(|r| &r.rid == rid)) {
                 self.close_chat(i, cx);
@@ -770,11 +779,14 @@ impl ChatWindow {
 
     // ---- search
 
-    fn run_search(&mut self, cx: &mut Context<Self>) {
+    fn run_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let typed = self.search.read(cx).value().to_string();
         let serial = self.search_serial.fetch_add(1, Ordering::Relaxed) + 1;
         let wanted = fold(typed.trim());
         if wanted.is_empty() {
+            if self.search.focus_handle(cx).is_focused(window) {
+                return self.show_recent(cx);
+            }
             self.found = None;
             return cx.notify();
         }
@@ -935,43 +947,46 @@ impl ChatWindow {
                     .when(*folded && *unread > 0, |d| d.child(div().px_2().child(count(*unread, *mentions, cx))))
                     .test_support().into_any_element()
             }
-            Item::Chat(r) => {
-                let r = &self.rooms[*r];
-                let (shown, unread) = (self.pane_with(&r.rid), r.unread > 0 || r.alert);
-                let selected = shown == Some(self.at);
-                let rid = r.rid.clone();
-                let row = h_flex().id(SharedString::from(format!("chat-{}", r.name))).role(Role::Button).aria_label(r.display.clone())
-                    .h(px(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
-                    .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
-                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                        if e.modifiers().control {
-                            this.aside(&rid, window, cx);
-                        }
-                        this.open_chat(rid.clone(), None, window, cx);
-                    }))
-                    .child(self.dot(r, cx))
-                    .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
-                    .when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx)));
-                let (this, rid, marked, favourite) = (cx.weak_entity(), r.rid.clone(), r.unread > 0 || r.alert, r.favourite);
-                div().w_full().px_2().child(row.test_support().context_menu(move |menu, _, _| {
-                    let (mark, hide, side, star) = (this.clone(), this.clone(), this.clone(), this.clone());
-                    let (rid, other, third, fourth) = (rid.clone(), rid.clone(), rid.clone(), rid.clone());
-                    menu.item(PopupMenuItem::new("Open to the side").on_click(move |_, window, cx| {
-                        side.update(cx, |this, cx| {
-                            this.aside(&third, window, cx);
-                            this.open_chat(third.clone(), None, window, cx);
-                        }).ok();
-                    })).item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).on_click(move |_, _, cx| {
-                        let rid = rid.clone();
-                        mark.update(cx, |this, cx| if marked { this.engine.send(Command::Read(rid)) } else { this.mark_unread(rid, None, cx) }).ok();
-                    })).item(PopupMenuItem::new(if favourite { "Remove from favourites" } else { "Add to favourites" }).on_click(move |_, _, cx| {
-                        star.update(cx, |this, _| this.engine.send(Command::Favourite { rid: fourth.clone(), on: !favourite })).ok();
-                    })).item(PopupMenuItem::new("Hide").on_click(move |_, window, cx| {
-                        hide.update(cx, |this, cx| this.hide(other.clone(), window, cx)).ok();
-                    }))
-                })).into_any_element()
-            }
+            Item::Chat(r) => self.chat_row(&self.rooms[*r], false, cx),
         }
+    }
+
+    /// A chat in the list, or on the page that shows while none is open.
+    fn chat_row(&self, r: &Room, home: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (shown, unread) = (self.pane_with(&r.rid), r.unread > 0 || r.alert);
+        let selected = if home { self.home_at.as_ref() == Some(&r.rid) } else { shown == Some(self.at) };
+        let rid = r.rid.clone();
+        let row = h_flex().id(SharedString::from(format!("{}-{}", if home { "home" } else { "chat" }, r.name))).role(Role::Button).aria_label(r.display.clone())
+            .h(px(30.)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+            .when(selected, |d| d.bg(t.list_active)).when(!selected, |d| d.when(shown.is_some(), |d| d.bg(t.list_active.opacity(0.5))).hover(|d| d.bg(t.list_hover)))
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                if e.modifiers().control {
+                    this.aside(&rid, window, cx);
+                }
+                this.open_chat(rid.clone(), None, window, cx);
+            }))
+            .child(self.dot(r, cx))
+            .child(div().flex_1().min_w_0().truncate().when(unread, |d| d.font_semibold()).child(r.display.clone()))
+            .when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx)));
+        let (this, rid, marked, favourite) = (cx.weak_entity(), r.rid.clone(), r.unread > 0 || r.alert, r.favourite);
+        div().w_full().px_2().child(row.test_support().context_menu(move |menu, _, _| {
+            let (mark, hide, side, star) = (this.clone(), this.clone(), this.clone(), this.clone());
+            let (rid, other, third, fourth) = (rid.clone(), rid.clone(), rid.clone(), rid.clone());
+            menu.item(PopupMenuItem::new("Open to the side").on_click(move |_, window, cx| {
+                side.update(cx, |this, cx| {
+                    this.aside(&third, window, cx);
+                    this.open_chat(third.clone(), None, window, cx);
+                }).ok();
+            })).item(PopupMenuItem::new(if marked { "Mark as read" } else { "Mark as unread" }).on_click(move |_, _, cx| {
+                let rid = rid.clone();
+                mark.update(cx, |this, cx| if marked { this.engine.send(Command::Read(rid)) } else { this.mark_unread(rid, None, cx) }).ok();
+            })).item(PopupMenuItem::new(if favourite { "Remove from favourites" } else { "Add to favourites" }).on_click(move |_, _, cx| {
+                star.update(cx, |this, _| this.engine.send(Command::Favourite { rid: fourth.clone(), on: !favourite })).ok();
+            })).item(PopupMenuItem::new("Hide").on_click(move |_, window, cx| {
+                hide.update(cx, |this, cx| this.hide(other.clone(), window, cx)).ok();
+            }))
+        })).into_any_element()
     }
 
     fn draw_found(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -989,7 +1004,8 @@ impl ChatWindow {
         let row = match f {
             Found::Person(p) => row.child(avatars::person(&p.username, &p.name, 20., cx)).child(v_flex().flex_1().min_w_0()
                 .child(div().truncate().child(p.name.clone())).child(div().text_xs().text_color(t.muted_foreground).truncate().child(p.username.clone()))),
-            Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone())),
+            Found::Chat(r) => row.child(self.dot(r, cx)).child(div().flex_1().min_w_0().truncate().child(r.display.clone()))
+                .when(r.unread > 0, |d| d.child(count(r.unread, r.mentions > 0, cx))),
             Found::Message { line, marks, about, time, .. } => {
                 let mark = HighlightStyle { font_weight: Some(FontWeight::BOLD), background_color: Some(t.warning.opacity(themes::FOUND)), ..Default::default() };
                 row.child(v_flex().flex_1().min_w_0()

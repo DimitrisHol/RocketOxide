@@ -30,7 +30,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 
 | Keys | What they do |
 |---|---|
-| Ctrl+K | Search chats, people and messages |
+| Ctrl+K | Search chats, people and messages. Before you type, it offers the chats you talked in last |
 | Ctrl+F | Search in the open chat. Up and Down go to newer and older messages |
 | Up, Down, Enter | Pick a search result and open it |
 | Esc | Close a search, a thread, a picture or a list, or stop quoting or editing |
@@ -102,7 +102,7 @@ cargo build --release -p rocketoxide-core --example engine
 node ../testserver/engine-test.js target/release/examples/engine.exe
 ```
 
-Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions`, `avatars`, `keys` and `split`. Run `using` alone, because it measures time. `split` does too, and gets its own turn at the end. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
+Window, against the test server. It also needs `delay-proxy.js` running. Its parts are `using`, `remembering`, `writing`, `talking`, `pictures`, `sending`, `themes`, `actions`, `avatars`, `keys`, `home` and `split`. Run `using` alone, because it measures time. `split` does too, and gets its own turn at the end. The `avatars` parts give users and channels photos on the test server, and take them away again. In Git Bash:
 
 ```
 node ../testserver/dump.js | cargo run --release -p rocketoxide-core --example fill -- <data folder>

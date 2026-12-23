@@ -208,12 +208,21 @@ impl ChatWindow {
     }
 
     /// The side with the keyboard is the active one, however it got there.
-    pub(super) fn follow_keyboard(&mut self, window: &Window, cx: &App) {
-        let has = |p: &Pane| p.boxes(cx).iter().any(|b| b.is_focused(window));
-        if self.is_split() && !has(self.here()) && let Some(i) = self.panes.iter().position(has) {
+    pub(super) fn follow_keyboard(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let has = |p: &Pane, cx: &App| p.boxes(cx).iter().any(|b| b.is_focused(window));
+        if self.is_split() && !has(self.here(), cx) && let Some(i) = self.panes.iter().position(|p| has(p, cx)) {
             self.at = i;
         }
-        if self.found.is_none() && has(self.here()) {
+        let (was, empty) = (self.searching, self.search.read(cx).value().is_empty());
+        self.searching = self.search.focus_handle(cx).is_focused(window);
+        if self.searching && !was && empty && self.found.is_none() {
+            self.show_recent(cx);
+        }
+        // Back in a chat with nothing typed, the chat list is of more use than the chats of late.
+        if empty && has(self.here(), cx) {
+            self.found = None;
+        }
+        if self.found.is_none() && has(self.here(), cx) {
             self.peek = false;
         }
         self.narrow = self.is_split() && f32::from(window.viewport_size().width) < self.list_width() + self.panes.len() as f32 * NARROWEST;
@@ -241,6 +250,9 @@ impl ChatWindow {
 
     /// Letters typed while some text is selected belong to the message.
     pub(super) fn typed_nowhere(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home_key(e, window, cx) {
+            return cx.stop_propagation();
+        }
         let (key, m) = (&e.keystroke, &e.keystroke.modifiers);
         let Some(text) = key.key_char.clone().filter(|c| !c.is_empty() && !c.chars().any(char::is_control)) else { return };
         if m.control || m.alt || m.platform || !self.nobody_types(window) {
@@ -273,6 +285,7 @@ impl ChatWindow {
             let p = &mut self.panes[i];
             (p.open, p.thread, p.within, p.quoting, p.editing, p.names) = (None, None, None, None, None, None);
             (p.held, p.reading, p.loading, p.error) = (None, None, None, None);
+            self.home_at = None;
             p.messages.clear();
             p.rows = Rc::default();
             p.scroller.update(cx, |s, cx| s.reset(0, cx));
@@ -490,6 +503,9 @@ impl ChatWindow {
         let close = self.is_split().then(|| Button::new("close-pane").ghost().small().icon(IconName::Close).tooltip("Close this side (Ctrl+W)")
             .on_click(cx.listener(move |this, _, _, cx| this.close_pane(i, cx))));
         let Some(room) = room else {
+            if self.at_home() {
+                return v_flex().size_full().child(head).child(self.draw_home(note, cx)).into_any_element();
+            }
             return v_flex().size_full().child(head.child(div().flex_1()).children(close))
                 .child(v_flex().flex_1().items_center().justify_center().gap_2().px_5().text_center().text_color(muted).child(if self.list_shown() { "Pick a chat on the left, or press Ctrl+K to search." } else { "Press Ctrl+K to search for a chat, or Ctrl+B to see them all." })
                     .children(note.map(|n| div().text_sm().child(n)))).into_any_element();

@@ -43,7 +43,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing. Emoji are suggested the same way after a colon and two letters.
 10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
 11. **Profile photos** of people, channels and private groups, in the chat list, the messages and the suggestions. Without one there are initials.
-12. **Hiding chats,** with the × in the list or a right click. The next message brings a chat back, as in the official client.
+12. **Hiding chats,** with a right click. The next message brings a chat back, as in the official client.
 13. **Who is typing,** above the message box. The app doesn't tell others when you type.
 14. **Search in one chat** with Ctrl+F. It looks at the stored messages, and says how far back they go.
 15. **All actions and shortcuts** in one list with Ctrl+Shift+P. It finds them by name or by shortcut. A test fails if a shortcut is missing there.
@@ -52,6 +52,9 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 18. **Teams, Channels and Direct messages** as in the official client, each with the newest chats first. A click on a heading folds it, and it stays that way. Unread chats keep their place. Small icons tell teams, channels and private groups apart.
 19. **Your own photo, name and status** at the bottom of the chat list. A click there sets Online, Away, Busy or Offline, and a change made in another client shows too.
 20. **The app's icon.** Four to choose from, under the list of themes. The window and the taskbar change at once. The exe file always shows the first.
+21. **Favourites,** in a group of their own above the teams. A right click on a chat adds it, or the star above its messages. They are kept on the server, so other clients show the same ones.
+22. **Recent chats** under an empty search: where you wrote last, or where someone wrote to you alone. Up, Down and Enter pick one.
+23. **A home page** while no chat is open, with favourites, unread and recent chats, each chat once. The arrow keys and Enter work there, and typing starts a search.
 
 **After that:** commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window, encryption of the database.
 

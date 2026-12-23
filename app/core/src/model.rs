@@ -145,11 +145,15 @@ pub struct Notification {
     pub rid: String,
     pub title: String,
     pub text: String,
+    /// Who wrote it: the username, and the name to show.
+    pub from: Option<(String, String)>,
 }
 
 impl Notification {
     pub fn parse(v: &Value) -> Option<Self> {
-        Some(Self { rid: text(&v["payload"], "rid").filter(|r| !r.is_empty())?, title: text(v, "title").unwrap_or_default(), text: text(v, "text").unwrap_or_default() })
+        let (sender, some) = (&v["payload"]["sender"], |v: &Value, key| text(v, key).filter(|t| !t.is_empty()));
+        let from = some(sender, "username").map(|username| (username.clone(), some(sender, "name").unwrap_or(username)));
+        Some(Self { rid: some(&v["payload"], "rid")?, title: text(v, "title").unwrap_or_default(), text: text(v, "text").unwrap_or_default(), from })
     }
 }
 

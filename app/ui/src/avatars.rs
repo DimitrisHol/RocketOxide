@@ -231,13 +231,27 @@ fn arrived(pictures: Vec<(Avatar, u64, Option<Arc<RenderImage>>)>, cx: &mut App)
     }
 }
 
-/// The first frame only, cut square and made small. The bytes come from other people.
-fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+/// The stored photo of someone, for elsewhere than in the window.
+pub fn stored(vault: &Vault, username: &str, side: u32) -> Option<image::RgbaImage> {
+    square(&avatars::read(vault, &Avatar::Person(username.to_owned()))?, side)
+}
+
+/// Where to read photos from.
+pub fn vault(cx: &App) -> Option<Vault> {
+    cx.global::<Photos>().0.borrow().vault.clone()
+}
+
+/// The first frame only, cut to a square of so many pixels. The bytes come from other people.
+fn square(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(SIDE as u32), Some(SIDE as u32), Some(100_000_000));
     reader.limits(limits);
-    let mut small = reader.decode().ok()?.resize_to_fill(SMALL, SMALL, FilterType::Triangle).into_rgba8();
+    Some(reader.decode().ok()?.resize_to_fill(side, side, FilterType::Triangle).into_rgba8())
+}
+
+fn decode(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut small = square(bytes, SMALL)?;
     small.pixels_mut().for_each(|p| p.0.swap(0, 2)); // the toolkit draws BGRA
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(small)])))
 }

@@ -7,6 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
 use raw_window_handle::RawWindowHandle;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,6 +29,11 @@ pub fn files() -> impl Iterator<Item = &'static [u8]> {
 
 fn saved(cx: &App) -> usize {
     Settings::get("icon", cx).and_then(|key| ICONS.iter().position(|(k, ..)| *k == key)).unwrap_or(0)
+}
+
+/// The drawing of the chosen icon that is still clear when it is small.
+pub fn drawing(cx: &App) -> Option<Cow<'static, [u8]>> {
+    cx.asset_source().load(ICONS[saved(cx)].2).ok().flatten()
 }
 
 type Pair = [(u32, isize); 2];

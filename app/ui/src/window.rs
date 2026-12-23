@@ -6,7 +6,8 @@ use crate::content::{self, Tools};
 use crate::files::{self, Files, Look};
 use crate::format::{short, snippet};
 use crate::icons::icon;
-use crate::popups::{self, Show};
+use crate::looks;
+use crate::popups::{self, PopUp, Show};
 use crate::rows::{self, Act, OnAct, Place, Row};
 use crate::settings::Settings;
 use crate::taskbar;
@@ -26,15 +27,17 @@ use rocketoxide_core::files::{Attachment, Progress, Wanted};
 use rocketoxide_core::markup::Target;
 use rocketoxide_core::model::{Card, File, Message, Notification, Person, RoomKind, Status};
 use rocketoxide_core::store::{Hit, Room, Store, fold};
+use rocketoxide_core::vault::Vault;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 mod arts;
 mod drag;
@@ -219,8 +222,11 @@ pub struct ChatWindow {
     /// This window is the one in front.
     active: bool,
     /// Chats with a pop-up that may still be on screen.
-    popped: HashSet<String>,
+    /// The pop-ups by chat, each with its number. One that is still being made has nothing else yet.
+    popped: HashMap<String, (u64, Option<PopUp>)>,
+    pop_up_clicks: UnboundedSender<String>,
     pop_up_limit: popups::Limit,
+    pop_up_number: u64,
     count: i64,
     window: AnyWindowHandle,
 
@@ -247,13 +253,15 @@ impl ChatWindow {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats and messages"));
         let handle = window.window_handle();
         let this = cx.weak_entity();
-        cx.on_system_notification_response(move |answer, cx| {
-            let this = this.clone();
+        let (pop_up_clicks, mut clicked) = unbounded_channel::<String>();
+        cx.spawn(async move |_, cx| while let Some(rid) = clicked.recv().await {
             handle.update(cx, |_, window, cx| {
-                window.activate_window();
-                this.update(cx, |this, cx| if this.session.is_some() && answer.tag != popups::MANY { this.open_chat(answer.tag.to_string(), None, window, cx) }).ok();
+                if pretend_active().is_none() {
+                    window.activate_window();
+                }
+                this.update(cx, |this, cx| if this.session.is_some() && rid != popups::MANY { this.open_chat(rid, None, window, cx) }).ok();
             }).ok();
-        });
+        }).detach();
         let mut subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {
                 if pretend_active().is_none() {
@@ -286,7 +294,7 @@ impl ChatWindow {
             picker: None, menu: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures: cx.new(|_| files::Kept::default()), asked: vec![], asking: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
-            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashSet::new(), pop_up_limit: popups::Limit::default(), count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -752,8 +760,8 @@ impl ChatWindow {
 
     /// Takes away the chat's pop-up, on screen and in Windows' list.
     fn remove_pop_up(&mut self, rid: &str, cx: &mut Context<Self>) {
-        if self.popped.remove(rid) {
-            cx.dismiss_system_notification(rid).detach();
+        if let Some((_, Some(old))) = self.popped.remove(rid) {
+            hide_pop_up(old, cx);
         }
     }
 
@@ -764,7 +772,7 @@ impl ChatWindow {
         }
         let n = match self.pop_up_limit.next(Instant::now()) {
             Show::This => n,
-            Show::Many => Notification { rid: popups::MANY.into(), title: "More new messages".into(), text: "Several chats have new messages.".into() },
+            Show::Many => Notification { rid: popups::MANY.into(), title: "More new messages".into(), text: "Several chats have new messages.".into(), from: None },
             Show::Nothing => return,
         };
         // Tests read this file instead of filling the screen with pop-ups.
@@ -772,10 +780,36 @@ impl ChatWindow {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
                 let _ = writeln!(f, "{} | {} | {}", n.rid, n.title, n.text);
             }
+        }
+        self.pop_up_number += 1;
+        let number = self.pop_up_number;
+        if let Some((_, Some(old))) = self.popped.insert(n.rid.clone(), (number, None)) {
+            hide_pop_up(old, cx);
+        }
+        let (vault, icon, svg) = (avatars::vault(cx), looks::drawing(cx), cx.svg_renderer());
+        let (from, clicks) = (n.from.clone(), self.pop_up_clicks.clone());
+        cx.spawn(async move |this, cx| {
+            let picture = cx.background_executor().spawn(async move { pop_up_picture(number, &from?, &vault?, &icon?, &svg) }).await;
+            let wanted = |this: &Self| this.popped.get(&n.rid).is_some_and(|(at, _)| *at == number);
+            // Read by now, or there is a newer one.
+            if !this.read_with(cx, |this, _| wanted(this)).unwrap_or(false) {
+                return drop(PopUp::pretend(picture));
+            }
+            let rid = n.rid.clone();
+            let shown = if std::env::var_os("RO_POPUPS").is_some() { Ok(PopUp::pretend(picture)) } else {
+                PopUp::show(&n.rid, &n.title, &n.text, picture, move || { clicks.send(rid.clone()).ok(); })
+            };
+            match shown {
+                Ok(new) => this.update(cx, |this, cx| match this.popped.get_mut(&n.rid).filter(|(at, _)| *at == number) {
+                    Some((_, place)) => *place = Some(new),
+                    None => hide_pop_up(new, cx),
+                }).ok(),
+                Err(e) => { eprintln!("a pop-up was not shown: {e}"); None }
+            };
+        }).detach();
+        if std::env::var_os("RO_POPUPS").is_some() {
             return;
         }
-        self.popped.insert(n.rid.clone());
-        cx.show_system_notification(SystemNotification { tag: n.rid.into(), title: n.title.into(), body: n.text.into(), actions: vec![] });
         let window = self.window;
         cx.defer(move |cx| { window.update(cx, |_, window, _| window.request_attention()).ok(); });
     }
@@ -1042,13 +1076,31 @@ pub fn minimize_on_key(window: &Window, cx: &mut App) {
 }
 
 pub fn clear_pop_ups(cx: &mut App) {
-    if std::env::var_os("RO_POPUPS").is_some() {
-        return; // a test, which shows none
+    let _ = std::fs::remove_dir_all(popups::folder(&crate::data_folder())); // only their pictures
+    if std::env::var_os("RO_POPUPS").or_else(|| std::env::var_os("RO_DATA")).is_some() {
+        return; // a test, and Windows has one list for all copies of the app
     }
     // Outside of any update, like everything that asks Windows.
     cx.spawn(async move |_| if let Err(e) = popups::clear() {
         eprintln!("old pop-ups were not removed: {e}");
     }).detach();
+}
+
+fn hide_pop_up(old: PopUp, cx: &App) {
+    // Outside of any update, like everything that asks Windows.
+    cx.spawn(async move |_| if let Err(e) = old.hide() {
+        eprintln!("a pop-up was not removed: {e}");
+    }).detach();
+}
+
+/// The picture for a message of `from`, as a file of its own, because Windows may still show the one before.
+fn pop_up_picture(number: u64, from: &(String, String), vault: &Vault, icon: &[u8], svg: &SvgRenderer) -> Option<PathBuf> {
+    let photo = avatars::stored(vault, &from.0, popups::SIDE);
+    let (picture, folder) = (popups::picture(photo, &from.1, std::str::from_utf8(icon).ok()?, svg)?, popups::folder(vault.folder()));
+    std::fs::create_dir_all(&folder).ok()?;
+    let file = folder.join(format!("{number}.png"));
+    picture.save(&file).ok()?;
+    Some(file)
 }
 
 /// Lets a test say whether the window is in front: it is while the file RO_ACTIVE names exists.

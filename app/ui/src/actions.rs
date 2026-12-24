@@ -1,7 +1,7 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
-use crate::window::{self, ByType, ChatAlerts, ClosePane, CloseSearch, DescribeChat, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, MuteChat, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, ShowSettings, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
+use crate::window::{self, ByType, ChatAlerts, ClosePane, CloseSearch, DescribeChat, Down, FindInChat, FocusSearch, LeftGif, LeftPane, MarkUnread, Minimize, MuteChat, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, ShowSettings, RightGif, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
 use crate::zoom::{self, Bigger, NormalSize, Smaller, unit};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -106,6 +106,8 @@ fn table() -> Vec<Entry> {
         entry("Writing", "Complete a name or an emoji", Take).at("after @ or : and some letters").does(WriteMessage).also("mention smiley").writes(),
         entry("Writing", "Previous suggestion", Up).at("in the list of names or emoji").does(WriteMessage).writes(),
         entry("Writing", "Next suggestion", Down).at("in the list of names or emoji").does(WriteMessage).writes(),
+        entry("Writing", "Previous GIF", LeftGif).at("among those of /giphy").does(WriteMessage).also("giphy").writes(),
+        entry("Writing", "Next GIF", RightGif).at("among those of /giphy").does(WriteMessage).also("giphy").writes(),
         entry("Window", "Show or hide the chat list", ToggleList).also("sidebar side bar panel toggle"),
         entry("Window", "Unread chats at the top, or in their place", UnreadFirst).also("chat list sort order filter arrange"),
         entry("Window", "Group the chats by type, or show them in one list", ByType).also("chat list sort order filter arrange teams channels recent"),

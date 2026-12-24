@@ -502,6 +502,28 @@ fn web_address(address: &str) -> Option<Url> {
     Url::parse(address).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
 }
 
+/// A GIF the server offers for /giphy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gif {
+    pub id: String,
+    /// The address of its small version, which the server wants back to know what to send.
+    pub url: String,
+}
+
+impl Gif {
+    /// From the answer of `commands.preview`, which has no preview at all when there is nothing.
+    pub fn parse_list(answer: &Value) -> Vec<Self> {
+        list(&answer["preview"]["items"]).filter(|i| i["type"] == "image").filter_map(|i| {
+            Some(Self { id: text(i, "id").filter(|id| !id.is_empty())?, url: text(i, "value").filter(|v| web_address(v).is_some())? })
+        }).collect()
+    }
+
+    /// Whether the answer of `commands.list` has a /giphy that offers GIFs.
+    pub fn offered(answer: &Value) -> bool {
+        list(&answer["commands"]).any(|c| c["command"] == "giphy" && c["providesPreview"] == true)
+    }
+}
+
 /// Stands for the text of a message that the app can't decrypt.
 const ENCRYPTED: &str = "[encrypted message]";
 
@@ -827,7 +849,6 @@ pub fn civil(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn a_picture_attached_from_elsewhere_is_kept_with_its_size() {
@@ -866,6 +887,18 @@ mod tests {
             assert_eq!(stored(none), None, "{none}");
         }
     }
+
+    #[test]
+    fn what_the_server_says_about_giphy() {
+        let item = |id: &str, kind: &str, value: &str| json!({ "id": id, "type": kind, "value": value });
+        let answer = json!({ "preview": { "i18nTitle": "Results for", "items": [item("a", "image", "https://example.com/a.gif"), item("b", "text", "words"), item("", "image", "https://example.com/c.gif"), item("d", "image", "javascript:x")] }, "success": true });
+        assert_eq!(Gif::parse_list(&answer), [Gif { id: "a".into(), url: "https://example.com/a.gif".into() }]);
+        assert!(Gif::parse_list(&json!({ "preview": null, "success": true })).is_empty());
+        let commands = |list: Value| Gif::offered(&json!({ "commands": list }));
+        assert!(commands(json!([{ "command": "gimme" }, { "command": "giphy", "providesPreview": true }])));
+        assert!(!commands(json!([{ "command": "giphy", "providesPreview": false }])) && !commands(json!([])));
+    }
+    use serde_json::json;
 
     #[test]
     fn dates_survive_both_directions() {

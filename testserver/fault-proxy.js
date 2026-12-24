@@ -2,6 +2,7 @@
 // It counts every request, so tests can check from the server's side what the app really sent.
 // p.throttle (bytes a second) takes in a file being sent slowly, and p.cut drops the connection after that many bytes of it.
 // p.dropLive() cuts only the live connection, and requests under p.hold are never answered.
+// p.made may answer a request itself, without the server, with [status, JSON, milliseconds until then].
 // p.shape may answer for a file in its own way (slowly, cut off, redirected) and then returns true.
 // Each proxy gets a made-up address, as if its app ran on a PC of its own, because the server's limit counts per address.
 const http = require('http'), net = require('net');
@@ -21,6 +22,8 @@ module.exports = ({ port, oneWay = 67 }) => {
       if (entry.mode === 'error') return answer(503, { success: false, error: 'made-up trouble' });
       if (entry.mode === 'limit') return answer(429, { success: false, error: 'Error, too many requests. [error-too-many-requests]' }, { 'x-ratelimit-reset': String(Date.now() + 10_000) });
       if (entry.mode === 'hang' || p.hold && q.url.startsWith(p.hold)) return;
+      const made = p.made?.(q, Buffer.concat(body));
+      if (made) return setTimeout(() => answer(made[0], made[1]), made[2] ?? 0);
       later(() => {
         const r = http.request({ host: '127.0.0.1', port: 3000, path: q.url, method: q.method, headers: { ...q.headers, 'x-real-ip': address }, agent: false }, s => { const out = []; s.on('data', d => out.push(d)); s.on('end', () => later(() => { if (p.shape && q.url.startsWith('/file-upload/') && p.shape({ path: q.url, status: s.statusCode, headers: s.headers, body: Buffer.concat(out), a, entry })) return; entry.status = s.statusCode; a.writeHead(s.statusCode, s.headers); a.end(Buffer.concat(out)); })); });
         r.on('error', () => a.destroy()); r.end(Buffer.concat(body));

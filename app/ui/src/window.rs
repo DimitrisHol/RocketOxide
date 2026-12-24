@@ -49,6 +49,7 @@ mod alerts;
 mod arts;
 mod drag;
 mod forward;
+mod gifs;
 mod home;
 mod kept;
 mod list;
@@ -74,6 +75,7 @@ use parts::What;
 pub use about::DescribeChat;
 pub use alerts::{ChatAlerts, MuteChat};
 pub use within::{FindInChat, Newer, Older};
+pub use gifs::{LeftGif, RightGif};
 pub use writing::{Down, Take, Up};
 
 actions!(rocketoxide, [FocusSearch, CloseSearch, NextResult, PreviousResult, NextChat, PreviousChat, MarkUnread, Minimize]);
@@ -92,6 +94,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("up", PreviousResult, Some("ForwardSearch > Input")),
     ];
     keys.extend(writing::keys());
+    keys.extend(gifs::keys());
     keys.extend(within::keys());
     keys.extend(members::keys());
     keys.extend(options::keys());
@@ -243,6 +246,8 @@ pub struct ChatWindow {
     asking: Option<Task<()>>,
     /// After that wait everything is drawn again, to see which pictures are still there.
     counting: bool,
+    /// Whether the server has a /giphy, once it has said.
+    giphy: Option<bool>,
     /// A picture shown large, over everything else.
     viewing: Option<File>,
 
@@ -342,7 +347,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting { since: Instant::now() }, login, rooms: vec![], own: Rc::default(), hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, parts: parts::all(&pictures, cx), narrow: false, list_hidden: false, search,
-            picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
+            picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, giphy: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -431,6 +436,8 @@ impl ChatWindow {
                 (self.page, self.alerting, self.preferences, self.words) = (None, None, Preferences::default(), Rc::default());
                 self.attached.clear();
                 self.uploads.clear();
+                self.giphy = None;
+                self.panes[0].gifs = None;
                 clear_pop_ups(cx);
                 self.take_keyboard(cx);
                 self.statuses.clear();
@@ -457,6 +464,14 @@ impl ChatWindow {
                 self.open_expected(cx);
             }
             Event::People => self.more_people(cx),
+            Event::Giphy(has) => self.giphy_known(has, cx),
+            Event::Gifs { rid, words, result } => self.gifs_came(&rid, &words, result),
+            Event::GifSent { rid, thread, words, result } => {
+                let (window, this) = (self.window, cx.weak_entity());
+                cx.defer(move |cx| {
+                    window.update(cx, |_, window, cx| this.update(cx, |this, cx| this.gif_sent(&rid, thread.as_deref(), &words, result, window, cx)).ok()).ok();
+                });
+            }
             Event::Members { rid, result } => self.members_came(rid, result),
             Event::Kept { rid, result } => self.kept_came(rid, result),
             Event::Changed(m) => self.kept_changed(&m),
@@ -698,6 +713,9 @@ impl ChatWindow {
         }
         let Some(rid) = self.here().open.clone().filter(|_| !self.read_only) else { return };
         let body = self.here().composer.read(cx).value().to_string();
+        if self.enter_gifs(Place::Chat, &body, cx) {
+            return;
+        }
         let body = arts::drawn(&body).unwrap_or(body);
         let (empty, files) = (body.trim().is_empty(), self.has_files(&rid));
         if empty && files && self.here().quoting.is_some() {
@@ -926,7 +944,7 @@ impl ChatWindow {
             self.focus_chat(window, cx);
             return cx.notify();
         }
-        if self.here_mut().names.take().is_some() {
+        if self.here_mut().names.take().is_some() || self.close_gifs(cx) {
             return cx.notify();
         }
         if self.deleting.is_none() && self.picker.is_none() && self.stop_editing(window, cx) {

@@ -450,7 +450,7 @@ mod tests {
         }
         assert_eq!(found("shift+enter", false), ["Open the search result beside this chat", "New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
-        let all_ctrl = ["Search chats and messages", "Search in this chat", "Show or hide who is in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Settings", "Minimise the window", "Show the shortcuts", "Bigger text", "Smaller text", "Normal text size", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
+        let all_ctrl = ["Search chats and messages", "Hide this chat", "Search in this chat", "Show or hide who is in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Settings", "Minimise the window", "Show the shortcuts", "Bigger text", "Smaller text", "Normal text size", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
         assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(shortcuts(&map, &Take), ["Enter", "Tab"]);
         assert!(shortcuts(&map, &SendFile).is_empty());
         for e in table() {
-            let none = ["Send a file", "Add this chat to the favourites, or remove it", "Hide this chat", "Mute this chat, or unmute it", "Notifications of this chat", "Unread chats at the top, or in their place", "Group the chats by type, or show them in one list", "Topic and announcement", "Log out"];
+            let none = ["Send a file", "Add this chat to the favourites, or remove it", "Mute this chat, or unmute it", "Notifications of this chat", "Unread chats at the top, or in their place", "Group the chats by type, or show them in one list", "Topic and announcement", "Log out"];
             assert!(!shortcuts(&map, &*e.bound).is_empty() || none.contains(&e.name), "{} has lost its shortcut", e.name);
         }
     }

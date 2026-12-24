@@ -63,6 +63,7 @@ mod search;
 mod sending;
 mod thread;
 mod typing;
+mod undo;
 mod within;
 mod writing;
 
@@ -84,6 +85,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
         KeyBinding::new("alt-u", MarkUnread, None),
+        KeyBinding::new("ctrl-h", crate::actions::HideChat, None),
         KeyBinding::new("ctrl-m", Minimize, None),
         KeyBinding::new("escape", CloseSearch, Some("Chats")),
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
@@ -264,6 +266,10 @@ pub struct ChatWindow {
     drafts: HashMap<String, String>,
     unsaved: HashSet<String>,
     notice: Option<(SharedString, Instant)>,
+    /// A chat was just hidden, and that can be taken back.
+    undo: Option<undo::Undo>,
+    /// One that was taken back, to be opened where it was.
+    returning: Option<(String, Option<(usize, bool)>)>,
 
     read_only: bool,
     /// The address of the server this trial is for.
@@ -344,7 +350,7 @@ impl ChatWindow {
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, parts: parts::all(&pictures, cx), narrow: false, list_hidden: false, search,
             picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
-            found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
+            found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, undo: None, returning: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
@@ -426,6 +432,7 @@ impl ChatWindow {
                 avatars::forget(cx);
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
+                (self.undo, self.returning) = (None, None);
                 self.forwarding = None;
                 (self.menu, self.unsure, self.rights, self.about, self.leaving_role) = (None, None, None, None, None);
                 (self.page, self.alerting, self.preferences, self.words) = (None, None, Preferences::default(), Rc::default());
@@ -494,7 +501,7 @@ impl ChatWindow {
                 self.files.borrow_mut().downloads.insert(path, state);
             }
             Event::Refused(why) => {
-                self.expected = None;
+                (self.expected, self.returning) = (None, None);
                 self.say(why);
             }
             Event::Loading { rid, wait } => if let Some(i) = self.pane_with(&rid) {
@@ -562,6 +569,7 @@ impl ChatWindow {
         }
         self.group(cx);
         self.show_count(cx);
+        self.hidden_changed(cx);
     }
 
     /// Opens the chat the user asked for, once it is in the list.
@@ -580,21 +588,10 @@ impl ChatWindow {
     fn go_to(&mut self, rid: String, hit: Option<Message>, window: &mut Window, cx: &mut Context<Self>) {
         if self.hidden.iter().any(|r| r.rid == rid) {
             self.engine.send(Command::Show(rid.clone()));
-            (self.expected, self.notice) = (Some((rid, hit)), None);
+            (self.expected, self.notice, self.undo) = (Some((rid, hit)), None, None);
         } else {
             self.open_chat(rid, hit.as_ref(), window, cx);
         }
-    }
-
-    fn hide(&mut self, rid: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.rooms.iter().find(|r| r.rid == rid).map(|r| r.display.clone()).filter(|_| !self.read_only) else { return };
-        if let Some(i) = self.pane_with(&rid) {
-            self.close_chat(i, cx);
-            self.focus_chat(window, cx);
-        }
-        self.say(format!("{name} is hidden until someone writes there. Ctrl+K finds it."));
-        self.engine.send(Command::Hide(rid));
-        cx.notify();
     }
 
     fn group(&mut self, cx: &App) {
@@ -734,6 +731,7 @@ impl ChatWindow {
     }
 
     fn say(&mut self, what: String) {
+        self.undo = None; // the new message takes its place
         self.notice = Some((what.into(), Instant::now() + NOTICE));
     }
 

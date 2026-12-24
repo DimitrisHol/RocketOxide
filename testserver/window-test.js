@@ -1,5 +1,5 @@
 // Clicks and types through the real window against the LOCAL test server.
-// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes actions trial avatars keys home menus zoom dragging members arranging kept details telling looks forward links split]
+// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes actions trial avatars keys home menus zoom dragging members arranging kept details telling looks forward links split undo]
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, shots] = process.argv, results = [];
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
@@ -721,4 +721,43 @@ const links = async () => {
   await w.close(); web.close(); other.close(); p.close(); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
 };
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions, zoom, trial }, { talking, pictures, sending, avatars, keys, menus }, { home }, { dragging, members, arranging }, { kept }, { details }, { telling }, { looks }, { forward }, { links }, { split }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+// Hiding a chat and taking it back, the icons at the bottom of the list, the middle button, and zooming in on a picture.
+const undo = async () => {
+  const { png, upload, login, call } = require('./samples.js'), p = await proxy({ port: 3272 }), data = copy(), db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3272' WHERE key = 'server'"); db.close();
+  const casey = await login('casey.ashford'), me = await login(env.TESTER_USERNAME, env.TESTER_PASS), stamp = Date.now(), [a, b, c] = ['a', 'b', 'c'].map(n => `undo-${n}-${stamp}`), rids = [];
+  for (const name of [a, b, c]) { rids.push((await call(casey, 'channels.create', { name, members: [env.TESTER_USERNAME] })).channel._id); await call(casey, 'chat.postMessage', { roomId: rids.at(-1), text: 'Hello from ' + name }); }
+  const w = open(exe, { data }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), until = async (f, ms = 8000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await f()) return true; await sleep(100); } return false; };
+  const listed = n => w.has('id:chat-' + n), button = () => w.has('id:undo-hide'), isOpen = async i => (await call(me, 'subscriptions.getOne?roomId=' + rids[i])).subscription.open, menu = async (name, item) => { await w.do(`click id:chat-${name} right`, 'wait 250'); if (item) await w.do(`click role:MenuItem label:"${item}"`, 'wait 200'); };
+  const shown = async i => { for (const n of [a, b, c]) if (await w.has(`id:${first[n]} within=pane-${i}`)) return n; return null; }, first = {};
+  try {
+    for (const [i, name] of [a, b, c].entries()) first[name] = (await call(casey, `channels.messages?roomId=${rids[i]}&count=1`)).messages[0]._id;
+    await sleep(1000); await w.login('http://127.0.0.1:3272'); await w.until('id:chat-' + a, 15_000); await until(async () => await listed(b) && await listed(c)); await w.do('click id:chat-' + a, 'wait 300');
+    let t = Date.now(); await w.do('key ctrl-h', 'wait 150'); check('undo: Ctrl+H hides the open chat, with a button', await button() && !(await listed(a))); await shot('undo-start');
+    check('undo: on the server too', await until(async () => !(await isOpen(0))));
+    await sleep(4600 - (Date.now() - t)); await shot('undo-half'); await sleep(8800 - (Date.now() - t)); check('undo: the button is still there after 9 seconds', await button()); await shot('undo-end');
+    await sleep(11_000 - (Date.now() - t)); check('undo: and gone after 10, with the message', !(await button()) && !(await w.has(`label:"${a} is hidden until someone writes there. Ctrl+K finds it."`))); await shot('undo-over');
+    // Hidden from the list without being open: it only comes back.
+    await w.do('click id:chat-' + c, 'wait 300'); await menu(b); await shot('undo-menu'); const items = (await w.do('find role:MenuItem')).elements.map(e => e.label); check('menu: "Hide" is the first line', items[0] === 'Hide', items.join(', '));
+    await w.do('click role:MenuItem label:"Hide"', 'wait 300'); check('undo: the menu gives the button too', await button() && !(await listed(b))); await shot('undo-from-list');
+    await w.do('click id:undo-hide', 'wait 500'); check('undo: the chat is back, and not opened', await listed(b) && await shown(0) === c && !(await button())); check('undo: and on the server', await until(async () => await isOpen(1)));
+    // The open one comes back open.
+    await w.do('key ctrl-h', 'wait 300'); await w.do('click id:undo-hide'); check('undo: the open chat opens again', await until(async () => await listed(c) && await shown(0) === c && await w.has('label:Message')));
+    // Two sides.
+    await w.do('click id:chat-' + c, 'wait 200'); await menu(b, 'Open to the side'); await w.do('wait 300'); check('undo: two chats side by side', await shown(0) === c && await shown(1) === b);
+    await w.do('key ctrl-h', 'wait 300'); check('undo: hiding the right one closes its side', await shown(0) === c && !(await w.has('id:pane-1'))); await shot('undo-split');
+    await w.do('click id:undo-hide'); check('undo: it opens on the right again', await until(async () => await shown(0) === c && await shown(1) === b));
+    await menu(c, 'Hide'); await w.do('wait 300'); check('undo: hiding the left one', await shown(0) === b && !(await w.has('id:pane-1')));
+    await w.do('click id:undo-hide'); check('undo: it opens on the left again', await until(async () => await shown(0) === c && await shown(1) === b));
+    // Another one hidden meanwhile: the time starts again, for that one.
+    await w.do('click id:close-pane within=pane-1', 'wait 200');
+    t = Date.now(); await w.do('key ctrl-h', 'wait 200'); await sleep(6000); await menu(b, 'Hide'); await sleep(6000); check('undo: hiding another starts the 10 seconds again', await button() && !(await listed(b)) && !(await listed(c)));
+    await w.do('click id:undo-hide'); check('undo: for that one', await until(async () => await listed(b)) && !(await listed(c)));
+    // Someone writes there.
+    await w.do('click id:chat-' + b, 'wait 200', 'key ctrl-h', 'wait 500'); check('undo: hidden once more', await button() && !(await listed(b)));
+    await call(casey, 'chat.postMessage', { roomId: rids[1], text: 'Are you there?' }); check('undo: a message brings it back, and the button goes', await until(async () => await listed(b) && !(await button()), 10_000));
+    await w.do('appearance dark', 'wait 200', 'click id:chat-' + b, 'wait 300', 'key ctrl-h', 'wait 3500'); await shot('undo-dark');
+    check('undo: server never said "too many"', !p.log.some(e => e.status === 429));
+  } catch (e) { check('undo: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-undo').catch(() => {}); }
+  await w.close(); p.close(); for (const roomId of rids) await call(casey, 'channels.delete', { roomId }).catch(() => {});
+};
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions, zoom, trial }, { talking, pictures, sending, avatars, keys, menus }, { home }, { dragging, members, arranging }, { kept }, { details }, { telling }, { looks }, { forward }, { links }, { undo }, { split }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

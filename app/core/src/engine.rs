@@ -878,6 +878,8 @@ impl Engine {
                 if let Some(why) = self.cannot_change() {
                     return self.unchanged(&why);
                 }
+                // Hiding it may still wait for its turn, and would then come after this.
+                self.marks.retain(|m| m.rid != rid || m.what != Write::Hide);
                 self.store.show(&rid, true)?;
                 self.tell(Event::Rooms);
                 let api = self.api.clone();

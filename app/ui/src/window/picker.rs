@@ -192,9 +192,10 @@ impl ChatWindow {
             To::React { id, .. } => self.engine.send(Command::React { id: id.clone(), emoji: format!(":{name}:"), on: true }),
             To::Write(text) => {
                 text.clone().update(cx, |t, cx| {
-                    let next = t.value()[t.selected_range().end..].chars().next();
-                    let space = next.is_none_or(|c| !c.is_whitespace());
-                    t.replace(format!(":{name}:{}", if space { " " } else { "" }), window, cx);
+                    let (before, next) = (t.value()[..t.selected_range().start].chars().next_back(), t.value()[t.selected_range().end..].chars().next());
+                    // Without a space on both sides it stays a word between colons.
+                    let space = |c: Option<char>, end| if c.map_or(end, |c| !c.is_whitespace()) { " " } else { "" };
+                    t.replace(format!("{}:{name}:{}", space(before, false), space(next, true)), window, cx);
                     // Past the space that was there, so that the next one doesn't stick to this one.
                     if next == Some(' ') {
                         let at = t.cursor() + 1;

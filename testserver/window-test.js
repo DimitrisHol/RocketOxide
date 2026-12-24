@@ -760,7 +760,7 @@ const emoji = async () => {
     await w.do(button, 'wait 200'); check('emoji: the button closes it again', !(await shown())); await w.do('type x', 'wait 100'); check('emoji: and the message box has the keyboard', (await written()).endsWith('x'), await written()); await w.do('key ctrl-a', 'key backspace');
     await w.do(button, 'wait 200', 'click label:Message', 'wait 200'); check('emoji: a click elsewhere closes it', !(await shown()));
     // Editing.
-    await w.do('type to be changed', 'key enter', 'wait 800', 'key up', 'wait 300', 'key ctrl-e', 'wait 200', 'type joy', 'wait 100', 'key enter', 'wait 200'); check('emoji: also in a message being edited', await written() === 'to be changed:joy: ', await written()); await w.do('key enter'); check('emoji: which is saved with it', await until(async () => (await said()).some(m => m.msg === 'to be changed:joy:')));
+    await w.do('type to be changed', 'key enter', 'wait 800', 'key up', 'wait 300', 'key ctrl-e', 'wait 200', 'type joy', 'wait 100', 'key enter', 'wait 200'); check('emoji: also in a message being edited', await written() === 'to be changed :joy: ', await written()); await w.do('key enter'); check('emoji: which is saved with it', await until(async () => (await said()).some(m => m.msg === 'to be changed :joy:')));
     // Reactions.
     await w.do('move 5 400', `click id:${first} right`, 'wait 250', 'click role:MenuItem label:React', 'wait 300'); await shot('emoji-react'); check('emoji: the same selector reacts', await shown()); await w.do('type tada', 'wait 100', 'key enter'); check('emoji: with a reaction', await until(async () => (await said()).find(m => m._id === first)?.reactions?.[':tada:']) && !(await shown()));
     // In a thread.

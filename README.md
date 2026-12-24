@@ -70,6 +70,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 | Keys | What they do |
 |---|---|
 | Ctrl+K | Search chats, people and messages, in a box over the window. Before you type, it offers the chats you talked in last. After you open a message, it still has the results |
+| Ctrl+E | Choose an emoji to write, as with the smiley beside the message box |
 | Ctrl+F | Search in the open chat. Up and Down go to newer and older messages. "Download them" fetches what is not on this PC yet |
 | Ctrl+U | Show or hide who is in the open channel, group or team. A click on someone opens the direct chat |
 | Up, Down, Enter | Pick a search result and open it |
@@ -88,7 +89,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 | Alt+U | Mark the open chat as unread |
 | Ctrl+B | Hide the chat list, or show it again |
 | Ctrl+M | Minimise the window |
-| Ctrl++, Ctrl+- | Make the text bigger or smaller. Ctrl+0 makes it normal again |
+| Ctrl++, Ctrl+- | Make the text bigger or smaller. Ctrl+0 makes it normal again. The settings take a size as a number, from 12 to 24 |
 | Ctrl+T | Pick a colour theme, or another icon for the app |
 | Ctrl+Shift+P | List everything that can be done, with its shortcuts. Type a name or a shortcut, or press one to see what it does |
 | Ctrl+F in the list of themes | Add a theme to your favourites, or take it out |

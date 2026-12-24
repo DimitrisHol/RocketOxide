@@ -56,15 +56,16 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 22. **The search** in a box over the window: chats and people in one list, then messages. **Recent chats** show before anything is typed: where you wrote last, or where someone wrote to you alone. Up, Down and Enter pick one.
 23. **A home page** while no chat is open, with favourites, unread and recent chats, each chat once. The arrow keys and Enter work there, and typing starts a search.
 24. **A right click on a message** quotes it as other clients do, puts its text in the message box as a `> "quote"`, or adds a reaction. Reactions have a + beside them for another one.
-25. **Text size** with Ctrl and + or -, in ten steps, and Ctrl+0 for normal. The rest of the window grows with it, and it stays that way.
+25. **Text size** from 12 to 24, with Ctrl and + or -, or as a number in the settings. Ctrl+0 makes it normal. The rest of the window grows with it, and it stays that way.
 26. **Who is in a channel, group or team,** with Ctrl+U or the button above the messages: a list on the right, whoever is online first, with photo and status. A click opens the direct chat. The server is asked when the list opens, at most once a minute per chat, for up to 300 people.
 27. **Notifications,** kept and decided by the server, so they count on the phone and in the official client too. A right click on a chat mutes it, or opens all of its settings: which messages to be told about on this PC, on the phone and by email, the sound, whether `@all` and `@here` count, and whether the number of unread messages shows. The settings page has the same for all chats. A muted chat has a small bell with a line through it, and stands out only when the user is mentioned.
 28. **Highlighted words,** in the settings page: the user is told when someone writes one, and they are marked in messages. Whole words only, in small or capital letters, by the same rule as the server's.
 29. **The app's own title bar** in the colours of the theme. Windows still does the moving, snapping and resizing. **Three dots** appear on a chat in the list under the mouse, and open the menu of a right click.
-30. **Settings** in three parts: notifications, pop-ups and look. Several designs for pop-ups can be picked, and they take turns. The fonts there are only to try: once one is chosen, it becomes the font of the app, and the choice goes away.
+30. **Settings** in three parts, listed on the left: notifications, pop-ups and look. Several designs for pop-ups can be picked, and they take turns. The first time, the page says so over the designs and asks for two. The fonts there are only to try: once one is chosen, it becomes the font of the app, and the choice goes away.
 31. **Previews of links and GIFs,** below the message, for what the server has found out about a link. A switch in the settings turns them off.
 32. **Forwarding** a message to other chats, with a comment. As in the official client, everyone there sees its text and the thumbnails of its pictures, also people who can't open the chat it came from.
 33. **Downloading a file again:** once it is on the PC, the file can be opened, shown in its folder, or downloaded once more.
+34. **An emoji selector** with the smiley beside the message box, or Ctrl+E: a search, eight groups, and the ones you use most. Reactions use the same one.
 
 **To do next:**
 
@@ -73,14 +74,8 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - [ ] **Icons** for themes, shortcuts and logging out.
 - [ ] **Scrolling with the middle mouse button,** as in a browser: press it, move the mouse away from there, and the list or chat scrolls that way.
 - [ ] **An open picture** gets bigger and smaller with the mouse wheel, towards the mouse, and can be moved around while it is larger than the window.
-- [ ] **An emoji selector** at the message box, with a search.
-- [ ] **The settings page:** its parts on the left with icons, and larger, with a scroll bar that shows when there is more.
-- [ ] **Several designs for pop-ups:** the first time, the page says over the designs that several can be picked and take turns, and asks for two.
-- [ ] **Text size as a number** in the settings, beside Ctrl and + or -.
-- [ ] **Switches that are off** can be seen in every theme. In Kanagawa they can't.
 - [ ] **GIFs from Giphy** show in the chat. Now there is only a link.
 - [ ] **`/giphy`** sends one.
-- [x] **Searching a chat's whole history:** a download in the background of what is not on this PC yet, started from the search in the chat.
 - [ ] **Releases on GitHub,** so that other people can download the app.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.

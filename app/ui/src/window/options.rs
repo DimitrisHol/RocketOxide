@@ -22,6 +22,7 @@ pub(super) fn previews(cx: &App) -> bool {
 const EXAMPLE: &str = "Lunch at one? The usual place.";
 /// How large the pop-ups are here, compared with the real ones.
 const SMALLER: f32 = 0.78;
+const VERSION: &str = concat!("Version ", env!("CARGO_PKG_VERSION"), ", build ", env!("BUILT_FROM"));
 /// Set once the user has been told that several designs can be picked.
 const EXPLAINED: &str = "pop_ups_explained";
 /// Room for two pop-ups side by side, with the space around them.
@@ -283,7 +284,8 @@ impl ChatWindow {
                     }
                     cx.notify();
                 })).test_support()
-        }));
+        })).child(div().flex_1()).child(v_flex().id("version").role(Role::Label).aria_label(VERSION).px_2().pb_1().text_xs().text_color(t.muted_foreground)
+            .child(concat!("Version ", env!("CARGO_PKG_VERSION"))).when(!env!("BUILT_FROM").is_empty(), |d| d.child(concat!("Build ", env!("BUILT_FROM")))).test_support());
         // Only this scrolls, and the bar is always there when there is more than fits.
         let content = div().relative().w(px(PART)).min_w_0().h_full()
             .child(div().id("settings-content").size_full().overflow_y_scroll().track_scroll(&page.scroll).p_5().child(part).test_support())

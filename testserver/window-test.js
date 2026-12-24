@@ -786,6 +786,7 @@ const page = async () => {
   try {
     await sleep(1000); await w.login('http://127.0.0.1:3270'); await w.until('id:chat-' + name, 15_000); await w.do('click id:chat-' + name, 'wait 400', 'appearance light'); await open_settings();
     const first = await box('settings-page'), tabs = [await box('tab-notifications'), await box('tab-pop-ups'), await box('tab-look')]; check('page: the parts are on the left, one below the other', tabs[1].y > tabs[0].y && tabs[2].y > tabs[1].y && tabs[0].x === tabs[2].x && tabs[0].x - first.x < 30, JSON.stringify(tabs));
+    const version = (await one('id:version'))?.label; check('page: it says which version this is', /^Version \d+\.\d+\.\d+\S*, build [0-9a-f]{7}$/.test(version ?? ''), version);
     await tab('pop-ups'); await shot('page-first-time'); check('first time: it is explained', await w.has('id:pop-ups-intro'));
     await w.do('click id:design-planet', 'wait 200').catch(() => {}); check('first time: the designs cannot be clicked yet', (await ticked()).length === 1 && !/pop_up_design/.test(fs.existsSync(path.join(data, 'settings.txt')) ? kept() : ''), await ticked());
     await tab('look'); await tab('pop-ups'); check('first time: leaving is possible, and it is still explained on the way back', await w.has('id:pop-ups-intro'));

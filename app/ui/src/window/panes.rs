@@ -558,8 +558,9 @@ impl ChatWindow {
         let (list, active) = (self.list_button(i, cx), i == self.at);
         let t = cx.theme();
         let (muted, border, over, accent) = (t.muted_foreground, t.border, t.link.opacity(0.08), t.link);
-        let note: Option<SharedString> = match (&self.notice, &p.error, p.loading) {
-            (Some((n, _)), ..) if active => Some(n.clone()),
+        let (said, undo) = (self.said().filter(|_| active), self.undo_button().filter(|_| active));
+        let note: Option<SharedString> = match (said, &p.error, p.loading) {
+            (Some(n), ..) => Some(n),
             (_, Some(e), _) => Some(e.clone()),
             (_, None, Some(until)) => Some(match until.saturating_duration_since(Instant::now()).as_secs() {
                 0 => "Loading…".into(),
@@ -574,11 +575,11 @@ impl ChatWindow {
             .on_click(cx.listener(move |this, _, _, cx| this.close_pane(i, cx))));
         let Some(room) = room else {
             if self.at_home() {
-                return v_flex().size_full().child(head).child(self.draw_home(note, cx)).into_any_element();
+                return v_flex().size_full().child(head).child(self.draw_home(note, undo, cx)).into_any_element();
             }
             return v_flex().size_full().child(head.child(div().flex_1()).children(close))
                 .child(v_flex().flex_1().items_center().justify_center().gap_2().px_5().text_center().text_color(muted).child(if self.list_shown() { "Pick a chat on the left, or press Ctrl+K to search." } else { "Press Ctrl+K to search for a chat, or Ctrl+B to see them all." })
-                    .children(note.map(|n| div().text_sm().child(n)))).into_any_element();
+                    .children(note.map(|n| v_flex().items_center().gap_2().text_sm().child(n).children(undo)))).into_any_element();
         };
         let head = if self.is_split() { self.draggable(head, room) } else { head };
         v_flex().size_full().min_w_0().drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
@@ -587,7 +588,9 @@ impl ChatWindow {
                 this.drop_files(Place::Chat, files, window, cx);
             }))
             .child(head.child(self.dot(room, cx)).child(div().min_w_0().font_semibold().truncate().when(!active, |d| d.text_color(muted)).child(room.display.clone()))
-                .child(self.draw_topic(room, cx)).children(note.map(|n| div().id("notice").role(Role::Status).aria_label(n.clone()).min_w_0().truncate().text_xs().text_color(muted).child(n).test_support()))
+                .child(self.draw_topic(room, cx)).children(note.map(|n| h_flex().min_w_0().gap_2()
+                    .child(div().id("notice").role(Role::Status).aria_label(n.clone()).min_w_0().truncate().text_xs().text_color(muted).child(n).test_support())
+                    .children(undo)))
                 .when(!self.read_only, |d| d.child(star(room.favourite, cx).on_click({
                     let (rid, on) = (room.rid.clone(), !room.favourite);
                     cx.listener(move |this, _, _, _| this.engine.send(Command::Favourite { rid: rid.clone(), on }))

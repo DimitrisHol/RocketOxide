@@ -1,5 +1,5 @@
 // Clicks and types through the real window against the LOCAL test server.
-// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes actions trial avatars keys home menus zoom dragging members arranging kept details telling looks forward links whole split emoji page giphy]
+// Usage: node window-test.js <exe built with --features driver> <folder made by the "fill" example> <folder for screenshots> [using remembering writing talking pictures sending themes actions trial avatars keys home menus zoom dragging members arranging kept details telling looks forward links whole split emoji page giphy undo]
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, shots] = process.argv, results = [];
 const check = (what, ok, detail = '') => { results.push(!!ok); console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail !== '' ? `  (${detail})` : ''}`); };
@@ -880,5 +880,85 @@ const giphy = async () => {
   } catch (e) { check('giphy: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-giphy').catch(() => {}); }
   await w.close(); await w2?.close(); web.close(); p.close(); await call(casey, 'channels.delete', { roomId: rid }).catch(() => {});
 };
+// Hiding a chat and taking it back, the icons at the bottom of the list, the middle button, and zooming in on a picture.
+const undo = async () => {
+  const { png, upload, login, call } = require('./samples.js'), p = await proxy({ port: 3272 }), data = copy(), db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3272' WHERE key = 'server'"); db.close();
+  const casey = await login('casey.ashford'), me = await login(env.TESTER_USERNAME, env.TESTER_PASS), stamp = Date.now(), [a, b, c] = ['a', 'b', 'c'].map(n => `undo-${n}-${stamp}`), rids = [];
+  for (const name of [a, b, c]) { rids.push((await call(casey, 'channels.create', { name, members: [env.TESTER_USERNAME] })).channel._id); await call(casey, 'chat.postMessage', { roomId: rids.at(-1), text: 'Hello from ' + name }); }
+  const front = path.join(data, 'front'), w = open(exe, { data, extra: { RO_ACTIVE: front } }), shot = n => w.do(`screenshot ${path.join(shots, n).replaceAll('\\', '/')}.png`), until = async (f, ms = 8000) => { const t = Date.now(); while (Date.now() - t < ms) { if (await f()) return true; await sleep(100); } return false; };
+  const listed = n => w.has('id:chat-' + n), button = () => w.has('id:undo-hide'), isOpen = async i => (await call(me, 'subscriptions.getOne?roomId=' + rids[i])).subscription.open, menu = async (name, item) => { await w.do(`click id:chat-${name} right`, 'wait 250'); if (item) await w.do(`click role:MenuItem label:"${item}"`, 'wait 200'); };
+  const shown = async i => { for (const n of [a, b, c]) if (await w.has(`id:${first[n]} within=pane-${i}`)) return n; return null; }, first = {};
+  try {
+    for (const [i, name] of [a, b, c].entries()) first[name] = (await call(casey, `channels.messages?roomId=${rids[i]}&count=1`)).messages[0]._id;
+    await sleep(1000); await w.login('http://127.0.0.1:3272'); await w.until('id:chat-' + a, 15_000); await until(async () => await listed(b) && await listed(c)); await w.do('click id:chat-' + a, 'wait 300');
+    let t = Date.now(); await w.do('key ctrl-h', 'wait 150'); check('undo: Ctrl+H hides the open chat, with a button', await button() && await until(async () => !(await listed(a)), 2000)); await shot('undo-start');
+    check('undo: on the server too', await until(async () => !(await isOpen(0))));
+    await sleep(4600 - (Date.now() - t)); await shot('undo-half'); await sleep(8800 - (Date.now() - t)); check('undo: the button is still there after 9 seconds', await button()); await shot('undo-end');
+    await sleep(11_000 - (Date.now() - t)); check('undo: and gone after 10, with the message', !(await button()) && !(await w.has(`label:"${a} is hidden until someone writes there. Ctrl+K finds it."`))); await shot('undo-over');
+    // Hidden from the list without being open: it only comes back.
+    await w.do('click id:chat-' + c, 'wait 300'); await menu(b); await shot('undo-menu'); const items = (await w.do('find role:MenuItem')).elements.map(e => e.label); check('menu: "Hide" is the first line', items[0] === 'Hide', items.join(', '));
+    await w.do('click role:MenuItem label:"Hide"', 'wait 300'); check('undo: the menu gives the button too', await button() && !(await listed(b))); await shot('undo-from-list');
+    await w.do('click id:undo-hide', 'wait 500'); check('undo: the chat is back, and not opened', await listed(b) && await shown(0) === c && !(await button())); check('undo: and on the server', await until(async () => await isOpen(1)));
+    // The open one comes back open.
+    await w.do('key ctrl-h', 'wait 300'); await w.do('click id:undo-hide'); check('undo: the open chat opens again', await until(async () => await listed(c) && await shown(0) === c && await w.has('label:Message')));
+    // Two sides.
+    await w.do('click id:chat-' + c, 'wait 200'); await menu(b, 'Open to the side'); await w.do('wait 300'); check('undo: two chats side by side', await shown(0) === c && await shown(1) === b);
+    await w.do('key ctrl-h', 'wait 300'); check('undo: hiding the right one closes its side', await shown(0) === c && !(await w.has('id:pane-1'))); await shot('undo-split');
+    await w.do('click id:undo-hide'); check('undo: it opens on the right again', await until(async () => await shown(0) === c && await shown(1) === b));
+    await menu(c, 'Hide'); await w.do('wait 300'); check('undo: hiding the left one', await shown(0) === b && !(await w.has('id:pane-1')));
+    await w.do('click id:undo-hide'); check('undo: it opens on the left again', await until(async () => await shown(0) === c && await shown(1) === b));
+    // Another one hidden meanwhile: the time starts again, for that one.
+    await w.do('click id:close-pane within=pane-1', 'wait 200');
+    t = Date.now(); await w.do('key ctrl-h', 'wait 200'); await sleep(6000); await menu(b, 'Hide'); await sleep(6000); check('undo: hiding another starts the 10 seconds again', await button() && !(await listed(b)) && !(await listed(c)));
+    await w.do('click id:undo-hide'); check('undo: for that one', await until(async () => await listed(b)) && !(await listed(c)));
+    // Someone writes there.
+    await w.do('click id:chat-' + b, 'wait 200', 'key ctrl-h', 'wait 500'); check('undo: hidden once more', await button() && !(await listed(b)));
+    await call(casey, 'chat.postMessage', { roomId: rids[1], text: 'Are you there?' }); check('undo: a message brings it back, and the button goes', await until(async () => await listed(b) && !(await button()), 10_000));
+    await w.do('appearance dark', 'wait 200', 'click id:chat-' + b, 'wait 300', 'key ctrl-h', 'wait 3500'); await shot('undo-dark');
+    await w.do('appearance light', 'wait 200');
+    // The buttons under the list, in one line also with large text.
+    const box = async id => (await w.do('find id:' + id)).elements?.[0]?.bounds, row = async () => { const [right, ...all] = await Promise.all(['settings', 'theme', 'shortcuts', 'log-out'].map(box)), list = { width: right.x + right.width }; return { ok: all.every((x, i) => x && x.y === all[0].y && x.x >= (i ? all[i - 1].x + all[i - 1].width : 0) && x.x + x.width <= list.width), detail: JSON.stringify([list.width, ...all.map(x => [x.x, x.width])]) }; };
+    await until(async () => (await box('theme')).width > 40, 30_000); let r = await row(); check('buttons: an icon and a word each, in one line', r.ok, r.detail); await shot('buttons');
+    for (let i = 0; i < 6; i++) await w.do('key ctrl-+', 'wait 60'); await w.do('wait 300'); r = await row(); check('buttons: also with the largest text', r.ok, r.detail); await shot('buttons-large'); await w.do('key ctrl-0', 'wait 200');
+    await w.do('click id:log-out', 'wait 300'); r = await box('log-out'); check('buttons: the question fits too', r.x + r.width <= (await box('settings').then(s => s.x + s.width)), JSON.stringify(r)); await shot('buttons-leaving'); await w.do('wait 4500');
+    // The middle button. A long chat, so that there is something to scroll and older messages to load.
+    const long = `undo-long-${stamp}`, rid = (await call(casey, 'channels.create', { name: long, members: [env.TESTER_USERNAME] })).channel._id, ids = []; rids.push(rid);
+    for (let i = 1; i <= 90; i++) ids.push((await call(casey, 'chat.postMessage', { roomId: rid, text: `Line ${i} of a long chat` })).message._id);
+    await until(() => listed(long), 15_000); await w.do('click id:chat-' + long, 'wait 800');
+    const mark = () => w.has('id:autoscroll'), y = async s => (await w.do('find ' + s)).elements?.[0]?.bounds.y, oldest = () => w.has('id:' + ids[0]), newest = () => w.has('id:' + ids[89]);
+    await w.do('click 700 400 middle', 'wait 200'); check('middle: a click puts a mark there', await mark() && await newest()); await shot('autoscroll');
+    await w.do('move 700 403', 'wait 500'); check('middle: close to the mark nothing moves', await newest() && await mark());
+    await w.do('move 700 150', 'wait 400'); check('middle: further up it scrolls up', !(await newest())); await shot('autoscroll-moving');
+    check('middle: and older messages are loaded on the way', await until(oldest, 40_000));
+    await w.do('click id:chat-general-chat-team', 'wait 500'); check('middle: the click that ends it does nothing else', !(await mark()) && await oldest()); await shot('autoscroll-ended');
+    // Held down: letting go ends it.
+    const top = () => y('id:chat-team-lighthouse'), before = await top();
+    await w.do('down 150 300 middle', 'move 150 500', 'wait 600'); check('middle: held down, it scrolls the chat list', await top() !== before && await mark()); await w.do('up 150 500 middle', 'wait 200'); const stopped = await top(); await w.do('wait 500'); check('middle: and letting go ends it', !(await mark()) && await top() === stopped);
+    await w.do('down 150 300 middle', 'move 150 80', 'wait 1500', 'up 150 80 middle', 'wait 200');
+    for (const [what, line] of [['Esc', 'key escape'], ['the wheel', 'scroll 700 400 0 -200'], ['the right button', 'click 700 400 right']]) {
+      await w.do('click 700 500 middle', 'wait 100'); const had = await mark(); await w.do(line, 'wait 300'); check(`middle: ${what} ends it`, had && !(await mark()) && !(await w.has('role:MenuItem')));
+    }
+    // Over the window: the settings.
+    await w.do('key ctrl-,', 'wait 400'); const page = () => w.do('find id:settings-page').then(r => r.elements[0].bounds);
+    const at = await page(), mx = Math.round(at.x + at.width / 2), my = Math.round(at.y + at.height / 3); await shot('autoscroll-settings-before'); await w.do(`click ${mx} ${my} middle`, `move ${mx} ${my + 200}`, 'wait 800'); await shot('autoscroll-settings'); check('middle: it scrolls what is over the window too', !fs.readFileSync(path.join(shots, 'autoscroll-settings.png')).equals(fs.readFileSync(path.join(shots, 'autoscroll-settings-before.png')))); await w.do('key escape', 'wait 200'); check('middle: Esc leaves the settings open', await w.has('id:settings-page') && !(await mark())); await w.do('key escape', 'wait 200');
+    // Zooming in on a picture.
+    const pics = `undo-pics-${stamp}`, room = (await call(casey, 'channels.create', { name: pics, members: [env.TESTER_USERNAME] })).channel._id; rids.push(room);
+    await upload(casey, room, 'wide.png', 'image/png', png(2400, 1600), 'A large picture');
+    await until(() => listed(pics), 15_000); await w.do('click id:chat-' + pics); await w.until('id:picture-0'); await sleep(1500); await shot('zoom-chat'); await until(async () => (await w.do('find id:picture-0')).elements?.[0]?.visible); await sleep(500); await w.do('click id:picture-0', 'wait 200'); const percent = async () => (await w.do('find id:picture-zoom')).elements?.[0]?.label;
+    await sleep(1500); check('zoom: it opens at its normal size, which is not said', await w.has('id:picture-large') && await percent() === undefined); await shot('zoom-normal');
+    await w.do('scroll 850 500 0 180', 'wait 300'); const larger = await percent(); check('zoom: the wheel makes it larger', parseInt(larger) > 150, larger); await shot('zoom-in');
+    await w.do('drag 500 400 700 500', 'wait 300'); check('zoom: dragging moves it and does not close it', await w.has('id:picture-large') && await percent() === larger); await shot('zoom-dragged');
+    await w.do('drag 300 200 1090 750', 'drag 100 100 1090 750', 'wait 300'); await shot('zoom-held');
+    await w.do('scroll 700 400 0 5000', 'wait 200'); check('zoom: 8 times is the most', await percent() === '800%', await percent());
+    await w.do('scroll 700 400 0 -5000', 'wait 200'); check('zoom: and the normal size the least', await percent() === undefined); await shot('zoom-back');
+    await w.do('scroll 700 400 0 200', 'wait 100', 'click 700 400', 'wait 200'); check('zoom: a click closes it', !(await w.has('id:picture-large')));
+    await w.do('click id:picture-0', 'wait 300'); check('zoom: the next time it is at its normal size', await w.has('id:picture-large') && await percent() === undefined); await w.do('scroll 700 400 0 200', 'key escape', 'wait 200'); check('zoom: Esc closes it', !(await w.has('id:picture-large')));
+    const moving = 'id:picture-0 within=' + (await upload(casey, room, 'blink.gif', 'image/gif', gif(240, 160, 2), 'A moving one'))._id; await until(async () => (await w.do('find ' + moving)).elements?.[0]?.visible, 15_000); await w.do('wait 800', 'click ' + moving, 'wait 300'); fs.writeFileSync(front, ''); await sleep(2000);
+    const frames = new Set(); for (let i = 0; i < 6; i++) { await shot('zoom-gif'); frames.add(fs.readFileSync(path.join(shots, 'zoom-gif.png')).toString('base64')); await sleep(130); } check('zoom: a moving GIF still moves', frames.size > 1, frames.size);
+    await w.do('scroll 700 400 0 250', 'wait 200'); await shot('zoom-gif-in'); await w.do('key escape', 'wait 200'); fs.rmSync(front);
+    check('undo: server never said "too many"', !p.log.some(e => e.status === 429));
+  } catch (e) { check('undo: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-undo').catch(() => {}); }
+  await w.close(); p.close(); for (const roomId of rids) await call(casey, 'channels.delete', { roomId }).catch(() => {});
+};
 const owner = () => { const d = copy(), db = new DatabaseSync(path.join(d, 'chat.sqlite')); try { return db.prepare("SELECT value FROM meta WHERE key = 'username'").get()?.value; } finally { db.close(); fs.rmSync(d, { recursive: true }); } };
-(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions, zoom, trial }, { talking, pictures, sending, avatars, keys, menus }, { home }, { dragging, members, arranging }, { kept }, { details }, { telling }, { looks }, { forward }, { links }, { whole }, { split }, { emoji }, { page }, { giphy }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();
+(async () => { if (owner() !== env.TESTER_USERNAME) { console.error(`The data folder belongs to ${owner()}, and the test logs in as ${env.TESTER_USERNAME}. Make it again with dump.js.`); process.exit(1); } const t = Date.now(), only = process.argv.slice(5), all = [{ using, remembering, writing, themes, actions, zoom, trial }, { talking, pictures, sending, avatars, keys, menus }, { home }, { dragging, members, arranging }, { kept }, { details }, { telling }, { looks }, { forward }, { links }, { whole }, { split }, { emoji }, { page }, { giphy }, { undo }]; fs.mkdirSync(shots, { recursive: true }); for (const group of all) await Promise.all(Object.keys(group).filter(n => !only.length || only.includes(n)).map(n => group[n]())); const bad = results.filter(r => !r).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0); })();

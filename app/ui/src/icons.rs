@@ -9,7 +9,7 @@ use std::borrow::Cow;
 macro_rules! own {
     ($($name:literal)*) => { const OWN: &[(&str, &[u8])] = &[$((concat!("own/", $name, ".svg"), include_bytes!(concat!("../icons/", $name, ".svg")))),*]; };
 }
-own!("app/close-up-small" "app/orbit-small" "app/oxide-small" "app/pixels-12" "backdrop/arcs" "backdrop/flight" "backdrop/pixels" "backdrop/planet" "arrow-up-to-line" "bell" "bell-off" "bookmark" "bookmark-x" "car" "clock" "columns-2" "corner-down-right" "crown" "flag" "forward" "hash" "hash-lock" "layers" "lightbulb" "list-filter" "megaphone" "message-circle" "message-square-dot" "message-square-text" "paperclip" "paw-print" "pencil" "picture-in-picture-2" "pin" "pin-off" "reply" "send-horizontal" "settings" "shapes" "shield" "smile" "smile-plus" "square-pen" "text-quote" "trash" "users" "users-lock" "utensils" "volleyball");
+own!("app/close-up-small" "app/orbit-small" "app/oxide-small" "app/pixels-12" "backdrop/arcs" "backdrop/flight" "backdrop/pixels" "backdrop/planet" "arrow-up-to-line" "bell" "bell-off" "bookmark" "bookmark-x" "car" "clock" "columns-2" "corner-down-right" "crown" "flag" "forward" "hash" "hash-lock" "keyboard" "layers" "lightbulb" "list-filter" "log-out" "megaphone" "message-circle" "message-square-dot" "message-square-text" "palette" "paperclip" "paw-print" "pencil" "picture-in-picture-2" "pin" "pin-off" "reply" "send-horizontal" "settings" "shapes" "shield" "smile" "smile-plus" "square-pen" "text-quote" "trash" "users" "users-lock" "utensils" "volleyball");
 
 pub fn icon(name: &str) -> Icon {
     let path = format!("own/{name}.svg");

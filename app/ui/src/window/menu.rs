@@ -83,6 +83,7 @@ impl ChatWindow {
             ("Mute", "bell-off", |this, rid, _, _| this.mute(&rid, true))
         };
         let mut items = vec![
+            self.item("Hide", IconName::EyeOff, rid, |this, rid, window, cx| this.hide(rid, window, cx), cx),
             self.item("Open to the side", icon("columns-2"), rid, |this, rid, window, cx| {
                 this.aside(&rid, window, cx);
                 this.open_chat(rid, None, window, cx);
@@ -91,10 +92,9 @@ impl ChatWindow {
             self.item(favourite.0, favourite.1, rid, favourite.2, cx),
             self.item(mute.0, icon(mute.1), rid, mute.2, cx).disabled(self.read_only),
             self.item("Notifications…", icon("bell"), rid, |this, rid, window, cx| this.show_alerts(&rid, window, cx), cx).disabled(self.read_only),
-            self.item("Hide", IconName::EyeOff, rid, |this, rid, window, cx| this.hide(rid, window, cx), cx),
         ];
         if describes {
-            items.insert(5, self.item("Topic and announcement", icon("megaphone"), rid, |this, rid, window, cx| this.describe_chat(&rid, window, cx), cx));
+            items.push(self.item("Topic and announcement", icon("megaphone"), rid, |this, rid, window, cx| this.describe_chat(&rid, window, cx), cx));
         }
         self.show_menu(at, items, window, cx);
         self.menu_chat = Some(rid.to_owned());

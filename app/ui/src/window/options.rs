@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::{banners, fonts};
-use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 actions!(options, [ShowSettings]);
@@ -43,7 +42,7 @@ fn sign(tab: Tab) -> Icon {
     match tab {
         Tab::Told => icon("bell"),
         Tab::PopUps => icon("picture-in-picture-2"),
-        Tab::Look => Icon::new(Lucide::Palette),
+        Tab::Look => icon("palette"),
     }
 }
 

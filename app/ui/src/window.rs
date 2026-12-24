@@ -9,6 +9,7 @@ use crate::format::{short, snippet};
 use crate::icons::icon;
 use crate::looks;
 use crate::popups::{self, PopUp, Show};
+use crate::previews;
 use crate::rows::{self, Act, OnAct, Place, Row};
 use crate::settings::Settings;
 use crate::taskbar;
@@ -47,6 +48,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 mod about;
 mod alerts;
 mod arts;
+mod autoscroll;
 mod drag;
 mod forward;
 mod gifs;
@@ -64,6 +66,8 @@ mod search;
 mod sending;
 mod thread;
 mod typing;
+mod undo;
+mod viewer;
 mod within;
 mod writing;
 
@@ -87,6 +91,7 @@ pub fn keys() -> Vec<KeyBinding> {
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
         KeyBinding::new("alt-u", MarkUnread, None),
+        KeyBinding::new("ctrl-h", crate::actions::HideChat, None),
         KeyBinding::new("ctrl-m", Minimize, None),
         KeyBinding::new("escape", CloseSearch, Some("Chats")),
         KeyBinding::new("down", NextResult, Some("ChatSearch > Input")),
@@ -254,6 +259,8 @@ pub struct ChatWindow {
     giphy: Option<bool>,
     /// A picture shown large, over everything else.
     viewing: Option<File>,
+    viewer: Entity<viewer::Viewer>,
+    autoscroll: Entity<autoscroll::Autoscroll>,
 
     search: Entity<InputState>,
     /// The search lies over the window.
@@ -273,6 +280,10 @@ pub struct ChatWindow {
     drafts: HashMap<String, String>,
     unsaved: HashSet<String>,
     notice: Option<(SharedString, Instant)>,
+    /// A chat was just hidden, and that can be taken back.
+    undo: Option<undo::Undo>,
+    /// One that was taken back, to be opened where it was.
+    returning: Option<(String, Option<(usize, bool)>)>,
 
     read_only: bool,
     /// The address of the server this trial is for.
@@ -353,8 +364,8 @@ impl ChatWindow {
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, parts: parts::all(&pictures, cx), narrow: false, list_hidden: false, search,
             picker: None, smileys: Rc::default(), forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, giphy: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
-            found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
-            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, undo: None, returning: None, read_only, trial,
+            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), viewer: { let this = cx.weak_entity(); cx.new(|_| viewer::Viewer::new(this)) }, autoscroll: cx.new(|cx| autoscroll::Autoscroll::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -436,6 +447,7 @@ impl ChatWindow {
                 avatars::forget(cx);
                 self.pictures.update(cx, |p, cx| p.clear(cx));
                 (self.viewing, self.picker, self.deleting, self.finding, self.expected) = (None, None, None, None, None);
+                (self.undo, self.returning) = (None, None);
                 self.forwarding = None;
                 (self.menu, self.unsure, self.rights, self.about, self.leaving_role) = (None, None, None, None, None);
                 (self.page, self.alerting, self.preferences, self.words) = (None, None, Preferences::default(), Rc::default());
@@ -515,7 +527,7 @@ impl ChatWindow {
                 self.files.borrow_mut().downloads.insert(path, state);
             }
             Event::Refused(why) => {
-                self.expected = None;
+                (self.expected, self.returning) = (None, None);
                 self.say(why);
             }
             Event::Loading { rid, wait } => if let Some(i) = self.pane_with(&rid) {
@@ -588,6 +600,7 @@ impl ChatWindow {
         }
         self.group(cx);
         self.show_count(cx);
+        self.hidden_changed(cx);
     }
 
     /// Opens the chat the user asked for, once it is in the list.
@@ -606,21 +619,10 @@ impl ChatWindow {
     fn go_to(&mut self, rid: String, hit: Option<Message>, window: &mut Window, cx: &mut Context<Self>) {
         if self.hidden.iter().any(|r| r.rid == rid) {
             self.engine.send(Command::Show(rid.clone()));
-            (self.expected, self.notice) = (Some((rid, hit)), None);
+            (self.expected, self.notice, self.undo) = (Some((rid, hit)), None, None);
         } else {
             self.open_chat(rid, hit.as_ref(), window, cx);
         }
-    }
-
-    fn hide(&mut self, rid: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.rooms.iter().find(|r| r.rid == rid).map(|r| r.display.clone()).filter(|_| !self.read_only) else { return };
-        if let Some(i) = self.pane_with(&rid) {
-            self.close_chat(i, cx);
-            self.focus_chat(window, cx);
-        }
-        self.say(format!("{name} is hidden until someone writes there. Ctrl+K finds it."));
-        self.engine.send(Command::Hide(rid));
-        cx.notify();
     }
 
     fn group(&mut self, cx: &App) {
@@ -763,6 +765,7 @@ impl ChatWindow {
     }
 
     fn say(&mut self, what: String) {
+        self.undo = None; // the new message takes its place
         self.notice = Some((what.into(), Instant::now() + NOTICE));
     }
 
@@ -842,6 +845,7 @@ impl ChatWindow {
             Act::React { id, emoji, on } => self.engine.send(Command::React { id: id.into(), emoji, on }),
             Act::View(file) => {
                 self.viewing = Some(file);
+                self.viewer.update(cx, |v, _| v.reset());
                 self.focus.focus(window, cx);
                 cx.notify();
             }
@@ -1024,6 +1028,17 @@ impl ChatWindow {
         let list = uniform_list("chats", self.items.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_item(i, cx)).collect::<Vec<_>>()))
             .track_scroll(&self.list_scroll);
         let (done, total) = self.progress;
+        let stored = done < total && !self.leaving;
+        // Beside that count, and beside the question, there is only room for the signs.
+        let words = !stored && !self.leaving;
+        let leave = Button::new("log-out").ghost().xsmall()
+            .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)));
+        let leave = if self.leaving {
+            leave.label("Delete stored messages and log out?")
+        } else {
+            leave.icon(icon("log-out")).accessibility_label("Log out")
+                .map(|b| if words { b.label("Log out") } else { b.tooltip("Log out") })
+        };
         v_flex().id("chat-list").size_full().border_r_1().border_color(border).bg(side)
             .child(h_flex().p_2().gap_1().child(div().flex_1().min_w_0().child(self.search_button(cx))).child(self.list_options(cx)))
             .children(self.draw_connection(cx))
@@ -1032,11 +1047,10 @@ impl ChatWindow {
                 .child(div().flex_1().min_w_0().child(self.draw_profile(cx)))
                 .child(Button::new("settings").ghost().small().icon(icon("settings")).tooltip("Settings (Ctrl+,)").accessibility_label("Settings").on_click(cx.listener(|this, _, window, cx| this.show_settings(window, cx))))))
             .child(h_flex().flex_none().px_3().pb_1().gap_2().text_xs().text_color(muted)
-                .child(div().flex_1().min_w_0().truncate().when(done < total && !self.leaving, |d| d.child(format!("Stored {done} of {total}"))))
-                .child(themes::button(&self.themes))
-                .children((!self.leaving).then(actions::button)) // the question needs the room
-                .child(Button::new("log-out").ghost().xsmall().label(if self.leaving { "Delete stored messages and log out?" } else { "Log out" })
-                    .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)))))
+                .child(div().flex_1().min_w_0().truncate().when(stored, |d| d.child(format!("Stored {done} of {total}"))))
+                .child(themes::button(&self.themes, words))
+                .children((!self.leaving).then(|| actions::button(words))) // the question needs the room
+                .child(leave))
     }
 
     /// The user's photo, name and status. A click on it sets another status.
@@ -1099,26 +1113,6 @@ impl ChatWindow {
         Tools { act, me: self.session.clone().unwrap_or_default(), words: self.words.clone(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place, chat: chat.into(), forwards: !self.read_only, previews: options::previews(cx), own: self.own.clone(), animate: self.active }
     }
 
-    fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {
-        let light = hsla(0., 0., 1., 0.85);
-        let mut files = self.files.borrow_mut();
-        let (large, note) = match files.look(&file.path) {
-            Look::Here(p) => (Some(p), None),
-            Look::Coming => (None, Some("Loading…".into())),
-            Look::Failed(why) => (None, Some(why)),
-        };
-        // The small one stands in for it until then.
-        let shown = large.or_else(|| match file.picture.as_ref().map(|p| files.look(&p.path)) { Some(Look::Here(p)) => Some(p), _ => None });
-        let (saved, close) = (file.clone(), cx.listener(|this, _: &ClickEvent, _, cx| { this.viewing = None; cx.notify(); }));
-        v_flex().id("picture-large").test_support().absolute().inset_0().occlude().bg(hsla(0., 0., 0., 0.88)).text_color(light).on_click(close)
-            .child(h_flex().flex_none().h(unit(44.)).px_5().gap_3().child(div().font_semibold().truncate().child(file.name.clone()))
-                .children(note.map(|n: SharedString| div().text_xs().child(n))).child(div().flex_1())
-                .child(Button::new("save-picture").small().label("Save to Downloads").on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.act(Act::Download(saved.clone()), window, cx) })))
-                .child(div().text_xs().child("Esc closes")))
-            .child(div().flex_1().min_h_0().p_4().flex().items_center().justify_center()
-                .children(shown.map(|p| img(ImageSource::Resource(p)).image_cache(&self.pictures).object_fit(ObjectFit::ScaleDown).size_full())))
-    }
-
     fn draw_login(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
         let field = |name: &'static str, state: &Entity<InputState>| v_flex().gap_1().child(div().text_sm().child(name)).child(Input::new(state).id(name).aria_label(name));
@@ -1162,6 +1156,8 @@ impl ChatWindow {
         let t = cx.theme();
         let root = h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus);
         self.listed(root, cx)
+            // First, so that it hears of the mouse before anything else. The wheel means something else over a picture.
+            .children(self.viewing.is_none().then(|| self.autoscroll.clone()))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| if this.searching { this.end_search(window, cx) } else { this.go_to_search(window, cx) }))
             .on_action(cx.listener(|this, _: &within::FindInChat, window, cx| this.find_in_chat(window, cx)))
             .on_action(cx.listener(|this, _: &ShowEmoji, window, cx| this.toggle_emoji(window, cx)))
@@ -1179,7 +1175,7 @@ impl ChatWindow {
                 .children(self.draw_connection(cx).filter(|_| !self.list_shown()).map(|d| div().id("connection").flex_none().pt_2().child(d).test_support()))
                 .child(h_flex().flex_1().w_full().min_h_0().items_start().children((0..self.panes.len()).filter(|i| self.on_screen(*i))
                     .map(|i| div().flex_1().h_full().min_w_0().child(self.draw_pane(i, window, cx))).collect::<Vec<_>>())))
-            .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
+            .children(self.viewing.is_some().then(|| self.viewer.clone()))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, window, cx)))
             .children(self.forwarding.as_ref().map(|f| self.draw_forward(f, cx)))
             .children(self.page.as_ref().map(|p| self.draw_settings(p, cx)))

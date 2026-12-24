@@ -43,7 +43,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 9. **@names and new direct chats.** People the app knows are suggested at once. The server is asked for others after a short pause in typing. Emoji are suggested the same way after a colon and two letters.
 10. **Sending files.** With the paperclip, by dropping them on the chat, or by pasting a picture. Up to 10 at once, sent one after the other. The text goes with the first one.
 11. **Profile photos** of people, channels and private groups, in the chat list, the messages and the suggestions. Without one there are initials.
-12. **Hiding chats,** with a right click. The next message brings a chat back, as in the official client.
+12. **Hiding chats,** with a right click or Ctrl+H. An Undo button beside the message fills with colour for 10 seconds and then goes. The next message brings a chat back, as in the official client.
 13. **Who is typing,** above the message box. The app doesn't tell others when you type.
 14. **Search in one chat** with Ctrl+F. It looks at the stored messages, and says how far back they go. One click downloads the rest of the chat in the background, and what is found there appears by itself.
 15. **All actions and shortcuts** in one list with Ctrl+Shift+P. It finds them by name or by shortcut. A test fails if a shortcut is missing there.
@@ -67,15 +67,9 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 33. **Downloading a file again:** once it is on the PC, the file can be opened, shown in its folder, or downloaded once more.
 34. **An emoji selector** with the smiley beside the message box, or Ctrl+E: a search, eight groups, and the ones you use most. Reactions use the same one.
 35. **GIFs from Giphy.** Pictures that apps and bots attach from elsewhere show like the previews of links, with the same switch. `/giphy` and some words show a row of GIFs above the message box, where the arrow keys pick and Enter sends. The server is asked only at Enter, at most 5 times a minute.
-
-**To do next:**
-
-- [ ] **Hide the current chat with Ctrl+H, with an Undo button.** The button is a rectangle that shows for 10 seconds. A colour fills it from left to right as the time passes, and when it reaches the right edge the button disappears. Undo brings the chat back and opens it again where it was. "Hide" in the right-click menu and in the list of actions gets the same button. Hiding another chat meanwhile starts the 10 seconds again, for that chat. Ctrl+H is free, and the app can already hide a chat and bring one back, so the button and its timer are the new part.
-- [ ] **"Hide" first** in the right-click menu of a chat.
-- [ ] **Icons** for themes, shortcuts and logging out.
-- [ ] **Scrolling with the middle mouse button,** as in a browser: press it, move the mouse away from there, and the list or chat scrolls that way.
-- [ ] **An open picture** gets bigger and smaller with the mouse wheel, towards the mouse, and can be moved around while it is larger than the window.
-- [ ] **Releases on GitHub,** so that other people can download the app.
+36. **Scrolling with the middle mouse button,** as in a browser: press it, and the further the mouse is from there, the faster the list or chat scrolls.
+37. **Zooming in on an open picture** with the mouse wheel, towards the mouse, up to 8 times. While it is larger than the window it can be dragged.
+38. **Releases on GitHub.** Pushing a tag such as `v0.1.0` tests, builds and publishes a zip for Windows, with the text in `releases/`. A tag with `-rc.` in it becomes a pre-release.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.
 

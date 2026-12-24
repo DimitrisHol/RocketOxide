@@ -70,6 +70,7 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 | Keys | What they do |
 |---|---|
 | Ctrl+K | Search chats, people and messages, in a box over the window. Before you type, it offers the chats you talked in last. After you open a message, it still has the results |
+| Ctrl+H | Hide the open chat. For 10 seconds an Undo button brings it back |
 | Ctrl+E | Choose an emoji to write, as with the smiley beside the message box |
 | Ctrl+F | Search in the open chat. Up and Down go to newer and older messages. "Download them" fetches what is not on this PC yet |
 | Ctrl+U | Show or hide who is in the open channel, group or team. A click on someone opens the direct chat |
@@ -97,6 +98,8 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read. Most icons come with the toolkit, and the others are from [Lucide](https://lucide.dev), under its [licence](app/ui/icons/LICENSE).
 
 `/shrug`, `/tableflip`, `/unflip`, `/gimme` and `/lennyface` work as in the official client, and typing `/` shows them. `/giphy` and some words offer GIFs to choose from, where the server has the Giphy app. Other commands are not sent.
+
+The middle mouse button scrolls as in a browser. In an open picture the wheel zooms towards the mouse, and a large one can be dragged.
 
 Move the mouse over a message to react, answer in a thread, quote, forward, edit, delete, or copy it. Links, GIFs and the pictures that apps and bots attach show below the message, which the settings can switch off. Right-click a chat in the list to hide it, and for more. Right-click a message to pin it (channels, groups and teams, if the server lets you) or star it (direct chats). The pin or bookmark button at the top of a chat lists them; click one to go to it.
 

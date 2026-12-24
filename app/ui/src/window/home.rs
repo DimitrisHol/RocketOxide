@@ -89,7 +89,7 @@ impl ChatWindow {
         }
     }
 
-    pub(super) fn draw_home(&self, note: Option<SharedString>, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn draw_home(&self, note: Option<SharedString>, undo: Option<Entity<undo::Countdown>>, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let line = || div().flex_none().w_full().max_w(unit(440.)).mx_auto();
         let mut lines: Vec<AnyElement> = vec![];
@@ -102,7 +102,7 @@ impl ChatWindow {
         }
         v_flex().flex_1().min_h_0().w_full()
             .child(v_flex().id("home").flex_1().min_h_0().w_full().px_5().pt_4().pb_5().overflow_y_scroll().track_scroll(&self.home_scroll).children(lines).test_support())
-            .child(h_flex().flex_none().justify_center().px_5().pb_3().text_xs().text_color(muted).child(note.unwrap_or("Type to search, or pick a chat with the arrow keys and Enter.".into())))
+            .child(h_flex().flex_none().w_full().justify_center().gap_2().px_5().pb_3().text_xs().text_color(muted).child(div().min_w_0().child(note.unwrap_or("Type to search, or pick a chat with the arrow keys and Enter.".into()))).children(undo))
             .into_any_element()
     }
 }

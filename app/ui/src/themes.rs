@@ -1,6 +1,7 @@
 //! Colour themes: Omarchy's files (MIT, see ../themes), how they become the toolkit's colours, and the list to pick from.
 
 use crate::fonts;
+use crate::icons::icon;
 use crate::looks;
 use crate::titlebar;
 use crate::zoom::{self, unit};
@@ -534,9 +535,10 @@ impl Render for Picker {
     }
 }
 
-pub fn button(picker: &Entity<Picker>) -> Button {
+pub fn button(picker: &Entity<Picker>, words: bool) -> Button {
     let picker = picker.clone();
-    Button::new("theme").ghost().xsmall().label("Theme").tooltip("Ctrl+T")
+    Button::new("theme").ghost().xsmall().icon(icon("palette")).accessibility_label("Theme")
+        .map(|b| if words { b.label("Theme").tooltip("Ctrl+T") } else { b.tooltip("Theme (Ctrl+T)") })
         .on_click(move |_, window, cx| picker.update(cx, |p, cx| p.open(window, cx)))
 }
 

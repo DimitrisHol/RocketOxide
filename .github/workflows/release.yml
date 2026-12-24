@@ -1,8 +1,6 @@
-# NOT FINISHED, and never run. Builds when a tag like v0.1.0 is pushed, and leaves a DRAFT release for a person to
-# check and publish. The build line was tried by hand: that exe starts, needs no Visual C++ runtime and holds no
-# folder names of the PC it was built on.
-# Still missing: app/about.toml and app/about.hbs (for cargo-about), and app/EXTRA-LICENSES.txt, written by hand
-# (themes, icons, emoji names, domain list, SQLite, Rust).
+# Builds when a tag like v0.1.0 is pushed, and puts a zip on the releases page. A tag with -rc. in it becomes a
+# pre-release, any other the latest release. Pushing the tag is the decision to publish: there is no draft.
+# The text of the release is releases/<tag>.md.
 name: release
 
 on:
@@ -28,14 +26,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Tag must match the version in Cargo.toml
+      - name: Tag must match the version in Cargo.toml, and have its release notes
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match version $v" }
+          if ("v$v" -cne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match version $v" }
+          $notes = "..\releases\$env:GITHUB_REF_NAME.md"
+          if (-not (Test-Path $notes)) { throw "Write releases/$env:GITHUB_REF_NAME.md first: it is the text of the release" }
+          New-Item -ItemType Directory dist, dist\RocketOxide | Out-Null
+          Copy-Item $notes dist\RELEASE-NOTES.md
 
       - name: Rust, one fixed version
         run: |
           rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup default 1.100.1
 
       - name: Is the shader compiler there?
@@ -45,29 +48,29 @@ jobs:
           $fxc.FullName
 
       - name: Test
-        run: |
-          cargo test --workspace --locked
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        run: cargo test --workspace --locked
 
       - name: Build
         run: |
           # Static C runtime, and no folder names of the build machine inside the exe.
           $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=home --remap-path-prefix=$env:GITHUB_WORKSPACE=src"
           cargo build --release --locked --target x86_64-pc-windows-msvc -p rocketoxide
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Licence texts, package, checksums
+      - name: Licence texts
         run: |
           cargo install --locked --features cli cargo-about --version 0.9.3
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory dist, dist\RocketOxide | Out-Null
-          cargo about generate --frozen --fail -m ui\Cargo.toml -c about.toml about.hbs -o dist\RocketOxide\THIRD-PARTY-LICENSES.html
+          # cargo-about reads the manifests of every platform's libraries, and --frozen lets it download none.
+          cargo fetch --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo about generate --frozen --fail -m ui\Cargo.toml -c about.toml -o dist\RocketOxide\THIRD-PARTY-LICENSES.html about.hbs
+
+      - name: Zip and checksum
+        run: |
           Copy-Item target\x86_64-pc-windows-msvc\release\rocketoxide.exe dist\RocketOxide\RocketOxide.exe
           Copy-Item ..\LICENSE, EXTRA-LICENSES.txt dist\RocketOxide\
           $zip = "dist\RocketOxide-$env:GITHUB_REF_NAME-windows-x64.zip"
           Compress-Archive dist\RocketOxide $zip
-          # When there is an installer script: build it here and add the setup exe to dist\ and SHA256SUMS.
           "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)" |
             Set-Content dist\SHA256SUMS.txt -Encoding ascii
 
@@ -81,9 +84,10 @@ jobs:
           path: |
             app/dist/*.zip
             app/dist/SHA256SUMS.txt
+            app/dist/RELEASE-NOTES.md
           if-no-files-found: error
 
-  draft:
+  publish:
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -95,6 +99,7 @@ jobs:
           path: dist
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft
-          --title "RocketOxide $GITHUB_REF_NAME" --notes "Write the notes here before publishing."
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then kind=(--prerelease --latest=false); else kind=(--latest); fi
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --verify-tag "${kind[@]}" --title "RocketOxide $GITHUB_REF_NAME" --notes-file dist/RELEASE-NOTES.md

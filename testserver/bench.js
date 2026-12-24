@@ -115,7 +115,7 @@ const note = (r, row, value, ok = true, why = '') => { if (process.env.LOOK) con
 const shot = async (a, name) => { if (SHOTS && DRY) await a.look(path.join(SHOTS, `${a.id}-${name}.png`)).catch(e => console.log('no picture:', e.message.slice(0, 100))); else if (SHOTS) await watch.ask(`shot ${path.join(SHOTS, `${a.id}-${name}.pgm`)}`); };
 const rooms = {}, gaps = [], say = async (who, chat, text) => (await call(who, 'chat.postMessage', { channel: '#' + chat, text })).message._id;
 /** A new text each time: with the same one everywhere, two chats look alike, and changing from one to the other changes nothing on the screen. */
-const some = () => Array.from({ length: 3 + Math.random() * 9 }, () => 'plan printer order menu table invoice phone kitchen driver report monday branch update coffee window answer'.split(' ')[Math.random() * 16 | 0]).join(' ');
+const some = () => Array.from({ length: 3 + Math.random() * 9 }, () => 'plan page answer list screen phone report monday branch update coffee window network login search paper'.split(' ')[Math.random() * 16 | 0]).join(' ');
 const newest = async (me, chat) => (await call(me, `channels.messages?roomId=${rooms[chat]}&count=20`)).messages.find(m => !m.t && !m.tmid)._id;
 
 /** Starts an app and looks at its window from the first moment, in front of everything else. */

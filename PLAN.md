@@ -72,6 +72,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - [ ] **"Hide" first** in the right-click menu of a chat.
 - [ ] **Icons** for themes, shortcuts and logging out.
 - [ ] **Scrolling with the middle mouse button,** as in a browser: press it, move the mouse away from there, and the list or chat scrolls that way.
+- [ ] **An open picture** gets bigger and smaller with the mouse wheel, towards the mouse, and can be moved around while it is larger than the window.
 - [ ] **An emoji selector** at the message box, with a search.
 - [ ] **The settings page:** its parts on the left with icons, and larger, with a scroll bar that shows when there is more.
 - [ ] **Several designs for pop-ups:** the first time, the page says over the designs that several can be picked and take turns, and asks for two.

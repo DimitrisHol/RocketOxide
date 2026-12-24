@@ -1,6 +1,6 @@
 # RocketOxide: plan
 
-Updated 2026-12-22.
+Updated 2026-12-24.
 
 The app is called RocketOxide. Finished work is on `master`. Each new piece gets its own branch.
 
@@ -65,6 +65,10 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 31. **Previews of links and GIFs,** below the message, for what the server has found out about a link. A switch in the settings turns them off.
 32. **Forwarding** a message to other chats, with a comment. As in the official client, everyone there sees its text and the thumbnails of its pictures, also people who can't open the chat it came from.
 33. **Downloading a file again:** once it is on the PC, the file can be opened, shown in its folder, or downloaded once more.
+
+**To do next:**
+
+- [ ] **Hide the current chat with Ctrl+H, with an Undo button.** The button is a rectangle that shows for 10 seconds. A colour fills it from left to right as the time passes, and when it reaches the right edge the button disappears. Undo brings the chat back and opens it again where it was. "Hide" in the right-click menu and in the list of actions gets the same button. Hiding another chat meanwhile starts the 10 seconds again, for that chat. Ctrl+H is free, and the app can already hide a chat and bring one back, so the button and its timer are the new part.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.
 

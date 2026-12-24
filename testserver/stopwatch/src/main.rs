@@ -6,9 +6,9 @@
 //! `watch pid ms`: wait for that program's window. `record`, `stop`: keep pictures or stop. `settle x y w h calm max at`: wait until
 //! that part has changed since `at` and then stood still for `calm` ms, or until `max` ms are over. With 0 for `at` it need not change.
 //! `progress x y w h at`: for each picture, after how many ms it came, how much of the change in that part was done, and how many
-//! points were still different from the last picture. `frames at`: when the pictures came. `shot file`: the last picture.
+//! points were still different from the last picture. `frames at`: when the pictures came. `shot file`: the last picture. `shots folder at`: all of them.
 //! `front`: bring the window to the front. `click x y`, `move x y`, `wheel x y down`, `wheels x y down times ms`, `key ctrl-k`,
-//! `text a`: real input, refused unless that window is in front, so that it never lands in another program.
+//! `type a` (as key presses), `text a` (as finished characters): real input, refused unless that window is in front, so that it never lands in another program.
 
 use std::io::{BufRead as _, Write as _};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
@@ -145,6 +145,12 @@ fn resting(frames: &[Arc<Frame>], part: [usize; 4], at: i64, now: i64, calm: i64
     changed && now - since >= calm
 }
 
+fn save(f: &Frame, file: &str) -> bool {
+    let mut out = format!("P5\n{} {}\n255\n", f.width, f.height).into_bytes();
+    out.extend(&f.grey);
+    std::fs::write(file, out).is_ok()
+}
+
 fn input(list: &[INPUT]) { unsafe { SendInput(list, size_of::<INPUT>() as i32); } }
 
 fn mouse(x: i32, y: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -168,6 +174,18 @@ fn wanted(window: HWND, words: &[&str]) -> Option<Vec<INPUT>> {
         "move" => vec![there()?],
         "click" => vec![there()?, mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN), mouse(0, 0, 0, MOUSEEVENTF_LEFTUP)],
         "wheel" | "wheels" => vec![there()?, mouse(0, 0, -number(3)?, MOUSEEVENTF_WHEEL)],
+        // The keys a person would press for it, with their place on the keyboard, in the language that window has now.
+        "type" => {
+            let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(window, None)) };
+            let mut list = Vec::new();
+            for c in words.get(1)?.encode_utf16() {
+                let code = unsafe { VkKeyScanExW(c, layout) };
+                if !(0..256).contains(&code) { return None; } // needs Shift, or is not on this keyboard
+                let place = unsafe { MapVirtualKeyExW(code as u32, MAPVK_VK_TO_VSC, Some(layout)) } as u16;
+                list.extend([key(code as u16, place, Default::default()), key(code as u16, place, KEYEVENTF_KEYUP)]);
+            }
+            list
+        }
         "text" => words.get(1)?.encode_utf16().flat_map(|c| [key(0, c, KEYEVENTF_UNICODE), key(0, c, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]).collect(),
         "key" => {
             let codes: Vec<u16> = words.get(1)?.split('-').map(|k| match k {
@@ -181,7 +199,9 @@ fn wanted(window: HWND, words: &[&str]) -> Option<Vec<INPUT>> {
 }
 
 fn main() {
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok(); }
+    // Held for as long as this runs. If only the collecting threads had it, Windows would unload the capture service
+    // between two windows, and the next one would run into memory that is gone.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED).ok(); SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).ok(); }
     let (mut window, mut seen, mut end) = (HWND::default(), Arc::new(Mutex::new(Seen::default())), Arc::new(AtomicBool::new(true)));
     for line in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
         let words: Vec<&str> = line.split(' ').collect();
@@ -237,9 +257,15 @@ fn main() {
             }
             "frames" => format!(r#"{{"frames":[{}]}}"#, seen.lock().unwrap().frames.iter().map(|f| format!("{:.2}", since(f.at))).collect::<Vec<_>>().join(",")),
             "shot" => match &seen.lock().unwrap().last {
-                Some(f) => { let mut out = format!("P5\n{} {}\n255\n", f.width, f.height).into_bytes(); out.extend(&f.grey); let (x, y) = inside(window); format!(r#"{{"saved":{},"left":{x},"top":{y}}}"#, std::fs::write(line[5..].trim(), out).is_ok()) }
+                Some(f) => { let (x, y) = inside(window); format!(r#"{{"saved":{},"left":{x},"top":{y}}}"#, save(f, line[5..].trim())) }
                 None => r#"{"error":"no pictures"}"#.to_owned(),
             },
+            "shots" => {
+                let (folder, at) = line[6..].rsplit_once(' ').unwrap_or_default();
+                let at = at.parse::<f64>().unwrap_or(0.);
+                let saved = seen.lock().unwrap().frames.iter().filter(|f| save(f, &format!("{folder}\\{:06.0}.pgm", (f.at as f64 - at) / 10_000.))).count();
+                format!(r#"{{"saved":{saved}}}"#)
+            }
             "front" => unsafe {
                 SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).ok();
                 if GetForegroundWindow() != window {

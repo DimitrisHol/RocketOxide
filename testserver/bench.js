@@ -18,20 +18,23 @@ const until = async (f, ms = 20_000, what = f) => { const t = performance.now();
 
 /** Lines in, one answer in JSON for each. */
 const talk = (program, args) => {
-  const p = spawn(program, args, { stdio: ['pipe', 'pipe', 'inherit'] }), waiting = []; let rest = ''; p.stdout.on('data', d => { rest += d; const l = rest.split('\n'); rest = l.pop(); l.forEach(x => waiting.shift()?.(JSON.parse(x))); });
-  return { ask: line => new Promise((r, no) => { waiting.push(a => a?.error ? no(new Error(`${line.slice(0, 40)}: ${a.error}`)) : r(a)); p.stdin.write(line + '\n'); }), end: () => p.stdin.end() };
+  const p = spawn(program, args, { stdio: ['pipe', 'pipe', 'inherit'] }), waiting = []; let rest = '', over; p.stdout.on('data', d => { rest += d; const l = rest.split('\n'); rest = l.pop(); l.forEach(x => waiting.shift()?.(JSON.parse(x))); });
+  p.on('exit', (code, signal) => { over = `${path.basename(program)} ended by itself (${code ?? signal})`; for (const w of waiting.splice(0)) w({ error: over }); }); p.stdin.on('error', () => {});
+  return { ask: line => new Promise((r, no) => { const answer = a => a?.error ? no(new Error(`${line.slice(0, 40)}: ${a.error}`)) : r(a); if (over) return answer({ error: over }); waiting.push(answer); p.stdin.write(line + '\n'); }), end: () => p.stdin.end() };
 };
 /** Processor time and memory of every process that has `text` in its command line. */
 const meter = talk('powershell', ['-NoProfile', '-Command', `while ($l = [Console]::In.ReadLine()) { $n, $t = $l.Split('|'); $i = @(Get-CimInstance Win32_Process -Filter "Name='$n'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($t) } | ForEach-Object { [int]$_.ProcessId }); $p = @(Get-Process -Id $i -ErrorAction SilentlyContinue); [Console]::Out.WriteLine((ConvertTo-Json -Compress @{ time = ($p | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum; memory = ($p | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB; processes = $p.Count })) }`]);
 const watch = DRY ? { ask: async l => /^progress/.test(l) ? { changed: 1000, of: 1000, progress: [[1, 1, 0]] } : /^frames/.test(l) ? { frames: [1, 2, 3] } : /^settle/.test(l) ? sleep(+l.split(' ')[5]).then(() => ({ settled: true })) : { front: true }, end() {} } : talk(path.join(__dirname, 'stopwatch/target/release/stopwatch.exe'), []);
 const gone = f => fs.rmSync(f, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }), copy = (a, b) => { gone(b + '-part'); fs.cpSync(a, b + '-part', { recursive: true }); gone(b); fs.renameSync(b + '-part', b); };
 
+/** Another chat, which was in the list before anything was typed. As long as it is there, the search is not done. */
+const other = c => c === 'day-atlas' ? 'day-grove' : 'day-atlas';
 /** Puts back what an app had stored before the runs with nothing stored, also after a run that was cut off. */
 const restore = a => { if (fs.existsSync(a.data + '-full')) { copy(a.data + '-full', a.data); fs.rmSync(a.data + '-full', { recursive: true, force: true }); } };
 /** What both have: begin, ready (for questions), has(chat), at(chat), parts of the window, input, quit. */
 const ours = () => {
   const data = path.join(folder, 'ours'), front = path.join(folder, 'front'); fs.writeFileSync(front, ''); let w, input;
-  const middle = async s => { const e = (await w.do('find ' + s)).elements[0]; if (!e) throw new Error('not there: ' + s); return { x: e.bounds.x + e.bounds.width / 2, y: e.bounds.y + e.bounds.height / 2, ...e.bounds, left: e.bounds.x, top: e.bounds.y }; };
+  const middle = async s => { const e = (await w.do('find ' + s)).elements[0]; if (!e) throw new Error('not there: ' + s); const { x, y, width, height } = e.bounds; return { x: x + width / 2, y: y + height / 2, width, height, left: x, top: y }; };
   const a = { name: 'RocketOxide', id: 'ours', data, mark: `${path.basename(exe)}|${exe}`, get pid() { return w.app.pid; },
     begin() { w = open(exe, { data, size: `${SIZE.width}x${SIZE.height}`, extra: { RO_FORGET_LOGIN: undefined, RO_ACTIVE: front, RO_EVENTS: ports.ours + 100, RO_TEST_ROOT: a.far.certificate, GPUI_KIT_DRIVER_FOREGROUND: QUIET ? undefined : 1 } }); },
     async ready() { await until(() => w.has('id:chat-' + chats[0]), 20_000, 'the chat list'); if (QUIET) { input = net.connect(ports.ours + 100, '127.0.0.1'); await new Promise((r, no) => input.on('connect', r).on('error', no)); input.setNoDelay(true); } },
@@ -39,7 +42,7 @@ const ours = () => {
     async settle() { for (let last = -1, since = Date.now(); Date.now() - since < 20_000; await sleep(1000)) { const n = a.far.log.filter(e => /loadHistory/.test(e.path)).length; if (n !== last) { last = n; since = Date.now(); } } console.log('  chats downloaded with', a.far.log.filter(e => /loadHistory/.test(e.path)).length, 'requests'); },
     // Logged in, but with an empty store: made by the "fill" example and opened once without a connection, so that the app has encrypted it.
     async forget(me) { copy(data, data + '-full'); for (const f of fs.readdirSync(data)) fs.rmSync(path.join(data, f), { recursive: true, force: true }); execFileSync(process.env.FILL ?? path.join(path.dirname(exe), 'examples/fill.exe'), [data], { input: Object.entries({ server: a.far.site, uid: me.u, username: user }).map(([meta, value]) => JSON.stringify({ meta, value })).join('\n') }); a.far.drop(true); a.begin(); await sleep(2500); await a.quit(); a.far.drop(false); copy(data, data + '-bare'); },
-    has: c => w.has('id:chat-' + c), at: c => middle('id:chat-' + c), box: () => middle('label:Message'), finds: c => w.has(`label:"${c}" within=search-box`), shows: id => w.has('id:' + id), parts: async () => { const list = await middle('id:chat-' + chats[0]), box = await a.box(), x = list.left + list.width + 30; return { list: [0, 80, list.width, SIZE.height - 160], chat: [x, 120, SIZE.width - x - 30, box.top - 130], box: [box.left, box.top, box.width, box.height], found: [355, 204, 585, 440] }; },
+    has: c => w.has('id:chat-' + c), at: c => middle('id:chat-' + c), box: () => middle('label:Message'), finds: async c => await w.has(`label:"${c}" within=search-box`) && !await w.has(`label:"${other(c)}" within=search-box`), shows: id => w.has('id:' + id), parts: async () => { const list = await middle('id:chat-' + chats[0]), box = await a.box(), x = list.left + list.width + 30; return { list: [0, 80, list.width, SIZE.height - 160], chat: [x, 120, SIZE.width - x - 30, box.top - 130], box: [box.left, box.top, box.width, box.height], found: [355, 204, 585, 440] }; },
     quiet: { click: p => input.write(`click ${p.x} ${p.y}\n`), text: t => input.write(`key ${t}\n`), key: k => input.write(`key ${k}\n`), wheel: (p, d) => input.write(`wheel ${p.x} ${p.y} ${d}\n`) },
     look: f => w.do('screenshot ' + f.replaceAll('\\', '/')),
     async quit() { const gone = new Promise(r => w.app.on('exit', r)); w.app.stdin.write('quit\n'); await Promise.race([gone, sleep(4000)]); w.app.kill(); input?.destroy(); await sleep(300); },
@@ -66,7 +69,7 @@ const theirs = () => {
     async settle() { for (const c of chats) { await js(`(() => { const l = ${row(c)}; l.scrollIntoView({ block: 'center' }); l.click(); })()`); await sleep(7000); } },
     // It keeps its chat list in the browser's database. The browser's own store of program files and pictures stays, which helps it.
     async forget() { copy(data, data + '-full'); for (const f of fs.readdirSync(data, { recursive: true })) if (/(^|[\\/])IndexedDB$/.test(f)) fs.rmSync(path.join(data, f), { recursive: true, force: true }); copy(data, data + '-bare'); },
-    has: c => js(`!!${row(c)}`), async at(c) { await js(`(async () => { ${row(c)}.scrollIntoView({ block: 'nearest' }); await new Promise(r => setTimeout(r, 60)); })()`); return rect(row(c)); }, box: () => rect(`document.querySelector('[name=msg]')`), finds: c => js(`[...document.querySelectorAll('[role=listbox] a, [role=option]')].some(e => e.textContent.includes('${c}'))`), shows: id => js(`!!document.getElementById('${id}-content') || !!document.getElementById('${id}')`),
+    has: c => js(`!!${row(c)}`), async at(c) { await js(`(async () => { ${row(c)}.scrollIntoView({ block: 'nearest' }); await new Promise(r => setTimeout(r, 60)); })()`); return rect(row(c)); }, box: () => rect(`document.querySelector('[name=msg]')`), finds: c => js(`(l => l.some(t => t.includes('${c}')) && !l.some(t => t.includes('${other(c)}')))([...document.querySelectorAll('[role=listbox] a, [role=option]')].map(e => e.textContent))`), shows: id => js(`!!document.getElementById('${id}-content') || !!document.getElementById('${id}')`),
     parts: async () => { const nav = await rect(`${row(chats[0])}.closest('nav, [role=navigation], .rcx-sidebar-v2, aside') ?? document.querySelector('nav')`), item = await rect(row(chats[0])), box = await a.box(), x = item.left + item.width + 30; return { list: [item.left, Math.max(nav.top, 80), item.width, SIZE.height - 200], chat: [x, 120, SIZE.width - x - 40, box.top - 135], box: [box.left, box.top, box.width, box.height], found: [offset.x + 372, offset.y + 42, 618, 440] }; },
     quiet: {
       click: p => { const e = { x: p.x - offset.x, y: p.y - offset.y, button: 'left', clickCount: 1 }; page('Input.dispatchMouseEvent', { type: 'mousePressed', ...e }); page('Input.dispatchMouseEvent', { type: 'mouseReleased', ...e }); }, text: t => page('Input.dispatchKeyEvent', { type: 'keyDown', text: t, key: t }).then(() => page('Input.dispatchKeyEvent', { type: 'keyUp', key: t })),
@@ -77,7 +80,7 @@ const theirs = () => {
 };
 
 /** Input, real or handed over. Says when it left, on the stopwatch's clock. */
-const act = async (a, what, ...x) => { if (QUIET) { const at = clock(); a.quiet[what](...x); return at; } const p = x[0]; return (await watch.ask(what === 'click' ? `click ${p.x} ${p.y}` : `${what} ${p}`)).at; };
+const act = async (a, what, ...x) => { if (QUIET) { const at = clock(); a.quiet[what](...x); return at; } const p = x[0]; return (await watch.ask(what === 'click' ? `click ${p.x} ${p.y}` : `${what === 'text' ? 'type' : what} ${p}`)).at; };
 /** Many small steps of the wheel, one for each picture the screen can show, so that no app looks smooth or rough only because of the steps. */
 const wheels = async (a, p, down, times) => { if (!QUIET) return watch.ask(`wheels ${p.x} ${p.y} ${down} ${times} 16`); const at = clock(); for (let i = 0; i < times; i++) { a.quiet.wheel(p, down); await sleep(16); } return { at, end: clock() }; };
 const points = part => part.map(Math.round).join(' '), settle = async (part, calm, max, at = 0) => (await watch.ask(`settle ${points(part)} ${calm} ${max} ${at}`)).settled;
@@ -86,16 +89,17 @@ const read = (part, at) => watch.ask(`progress ${points(part)} ${at}`).catch(e =
 /** Does something, and waits until that part of the window has changed, stands still for `calm` ms and has what was waited for. Then it says after how many ms
  * it first looked as it did in the end: half, nearly (90%) and entirely (99%), and since when it stayed so. Not ok if too little changed or it isn't there. */
 const timed = async (part, { calm = 1000, max = 10_000, least = 0.005, few, wait, there }, doing) => {
-  await watch.ask('record'); const at = await doing(); let ok = true;
+  await watch.ask('record'); const at = await doing(); let ok = true, why = '';
   if (wait) await sleep(wait); else {
-    ok = await settle(part, calm, max, at);
-    if (there && !await there()) { ok = false; while (!ok && (clock() - at) / 1e4 < max) { await sleep(500); ok = await there(); } ok &&= await settle(part, calm, calm * 5, at); }
+    ok = await settle(part, calm, max, at); if (!ok) why = 'nothing changed, or it never came to rest. ';
+    if (there && !await there()) { ok = false; why += 'Not there at once. '; while (!ok && (clock() - at) / 1e4 < max) { await sleep(500); ok = await there(); } if (!ok) why += 'Never there. '; ok &&= await settle(part, calm, calm * 5, at); }
   }
   await watch.ask('stop'); const { progress, changed, of } = await read(part, at), first = share => progress.find(([, p]) => p >= share)?.[0] ?? null;
-  return { ok: ok && changed >= (few ?? least * of), half: first(0.5), near: first(0.9), full: first(0.99), still: progress[Math.min(progress.length - 1, progress.findLastIndex(([, p]) => p < 0.99) + 1)]?.[0] ?? null };
+  if (changed < (few ?? least * of)) { ok = false; why += `Only ${changed} of ${of} points changed. `; }
+  return { ok, why: `${why}${progress.length} pictures, ${changed} of ${of} points, 90% after ${first(0.9)} ms, at rest after ${progress.at(-1)?.[0]} ms`, half: first(0.5), near: first(0.9), full: first(0.99), still: progress[Math.min(progress.length - 1, progress.findLastIndex(([, p]) => p < 0.99) + 1)]?.[0] ?? null };
 };
 /** Keeps a value, or counts the try as failed. */
-const note = (r, row, value, ok = true) => { (r.tried[row] ??= 0); r.tried[row]++; (r[row] ??= []); if (ok && value != null) r[row].push(value); else console.log(`  ${r.name}, ${row}: failed`); };
+const note = (r, row, value, ok = true, why = '') => { (r.tried[row] ??= 0); r.tried[row]++; (r[row] ??= []); if (ok && value != null) r[row].push(value); else console.log(`  ${r.name}, ${row}: failed. ${why}`); };
 const shot = async (a, name) => { if (SHOTS && DRY) await a.look(path.join(SHOTS, `${a.id}-${name}.png`)).catch(e => console.log('no picture:', e.message.slice(0, 100))); else if (SHOTS) await watch.ask(`shot ${path.join(SHOTS, `${a.id}-${name}.pgm`)}`); };
 const rooms = {}, gaps = [], say = async (who, chat, text) => (await call(who, 'chat.postMessage', { channel: '#' + chat, text })).message._id;
 const newest = async (me, chat) => (await call(me, `channels.messages?roomId=${rooms[chat]}&count=20`)).messages.find(m => !m.t && !m.tmid)._id;
@@ -108,13 +112,15 @@ const begin = async a => {
 const openChat = async (a, r, me, chat, rows, pace, name) => {
   const from = performance.now(), id = await newest(me, chat), place = await a.at(chat), n = a.far.log.length, t = await timed(r.parts.chat, { least: 0.01, there: () => a.shows(id) }, () => act(a, 'click', place));
   // With nothing stored, a chat our app has already fetched by itself doesn't count.
-  const early = r.bare && a.id === 'ours' && !a.far.log.slice(n).some(e => /loadHistory/.test(e.path)); if (early) r.early++; else if (rows) { note(r, rows[0], t.near, t.ok); if (rows[1]) note(r, rows[1], t.full, t.ok); }
+  const early = r.bare && a.id === 'ours' && !a.far.log.slice(n).some(e => /loadHistory/.test(e.path)); if (early) r.early++; else if (rows) { note(r, rows[0], t.near, t.ok, t.why); if (rows[1]) note(r, rows[1], t.full, t.ok, t.why); }
   await shot(a, `${name}-${chat}`); await sleep(Math.max(0, pace - (performance.now() - from)));
 };
+/** The official app opens the last chat again when it starts, so that is made one that isn't measured. */
+const park = async a => { await a.ready(); if (!QUIET) { await watch.ask(`watch ${a.pid} 15000`); await watch.ask('front'); } await act(a, 'click', await a.at('day-atlas')); await sleep(3000); };
 /** One start until the chat list is as the server has it, and two chats right after it. Someone wrote in `news` while the app was closed, so that chat has to move
  * above `top`, which was the first one before. The list counts as right when at most 0.1% of its points still differ from the end: a single row in the wrong place is more. */
 const short = async (a, r, me, news, top, two, kind) => {
-  if (r.bare) copy(a.data + '-bare', a.data); const { list } = r.parts, from = a.far.log.length, at = await begin(a), ok = await settle(list, 4000, 25_000); await a.ready(); const still = await settle(list, 1000, 25_000); await watch.ask('stop'); const { progress, of } = await read(list, at); const fetched = a.far.log.slice(from).reduce((n, e) => n + (e.bytes ?? 0), 0) / 1024; await shot(a, `${kind}-start`);
+  if (r.bare) copy(a.data + '-bare', a.data); const { list } = r.parts, from = a.far.log.length, at = await begin(a), ok = await settle(list, 4000, 25_000); await a.ready(); const still = await settle(list, 1000, 25_000); await watch.ask('stop'); const { progress, of } = await read(list, at); const fetched = a.far.log.slice(from).reduce((n, e) => n + (e.bytes ?? 0), 0) / 1024; await shot(a, `${kind}-start`); if (process.env.LOOK) { fs.mkdirSync(path.join(process.env.LOOK, `${a.id}-${kind}`), { recursive: true }); await watch.ask(`shots ${path.join(process.env.LOOK, `${a.id}-${kind}`)} ${at}`); } if (process.env.LOOK) console.log(a.name, kind, 'points left of', of, progress.filter(([, , l], i, all) => i === all.length - 1 || l !== all[i + 1][2]).map(([t, , l]) => `${Math.round(t)}:${l}`).join(' '));
   const moved = (await a.at(news)).top < (await a.at(top)).top; note(r, 'start', progress.find(([, , left]) => left <= of / 1000)?.[0], ok && still && moved); note(r, 'startKB', fetched);
   for (const c of two) await openChat(a, r, me, c, ['open', 'openAll'], 2500, kind); note(r, 'memory', (await meter.ask(a.mark)).memory); await a.quit(); await sleep(1000);
 };
@@ -126,14 +132,14 @@ const session = async (a, r, me, ada, half) => {
   // A lost connection, three times and apart from each other: our app waits longer before each attempt, and forgets that only after a minute's connection.
   const outage = async seconds => {
     if (!do_('offline')) return; await sleep(QUICK ? 0 : Math.max(0, connected + 62_000 - Date.now())); await openChat(a, r, me, mine[1], null, 1500, 'session'); await openChat(a, r, me, mine[0], null, 1500, 'session'); a.far.drop(true); await sleep(QUICK ? 4000 : seconds * 1000);
-    const id = await say(ada, mine[0], `written while the connection was gone for ${seconds} seconds`); await sleep(300); const t = await timed(chat, { max: 60_000, there: () => a.shows(id) }, async () => { a.far.drop(false); return clock(); }); connected = Date.now(); note(r, 'offline', t.near, t.ok); await shot(a, 'back');
+    const id = await say(ada, mine[0], `written while the connection was gone for ${seconds} seconds`); await sleep(300); const t = await timed(chat, { max: 60_000, there: () => a.shows(id) }, async () => { a.far.drop(false); return clock(); }); connected = Date.now(); note(r, 'offline', t.near, t.ok, t.why); await shot(a, 'back');
   };
   // Typed at a person's speed. What counts is how long after the last letter the results stop changing, or 0 if they were already right.
-  if (do_('find')) for (const word of find.slice(0, n(4))) { await act(a, 'key', 'ctrl-k'); await sleep(900); let typed = 0; const t = await timed(found, { least: 0.002, there: () => a.finds('day-' + word) }, async () => { let first; for (const l of word) { if (first) await sleep(110); const at = await act(a, 'text', l); first ??= at; typed = (at - first) / 1e4; } return first; }); note(r, 'find', t.still === null ? null : Math.max(0, t.still - typed), t.ok); await shot(a, 'find-' + word); await act(a, 'key', 'escape'); await sleep(200); await act(a, 'key', 'escape'); await sleep(500); }
+  if (do_('find')) for (const word of find.slice(0, n(4))) { await act(a, 'key', 'ctrl-k'); await sleep(900); let typed = 0; const t = await timed(found, { least: 0.002, there: () => a.finds('day-' + word) }, async () => { let first; for (const l of word) { if (first) await sleep(110); const at = await act(a, 'text', l); first ??= at; typed = (at - first) / 1e4; } return first; }); note(r, 'find', t.still === null ? null : Math.max(0, t.still - typed), t.ok, t.why); await shot(a, 'find-' + word); await act(a, 'key', 'escape'); await sleep(200); await act(a, 'key', 'escape'); await sleep(500); }
   await outage(6); await act(a, 'click', await a.box()); await sleep(500);
-  if (do_('type')) { for (let i = 0; i < n(20); i++) { const t = await timed(box, { wait: 230 + Math.random() * 60, few: 12 }, () => act(a, 'text', 'mwnmwhum'[i % 8])); note(r, 'letter', t.half, t.ok); } await shot(a, 'typed'); }
-  if (do_('send')) for (let i = 0; i < n(5); i++) { const old = await newest(me, mine[0]); for (const l of 'ok') await act(a, 'text', l); await sleep(300); const t = await timed(chat, { there: async () => { const id = await newest(me, mine[0]); return id !== old && a.shows(id); } }, () => act(a, 'key', 'enter')); note(r, 'send', t.near, t.ok); await shot(a, 'sent'); }
-  if (do_('receive')) for (let i = 0; i < n(5); i++) { let id; const t = await timed(chat, { there: () => a.shows(id) }, async () => { const at = clock(); id = await say(ada, mine[0], `a new message ${i} for everybody here`); return at; }); note(r, 'receive', t.near, t.ok); }
+  if (do_('type')) { for (let i = 0; i < n(20); i++) { const t = await timed(box, { wait: 230 + Math.random() * 60, few: 12 }, () => act(a, 'text', 'mwnmwhum'[i % 8])); note(r, 'letter', t.half, t.ok, t.why); } await shot(a, 'typed'); }
+  if (do_('send')) for (let i = 0; i < n(5); i++) { const old = await newest(me, mine[0]); for (const l of 'ok') await act(a, 'text', l); await sleep(300); const t = await timed(chat, { there: async () => { const id = await newest(me, mine[0]); return id !== old && a.shows(id); } }, () => act(a, 'key', 'enter')); note(r, 'send', t.near, t.ok, t.why); await shot(a, 'sent'); }
+  if (do_('receive')) for (let i = 0; i < n(5); i++) { let id; const t = await timed(chat, { there: () => a.shows(id) }, async () => { const at = clock(); id = await say(ada, mine[0], `a new message ${i} for everybody here`); return at; }); note(r, 'receive', t.near, t.ok, t.why); }
   // In a chat nobody writes to, and never as far as its end, or an app with nothing left to show would look as if it stood still.
   if (do_('scroll')) await openChat(a, r, me, 'day-cedar', null, 2500, 'session'); if (do_('scroll')) for (let i = 0; i < n(6); i++) {
     const p = { x: chat[0] + chat[2] / 2, y: chat[1] + chat[3] / 2 }; await watch.ask('record'); const { at, end } = await wheels(a, p, i % 2 ? 40 : -40, i % 2 ? 20 : 25), took = (end - at) / 1e4, ok = await settle(chat, 500, 5000, at); await watch.ask('stop');
@@ -154,7 +160,7 @@ const session = async (a, r, me, ada, half) => {
     for (const a of apps) if (!fs.existsSync(path.join(folder, a.id + '.ready'))) { console.log('getting ready:', a.name); await a.signIn(); await a.settle(); await a.quit(); fs.writeFileSync(path.join(folder, a.id + '.ready'), ''); }
     if (process.env.PREPARE) return;
     // Both get up to date first, and say where things are.
-    for (const a of apps) { const r = out[a.name] = blank(a); await a.signIn(); await a.ready(); if (!QUIET) { await watch.ask(`watch ${a.pid} 15000`); await watch.ask('front'); } await act(a, 'click', await a.at(chats[1])); await sleep(3000); r.parts = await a.parts(); await a.quit(); console.log(a.name, JSON.stringify(r.parts, (k, v) => typeof v === 'number' ? Math.round(v) : v)); }
+    for (const a of apps) { const r = out[a.name] = blank(a); await a.signIn(); await park(a); r.parts = await a.parts(); await a.quit(); console.log(a.name, JSON.stringify(r.parts, (k, v) => typeof v === 'number' ? Math.round(v) : v)); }
     // The same short start three ways, to see where the time goes: as it is, with the server next door, and with nothing stored in either app.
     // The news go round in five chats, always the one furthest down, so that it has to move past the others.
     const news = ['haven', 'iris', 'juno', 'koala', 'lotus'].map(n => 'day-' + n).sort((x, y) => latest[x] - latest[y]), pairs = [['birch', 'cedar'], ['delta', 'ember'], ['cedar', 'fjord'], ['ember', 'birch'], ['fjord', 'delta'], ['birch', 'ember']].map(p => p.map(n => 'day-' + n));
@@ -164,7 +170,7 @@ const session = async (a, r, me, ada, half) => {
     for (const a of apps) out[a.name].refused = a.far.refused;
     for (const [kind, roundTrip] of [['near', 0], ['bare', 135]]) if (want(kind)) {
       await far(roundTrip); for (const a of apps) out[a.name][kind] = blank(a, { parts: out[a.name].parts, bare: kind === 'bare' });
-      try { if (kind === 'bare') for (const a of apps) await a.forget(me); await starts(kind, 5); } finally { for (const a of apps) { out[a.name][kind].refused = a.far.refused; if (kind === 'bare') { await a.quit().catch(() => {}); restore(a); } } }
+      try { if (kind === 'bare') for (const a of apps) { a.begin(); await park(a); await a.quit(); await a.forget(me); } await starts(kind, 5); } finally { for (const a of apps) { out[a.name][kind].refused = a.far.refused; if (kind === 'bare') { await a.quit().catch(() => {}); restore(a); } } }
     }
   } catch (e) { out.stopped = e.message; console.log('STOPPED', e.message); for (const a of apps) { if (SHOTS) await shot(a, 'stopped').catch(() => {}); await a.quit?.().catch(() => {}); } } finally {
     const quickest = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 4)]; out.about = { pictures: quickest ? Math.round(1000 / quickest) : null, date: new Date().toISOString().slice(0, 10), minutes: Math.round((Date.now() - from) / 60_000), quick: !!QUICK, quiet: !!QUIET, official: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-Item '${OFFICIAL}').VersionInfo.ProductVersion`]).toString().trim(), pc: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Processor).Name.Trim() + ', ' + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) + ' GB, ' + ((Get-CimInstance Win32_VideoController).CurrentRefreshRate | Select-Object -First 1) + ' Hz, ' + (Get-CimInstance Win32_OperatingSystem).Caption`]).toString().trim() };

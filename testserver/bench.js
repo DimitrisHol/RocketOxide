@@ -114,6 +114,8 @@ const timed = async (part, { calm = 1000, max = 10_000, least = 0.005, few, wait
 const note = (r, row, value, ok = true, why = '') => { if (process.env.LOOK) console.log(r.name, row, Math.round(value), ok ? 'ok' : 'FAILED', 'look', looks); (r.tried[row] ??= 0); r.tried[row]++; (r[row] ??= []); if (ok && value != null) r[row].push(value); else console.log(`  ${r.name}, ${row}: failed. ${why}`); };
 const shot = async (a, name) => { if (SHOTS && DRY) await a.look(path.join(SHOTS, `${a.id}-${name}.png`)).catch(e => console.log('no picture:', e.message.slice(0, 100))); else if (SHOTS) await watch.ask(`shot ${path.join(SHOTS, `${a.id}-${name}.pgm`)}`); };
 const rooms = {}, gaps = [], say = async (who, chat, text) => (await call(who, 'chat.postMessage', { channel: '#' + chat, text })).message._id;
+/** A new text each time: with the same one everywhere, two chats look alike, and changing from one to the other changes nothing on the screen. */
+const some = () => Array.from({ length: 3 + Math.random() * 9 }, () => 'plan printer order menu table invoice phone kitchen driver report monday branch update coffee window answer'.split(' ')[Math.random() * 16 | 0]).join(' ');
 const newest = async (me, chat) => (await call(me, `channels.messages?roomId=${rooms[chat]}&count=20`)).messages.find(m => !m.t && !m.tmid)._id;
 
 /** Starts an app and looks at its window from the first moment, in front of everything else. */
@@ -172,6 +174,7 @@ const session = async (a, r, me, ada, half) => {
   fs.mkdirSync(folder, { recursive: true }); if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true }); const ada = await login('ada.dayton'), me = await login(user, env.TESTER_PASS), apps = (process.env.FIRST === 'theirs' ? [theirs(), ours()] : [ours(), theirs()]).filter(a => !process.env.APP || a.id === process.env.APP), out = {}, from = Date.now();
   const far = async roundTrip => { for (const a of apps) { a.far?.close(); a.far = await farServer({ port: ports[a.id], roundTrip }); } }, blank = (a, more) => ({ name: a.name, tried: {}, early: 0, refused: 0, ...more }), turns = i => i % 2 ? [...apps].reverse() : apps;
   const latest = {}; for (const r of (await call(me, 'rooms.get')).update) if (chats.includes(r.name)) { rooms[r.name] = r._id; latest[r.name] = +new Date(r.lastMessage?.ts?.$date ?? r.lastMessage?.ts ?? 0); }
+  for (const n of ['haven', 'iris', 'juno', 'koala', 'lotus']) { for (let i = 0; i < 12; i++) await say(ada, 'day-' + n, some()); latest['day-' + n] = Date.now(); }
   let top = chats.reduce((x, y) => latest[y] > latest[x] ? y : x);
   try {
     apps.forEach(restore); await site(`https://localhost:${ports.theirs}`); await far(135);
@@ -182,7 +185,7 @@ const session = async (a, r, me, ada, half) => {
     // The same short start three ways, to see where the time goes: as it is, with the server next door, and with nothing stored in either app.
     // The news go round in five chats, always the one furthest down, so that it has to move past the others.
     const news = ['haven', 'iris', 'juno', 'koala', 'lotus'].map(n => 'day-' + n).sort((x, y) => latest[x] - latest[y]), pairs = [['birch', 'cedar'], ['delta', 'ember'], ['cedar', 'fjord'], ['ember', 'birch'], ['fjord', 'delta'], ['birch', 'ember']].map(p => p.map(n => 'day-' + n));
-    const starts = async (kind, times) => { for (let i = 0; i < (QUICK ? 1 : times); i++) { const next = news.shift(); news.push(next); await say(ada, next, 'written while the app was closed'); await sleep(400); for (const a of turns(i)) await short(a, kind === 'far' ? out[a.name] : out[a.name][kind], me, next, top, pairs[i], kind); top = next; } console.log(`${kind}: starts done, refused by the server: ${apps.map(a => `${a.name} ${a.far.refused}`).join(', ')}`); }, want = p => !only || only.includes(p);
+    const starts = async (kind, times) => { for (let i = 0; i < (QUICK ? 1 : times); i++) { const next = news.shift(); news.push(next); await say(ada, next, some()); await sleep(400); for (const a of turns(i)) await short(a, kind === 'far' ? out[a.name] : out[a.name][kind], me, next, top, pairs[i], kind); top = next; } console.log(`${kind}: starts done, refused by the server: ${apps.map(a => `${a.name} ${a.far.refused}`).join(', ')}`); }, want = p => !only || only.includes(p);
     if (want('start')) await starts('far', 6);
     if (!only || only.some(p => !['start', 'near', 'bare'].includes(p))) for (const half of QUICK ? [0] : [0, 1]) { for (const a of turns(half)) { await session(a, out[a.name], me, ada, half); console.log(`${a.name}: session ${half + 1} done, refused by the server so far: ${a.far.refused}${a.far.refused ? ` (${[...new Set(a.far.log.filter(e => e.status === 429).map(e => e.path))].join(', ') || 'over the live connection'})` : ''}`); } top = half ? 'day-grove' : 'day-atlas'; }
     for (const a of apps) out[a.name].refused = a.far.refused;

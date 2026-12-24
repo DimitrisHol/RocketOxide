@@ -240,6 +240,8 @@ impl Palette {
         set(&mut c.foreground, self.foreground);
         set(&mut c.border, self.border);
         set(&mut c.input, self.input);
+        // A switch that is off. The toolkit's own choice is nearly the page's colour.
+        set(&mut c.switch, self.input);
         set(&mut c.ring, self.accent);
         set(&mut c.caret, self.caret);
         set(&mut c.link, self.accent);
@@ -293,7 +295,8 @@ fn apply(choice: Choice, window: &mut Window, cx: &mut App) {
 fn colour(choice: Choice, window: &mut Window, cx: &mut App) {
     let Some(i) = choice else {
         let registry = ThemeRegistry::global(cx);
-        let (light, dark) = (registry.default_light_theme().clone(), registry.default_dark_theme().clone());
+        let light = with_switch(registry.default_light_theme(), WINDOWS_LIGHT);
+        let dark = with_switch(registry.default_dark_theme(), WINDOWS_DARK);
         let theme = Theme::global_mut(cx);
         (theme.light_theme, theme.dark_theme) = (light, dark);
         return Theme::sync_system_appearance(Some(window), cx);
@@ -304,6 +307,16 @@ fn colour(choice: Choice, window: &mut Window, cx: &mut App) {
     // The toolkit makes a configured selected row see-through, so it is set again. In a step of
     // its own, or the toolkit would take an unchanged colour for one that was never set.
     Theme::update(cx, |theme| theme.list_active = rgb(palette.selected.number()).into());
+}
+
+/// A switch that is off, on the toolkit's own light and dark themes, which "Follow Windows" uses.
+const WINDOWS_LIGHT: &str = "#8a8a8a";
+const WINDOWS_DARK: &str = "#6b6b6b";
+
+fn with_switch(theme: &Rc<ThemeConfig>, colour: &'static str) -> Rc<ThemeConfig> {
+    let mut theme = theme.as_ref().clone();
+    theme.colors.switch = Some(colour.into());
+    Rc::new(theme)
 }
 
 /// Puts the chosen theme on screen: at the start, and again when Windows switches between light and dark.
@@ -571,6 +584,10 @@ mod tests {
             need("input border", p.input, p.background, 3.);
             need("input border on the side list", p.input, p.side, 3.);
             need("caret", p.caret, p.background, 3.);
+            // A switch that is off, and its knob, which has the background's colour.
+            let switch = p.config(slug.into()).colors.switch.and_then(|c| Rgb::parse(&c)).unwrap();
+            need("switch that is off", switch, p.background, 3.);
+            need("switch that is off on the side list", switch, p.side, 3.);
             need("selected row", p.selected, p.side, 1.25);
             need("hovered row", p.hover, p.side, 1.1);
             need("side list", p.side, p.background, 1.05);
@@ -583,6 +600,10 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // The backgrounds of the toolkit's own two themes.
+        for (switch, page) in [(WINDOWS_LIGHT, "#ffffff"), (WINDOWS_DARK, "#0a0a0a")] {
+            assert!(contrast(Rgb::parse(switch).unwrap(), Rgb::parse(page).unwrap()) >= 3.);
+        }
     }
 
     #[test]

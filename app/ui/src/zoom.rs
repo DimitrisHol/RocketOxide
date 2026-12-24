@@ -12,9 +12,10 @@ pub fn keys() -> [KeyBinding; 4] {
 }
 
 const SETTING: &str = "text_size";
-const NORMAL: f32 = 16.;
 /// What the toolkit measures everything in, in pixels. Most text is a little smaller than that.
-const SIZES: [f32; 10] = [12., 13., 14., 15., NORMAL, 17., 18., 20., 22., 24.];
+const NORMAL: f32 = 16.;
+pub const SMALLEST: f32 = 12.;
+pub const LARGEST: f32 = 24.;
 
 /// So many pixels with text of the normal size.
 pub fn unit(pixels: f32) -> Rems {
@@ -26,28 +27,30 @@ pub fn scale(window: &Window) -> f32 {
     f32::from(window.rem_size()) / NORMAL
 }
 
-/// The place in the list of sizes. Whatever is in the settings, it is one of them.
-fn at(saved: Option<&str>) -> usize {
-    let size = saved.and_then(|s| s.parse().ok()).filter(|s: &f32| s.is_finite()).unwrap_or(NORMAL);
-    let off = |i: &usize| (SIZES[*i] - size).abs();
-    (0..SIZES.len()).min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(0)
+/// The size there is nearest to what someone typed, or none for what is no number.
+pub fn number(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().filter(|s| s.is_finite()).map(|s| s.round().clamp(SMALLEST, LARGEST))
 }
 
-fn step(from: usize, by: isize) -> usize {
-    from.saturating_add_signed(by).min(SIZES.len() - 1)
+/// Whatever is in the settings, it is one of the sizes.
+pub fn saved(cx: &App) -> f32 {
+    Settings::get(SETTING, cx).and_then(number).unwrap_or(NORMAL)
 }
 
 /// Themes don't know about it, so it follows each of them.
 pub fn apply_saved(cx: &mut App) {
-    let size = px(SIZES[at(Settings::get(SETTING, cx))]);
+    let size = px(saved(cx));
     Theme::update(cx, |theme| theme.font_size = size);
+}
+
+pub fn set(size: f32, cx: &mut App) {
+    Settings::set(SETTING, &size.clamp(SMALLEST, LARGEST).to_string(), cx);
+    apply_saved(cx);
 }
 
 /// One size up or down, or with `None` back to normal.
 pub fn change(by: Option<isize>, cx: &mut App) {
-    let next = by.map_or(NORMAL, |by| SIZES[step(at(Settings::get(SETTING, cx)), by)]);
-    Settings::set(SETTING, &next.to_string(), cx);
-    apply_saved(cx);
+    set(by.map_or(NORMAL, |by| saved(cx) + by as f32), cx);
 }
 
 #[cfg(test)]
@@ -56,12 +59,8 @@ mod tests {
     use core::prelude::v1::test; // not the toolkit's own #[test]
 
     #[test]
-    fn sizes_go_up_and_down_and_stop_at_the_ends() {
-        let normal = at(None);
-        assert_eq!(SIZES[normal], NORMAL);
-        assert_eq!([at(Some("16")), at(Some("nonsense")), at(Some("NaN"))], [normal; 3]);
-        assert_eq!([SIZES[at(Some("900"))], SIZES[at(Some("-3"))]], [24., 12.]);
-        assert_eq!([SIZES[step(normal, 1)], SIZES[step(normal, -1)]], [17., 15.]);
-        assert_eq!([step(0, -1), step(SIZES.len() - 1, 1)], [0, SIZES.len() - 1]);
+    fn what_is_typed_or_saved_becomes_a_size() {
+        assert_eq!(["16", " 13 ", "19.4", "900", "-3"].map(number), [16., 13., 19., 24., 12.].map(Some));
+        assert_eq!(["", "nonsense", "NaN", "inf", "1x"].map(number), [None; 5]);
     }
 }

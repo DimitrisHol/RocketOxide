@@ -125,8 +125,12 @@ impl Render for Problem {
     }
 }
 
+/// Until then a start or a new connection goes without a word. The bar would push the chat list down and up again, just when
+/// someone wants to click in it.
+const PATIENT: Duration = Duration::from_secs(3);
+
 enum Connection {
-    Connecting,
+    Connecting { since: Instant },
     Online,
     Offline { until: Instant },
     Stopped(SharedString),
@@ -336,7 +340,7 @@ impl ChatWindow {
         let pictures = cx.new(|_| files::Kept::default());
         let preferences = store.preferences().unwrap_or_default();
         Self {
-            engine, store, session: None, me: String::new(), connection: Connection::Connecting, login, rooms: vec![], own: Rc::default(), hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
+            engine, store, session: None, me: String::new(), connection: Connection::Connecting { since: Instant::now() }, login, rooms: vec![], own: Rc::default(), hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, parts: parts::all(&pictures, cx), narrow: false, list_hidden: false, search,
             picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
@@ -386,7 +390,7 @@ impl ChatWindow {
                         cx.notify();
                     }
                     let over = this.notice.take_if(|(_, until)| *until <= Instant::now()).is_some();
-                    if this.forget_typing() || over || this.panes.iter().any(|p| p.loading.is_some()) || matches!(this.connection, Connection::Offline { .. }) {
+                    if this.forget_typing() || over || this.panes.iter().any(|p| p.loading.is_some()) || matches!(this.connection, Connection::Offline { .. } | Connection::Connecting { .. }) {
                         cx.notify();
                     }
                 });
@@ -433,7 +437,7 @@ impl ChatWindow {
                 self.members.clear();
                 self.kept.clear();
             }
-            Event::Connecting => self.connection = Connection::Connecting,
+            Event::Connecting => if !matches!(self.connection, Connection::Connecting { .. }) { self.connection = Connection::Connecting { since: Instant::now() } },
             Event::Online => {
                 self.connection = Connection::Online;
                 self.files.borrow_mut().try_again();
@@ -1035,7 +1039,8 @@ impl ChatWindow {
         let t = cx.theme();
         let (text, stopped): (SharedString, bool) = match &self.connection {
             Connection::Online => return None,
-            Connection::Connecting => ("Connecting…".into(), false),
+            Connection::Connecting { since } if since.elapsed() < PATIENT => return None,
+            Connection::Connecting { .. } => ("Connecting…".into(), false),
             Connection::Offline { until } => (match until.saturating_duration_since(Instant::now()).as_secs() {
                 0 => "Offline. Connecting…".to_owned(),
                 s => format!("Offline. Trying again in {s} s."),

@@ -173,11 +173,11 @@ Processor time for small things, before and after the window was drawn in parts 
 | One step of the mouse wheel over the chat list | 8.2 ms | 2.5 ms |
 | Opening a chat | 9.1 ms | 7.8 ms |
 
-After a start, the chat list is up to date 205 ms after the app is opened, instead of 940 ms before (test server, with the delay).
+After a start, the chat list is up to date 205 ms after the app is opened, instead of 940 ms before (test server, with the delay). That was the app's own clock with another set-up. By the benchmark's stopwatch, from starting the program to the picture on the screen and over https, it is 0.65 s.
 
 A newer drawing engine (`gpui-fast` 0.1.24) was tried and dropped: it crashed while scrolling through messages.
 
-Memory: 72 MB after logging in, 89 MB after opening 100 chats and scrolling far back. The official desktop app was measured at about 1,489 MB, but after running for a day and a half, so the two can't be compared directly. The benchmark measures both after the same work. While idle, the app uses about 1% of one processor core, for the blinking cursor.
+Memory: 72 MB after logging in, 89 MB after opening 100 chats and scrolling far back. The official desktop app was measured at about 1,489 MB, but after running for a day and a half, so the two can't be compared directly. The benchmark measured both after the same start and two chats: 81 MB and 966 MB. While idle in front, the app uses about 2% of one processor core. How much of it is the blinking cursor has not been measured.
 
 ## Server safety
 
@@ -219,7 +219,7 @@ In the `testserver` folder. Rocket.Chat 8.5.5, with rate limits on.
 4. Test the bad cases. Server down, slow, refusing requests and the connection dropping are covered by `testserver/engine-test.js`. Running for hours is `testserver/long-run.js`.
 5. ~~Try it read-only on a real server for 5 minutes, then read the request log together~~ done on 23 December 2026, for 2 minutes: 59 requests, all answered, none refused. A chat took 0.3 s, typically. The trial stays in the app: one address, only reading, and it logs out by itself.
 6. Sending, read marks and pop-ups: work against the test server. On a real server only when its admin agrees to more than the trial.
-7. Run the benchmark against the official desktop app (`testserver/bench.js`, see the README). It is built and checked, but not run yet. The numbers go into the README after that.
+7. ~~Run the benchmark against the official desktop app~~ done on 23 December 2026, three full runs (`testserver/bench.js`). The numbers are in the README. Worth a look because of it: a letter shows 8 to 10 ms later than in the official app, and it takes the same 40 ms on the nearly empty login window, so the chats are not the cause. The drawing toolkit is the likely one, not yet measured. And the app uses 2% of a processor core while nothing happens.
 8. ~~Fetch less at a start~~ done. The server's whole list of permissions was 271 of 330 KB. The app now keeps the few it needs and asks only for changes, as for the chat list. All of it comes once every 20 hours, and after an update of the app.
 
 ## Open questions

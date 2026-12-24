@@ -12,6 +12,37 @@ A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in S
 
 See [PLAN.md](PLAN.md) for the design and the server safety rules.
 
+## Next to the official app
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="testserver/benchmark-dark.svg">
+  <img src="testserver/benchmark-light.svg" alt="Typical times and memory of RocketOxide and the official app. The same numbers are in the table below.">
+</picture>
+
+Measured on 23 December 2026 on one Windows PC (Ryzen 5 8600G, 60 Hz screen, Windows 10), with a test server on the same PC and 135 ms of round trip added, against the official app 4.17.3. Median, and fastest to slowest. Bold: won at least four of five comparisons.
+
+| | RocketOxide | Official app | Tries each |
+|---|---|---|---|
+| Start, until the chats are up to date | **0.65 s** (0.64 to 0.66) | 5.5 s (4.9 to 5.7) | 6 |
+| Open a chat, first time since the start (already downloaded) | **74 ms** (67 to 83) | 567 ms (466 to 633) | 12 |
+| Open a chat again | **62 ms** (50 to 82) | 84 ms (69 to 445) | 12 |
+| Find a chat, after the last letter | **before it** | 703 ms (691 to 715) | 8 |
+| Memory after a start and two chats | **81 MB** (80 to 81) | 966 MB (959 to 1,018) | 6 |
+| A letter, from the key to the screen | 41 ms (33 to 49) | **33 ms** (24 to 52) | 40 |
+| Your message in the chat, after Enter | 43 ms (35 to 48) | 47 ms (33 to 52) | 10 |
+| Somebody's message, after it was sent | 172 ms (158 to 220) | 174 ms (168 to 201) | 10 |
+| Scrolling, longest standstill | 36 ms (17 to 46) | 45 ms (17 to 65) | 12 |
+
+- **Start:** both apps had been started before that day. The official app also opens the last chat again, RocketOxide shows a start page. With the stored chats and chat list deleted, it is 0.66 s against 6.2 s.
+- **Opening a chat** is this fast because RocketOxide has already downloaded it. When it has not, it is slower than the official app: 0.68 s against 0.56 s.
+- **Finding a chat:** the result was there before the last letter, typed at about nine letters a second.
+- **Memory** is private memory, of all seven processes of the official app.
+- **With no distance added,** a start takes 0.30 s against 4.2 s, and opening a chat 74 ms against 292 ms.
+- **Where RocketOxide is worse:** opening a chat that it has not downloaded yet. A typed letter shows 8 to 11 ms later, depending on the run. While nothing happens it uses about 2% of one processor core; the official app used 0.2 to 0.6% in five of six measurements, and 3.2% in one.
+- **No clear difference:** sending, receiving, scrolling, and coming back after a lost connection, where RocketOxide took 3 to 12 seconds and the official app 2 to 28, and which one was quicker changed from run to run.
+
+This is the third of three full runs that evening, chosen for publication before it started. The apps stayed the same, the benchmark was corrected in between: after the first run how the start and the end of a try are measured, after the second the texts of the messages. Because of those faults the first two runs left out one and two tries of the official app. The typical values in the first six rows differ by less than 10% from the other two runs. Every single value of all three is in [testserver/results](testserver/results). [How it is measured](#benchmark).
+
 ## Build and run
 
 Needs Rust and Microsoft's C++ build tools.
@@ -136,10 +167,12 @@ What the app stores is encrypted, so the tests look into it with the `peek` exam
 `bench.js` compares what using the two apps feels like. It starts a second copy of the installed official app, with a data folder of its own, and never touches the one you use. Both apps do the same work in the same chats, one after the other: start, open chats, find a chat, type, send, receive, scroll back, and catch up after a lost connection.
 
 - One stopwatch for both. A time runs from the click or key press until the result is on the screen, read from the pictures Windows puts together for each window.
-- The test server is reached over https, 135 ms away, also for opening a connection.
-- It runs again with the server next door, and with nothing stored in either app. That shows how much comes from the distance and how much from what is stored.
+- The test server runs on the same PC. A relay in front of it adds https and a round trip of 135 ms, also for opening a connection.
+- Starting and opening chats also run with the server next door, and with the stored chats of both apps deleted. That shows how much comes from the distance and how much from what is stored. The official app then still has its browser's own store of program files and pictures.
+- The official app talks HTTP/2 to the server, RocketOxide HTTP/1.1. The connection is slow to answer, but not limited in speed.
+- Letters and clicks go through Windows like those of a real keyboard and mouse, in windows of the same size.
 - A try counts only if the right chat or message is there in the end. Failed tries are counted and shown.
-- The report gives the typical, the fastest and the slowest time. It names a winner only if even its slowest try beat the other app's fastest, and it shows where this app is worse.
+- The report gives the typical, the fastest and the slowest time. It gives a factor only if even the slowest try of one app beat the fastest of the other. If one app won at least four of five comparisons of any two tries, with at least ten tries each, it says by how much, also where this app is worse.
 
 ```
 node testserver/add-tester.js bench1
@@ -151,7 +184,7 @@ TESTER=bench1 node bench.js ../app/target/release/rocketoxide.exe <data folder>
 node bench-chart.js <data folder>/result.json
 ```
 
-It uses the real mouse and keyboard, so leave the PC alone while it runs, for about 25 minutes. If another window comes to the front, it stops.
+It uses the real mouse and keyboard, so leave the PC alone while it runs, for about 25 minutes. If another window comes to the front, it stops. While it runs, the test server's own address (`Site_Url`) is changed, because the official app takes the addresses of pictures from it.
 
 ## Licence
 

@@ -1,7 +1,7 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
-use crate::window::{self, ByType, ChatAlerts, ClosePane, CloseSearch, DescribeChat, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, MuteChat, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, ShowSettings, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
+use crate::window::{self, ByType, ChatAlerts, ClosePane, CloseSearch, DescribeChat, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, MuteChat, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowEmoji, ShowMembers, ShowSettings, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
 use crate::zoom::{self, Bigger, NormalSize, Smaller, unit};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -101,6 +101,7 @@ fn table() -> Vec<Entry> {
         entry("Messages", "Edit your last message, or the one before", Up).at("at the start of a message box").does(EditLast).also("change correct previous").writes(),
         entry("Messages", "Edit the message after it", Down).at("at the end of one you edit").does(EditLast).also("change correct next").writes(),
         entry("Messages", "Send a file", SendFile).also("attach upload picture").writes(),
+        entry("Writing", "Choose an emoji", ShowEmoji).also("smiley picker selector reaction").writes(),
         entry("Writing", "Send the message", send).at("in a message box").does(WriteMessage).writes(),
         entry("Writing", "New line", new_line).at("in a message box").does(WriteMessage).writes(),
         entry("Writing", "Complete a name or an emoji", Take).at("after @ or : and some letters").does(WriteMessage).also("mention smiley").writes(),
@@ -450,7 +451,7 @@ mod tests {
         }
         assert_eq!(found("shift+enter", false), ["Open the search result beside this chat", "New line"]);
         assert_eq!(found("alt up", false), ["Previous chat"]);
-        let all_ctrl = ["Search chats and messages", "Search in this chat", "Show or hide who is in this chat", "Open another chat beside this one", "Close this side", "Show or hide the chat list", "Settings", "Minimise the window", "Show the shortcuts", "Bigger text", "Smaller text", "Normal text size", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
+        let all_ctrl = ["Search chats and messages", "Search in this chat", "Show or hide who is in this chat", "Open another chat beside this one", "Close this side", "Choose an emoji", "Show or hide the chat list", "Settings", "Minimise the window", "Show the shortcuts", "Bigger text", "Smaller text", "Normal text size", "Choose a theme", "Choose the app icon", "Mark a theme as favourite"];
         assert_eq!(found("ctrl", false), all_ctrl);
         assert_eq!(found("Ctrl+", false), all_ctrl);
         assert_eq!(found("alt+", false), ["Previous chat", "Next chat", "Mark this chat as unread", "Go to the chat on the left", "Go to the chat on the right"]);

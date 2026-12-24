@@ -47,6 +47,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 mod about;
 mod alerts;
 mod arts;
+mod autoscroll;
 mod drag;
 mod forward;
 mod home;
@@ -247,6 +248,7 @@ pub struct ChatWindow {
     counting: bool,
     /// A picture shown large, over everything else.
     viewing: Option<File>,
+    autoscroll: Entity<autoscroll::Autoscroll>,
 
     search: Entity<InputState>,
     /// The search lies over the window.
@@ -351,7 +353,7 @@ impl ChatWindow {
             picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, undo: None, returning: None, read_only, trial,
-            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), autoscroll: cx.new(|cx| autoscroll::Autoscroll::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -1138,6 +1140,8 @@ impl ChatWindow {
         let t = cx.theme();
         let root = h_flex().size_full().items_start().bg(t.background).text_color(t.foreground).key_context("Chats").track_focus(&self.focus);
         self.listed(root, cx)
+            // First, so that it hears of the mouse before anything else. The wheel means something else over a picture.
+            .children(self.viewing.is_none().then(|| self.autoscroll.clone()))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| if this.searching { this.end_search(window, cx) } else { this.go_to_search(window, cx) }))
             .on_action(cx.listener(|this, _: &within::FindInChat, window, cx| this.find_in_chat(window, cx)))
             .on_action(cx.listener(|this, _: &members::ShowMembers, window, cx| this.show_members(window, cx)))

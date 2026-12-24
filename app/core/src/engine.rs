@@ -64,6 +64,8 @@ pub enum Command {
     Open(Vec<Shown>),
     /// The user scrolled past the oldest stored message.
     Older(String),
+    /// Downloads all of a chat's history in the background, bit by bit, or stops doing so. It goes on after a restart.
+    Whole { rid: String, on: bool },
     /// A new message, or an answer in the thread of another one. `quote` is the id of a message in the same chat.
     Send { rid: String, body: String, thread: Option<String>, quote: Option<String> },
     /// Passes a message on to other chats, with an optional text of one's own: a message there that quotes it.
@@ -231,7 +233,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             wanted: Vec::new(), pictures: Vec::new(), web: Web::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
-            rules: None, preferences_asked: false, rights_asked: false, rights_ahead: false, people: HashSet::new(), threads: HashSet::new(),
+            rules: None, preferences_asked: false, whole_next: false, rights_asked: false, rights_ahead: false, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(own.clone()), photo: None, vault: own,
         };
@@ -398,6 +400,8 @@ struct Engine {
     /// The server's settings, once they are asked for in this login.
     rules: Option<Rules>,
     preferences_asked: bool,
+    /// Whether it is the turn of a chat that the user wants to have whole.
+    whole_next: bool,
     /// The user's rights were asked for in this login, and also without anything needing them yet.
     rights_asked: bool,
     rights_ahead: bool,
@@ -946,6 +950,13 @@ impl Engine {
                         self.fetch(&rid, Some(c.from), Who::User)?;
                     }
                 }
+            }
+            Command::Whole { rid, on } => {
+                self.store.set_whole(&rid, on)?;
+                if !on {
+                    self.cancel(|p| p.who == Who::Background && p.rid == rid && p.before.is_some());
+                }
+                self.tell(Event::Rooms);
             }
             Command::Pictures(list) => {
                 // Asked for again below in the new order.
@@ -1737,11 +1748,17 @@ impl Engine {
         if self.pages.iter().any(|p| p.who == Who::Background) {
             return Ok(());
         }
-        let next = recheck.or_else(|| rooms.iter()
-            .find(|r| !self.current.contains(&r.rid) && !self.refused.contains(&r.rid) && !self.pages.iter().any(|p| p.rid == r.rid))
-            .map(|r| r.rid.clone()));
+        // What lies further back, for the chats the user wants to have whole. While such a chat is on screen, it takes turns
+        // with the others. Those that aren't come last.
+        let older = |r: &Room| Some((r.rid.clone(), Some(r.coverage.filter(|c| r.whole && c.has_older && !self.refused.contains(&r.rid))?.from)));
+        let whole = rooms.iter().filter(|r| self.open.iter().any(|(s, _)| s.rid == r.rid)).find_map(older);
+        let newest = rooms.iter().find(|r| !self.current.contains(&r.rid) && !self.refused.contains(&r.rid) && !self.pages.iter().any(|p| p.rid == r.rid))
+            .map(|r| (r.rid.clone(), None));
+        let turns = if self.whole_next { whole.or(newest) } else { newest.or(whole) };
+        let next = recheck.map(|rid| (rid, None)).or(turns).or_else(|| rooms.iter().find_map(older));
+        self.whole_next = next.as_ref().is_some_and(|(_, before)| before.is_none());
         match next {
-            Some(rid) => self.fetch(&rid, None, Who::Background),
+            Some((rid, before)) => self.fetch(&rid, before, Who::Background),
             None => Ok(()),
         }
     }

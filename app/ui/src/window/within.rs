@@ -53,7 +53,22 @@ impl ChatWindow {
     }
 
     fn look_within(&mut self, cx: &mut Context<Self>) {
-        let Some(w) = &mut self.here_mut().within else { return };
+        self.look_in(self.at, false, cx);
+    }
+
+    /// There are other messages than before, perhaps older ones that were searched for.
+    pub(super) fn look_again(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(rid) = self.panes[i].within.as_ref().map(|w| w.rid.clone()) else { return };
+        // How far back it goes shows below the search.
+        if let (Ok(Some(now)), Some(r)) = (self.store.room(&rid), self.rooms.iter_mut().find(|r| r.rid == rid)) {
+            r.coverage = now.coverage;
+        }
+        self.look_in(i, true, cx);
+    }
+
+    /// `again` keeps the place in the list, and the message that is shown.
+    fn look_in(&mut self, i: usize, again: bool, cx: &mut Context<Self>) {
+        let Some(w) = &mut self.panes[i].within else { return };
         let (started, typed, rid) = (Instant::now(), w.input.read(cx).value().to_string(), w.rid.clone());
         let (current, serial) = (w.serial.clone(), w.serial.fetch_add(1, Ordering::Relaxed) + 1);
         let same = current.clone();
@@ -72,7 +87,12 @@ impl ChatWindow {
             }).await;
             let Some((hits, typed, database)) = found else { return };
             this.update(cx, |this, cx| if let Some(w) = this.panes.iter_mut().filter_map(|p| p.within.as_mut()).find(|w| Arc::ptr_eq(&w.serial, &same) && w.serial.load(Ordering::Relaxed) == serial) {
-                (w.hits, w.typed, w.chosen) = (Some(hits), typed.into(), None);
+                let shown = w.chosen.filter(|_| again).and_then(|i| Some(w.hits.as_ref()?.get(i)?.id.clone()));
+                w.chosen = shown.and_then(|id| hits.iter().position(|m| m.id == id));
+                (w.hits, w.typed) = (Some(hits), typed.into());
+                if again {
+                    return cx.notify();
+                }
                 w.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 this.timing = Some(Timing { what: "find", started, database, work: started.elapsed() });
                 cx.notify();
@@ -117,8 +137,16 @@ impl ChatWindow {
             (_, Some(i)) => format!("{} of {count}", i + 1).into(),
         });
         // Older history may never have been fetched, and then "nothing found" says little.
-        let back = room.coverage.as_ref().filter(|c| c.has_older && w.hits.is_some())
-            .map(|c| format!("Messages before {} are not stored on this PC, so they were not searched.", day(c.from)));
+        let back = room.coverage.as_ref().filter(|c| c.has_older).map(|c| {
+            let (rid, on) = (room.rid.clone(), !room.whole);
+            let (words, label) = if on {
+                (format!("Messages before {} are not on this PC, so they are not searched.", day(c.from)), "Download them")
+            } else {
+                (format!("Downloading older messages, back to {} so far.", day(c.from)), "Stop")
+            };
+            h_flex().gap_2().text_xs().text_color(muted).child(div().min_w_0().child(words))
+                .child(Button::new("whole-history").flex_none().xsmall().label(label).on_click(cx.listener(move |this, _, _, _| this.engine.send(Command::Whole { rid: rid.clone(), on }))))
+        });
         let step = |id: &'static str, name, tip, by: isize| Button::new(id).ghost().small().icon(name).tooltip(tip).disabled(count == 0)
             .on_click(cx.listener(move |this, _, window, cx| this.step_within(by, window, cx)));
         let (newer, older) = (step("newer", IconName::ChevronUp, "Newer (Up)", -1), step("older", IconName::ChevronDown, "Older (Down or Enter)", 1));
@@ -137,7 +165,7 @@ impl ChatWindow {
                 }))))
             .when(shown > 0, |d| d.child(div().h(unit(LINE * shown as f32)).child(uniform_list("found-in-chat", count,
                 cx.processor(move |this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(pane, i, cx)).collect::<Vec<_>>())).size_full().track_scroll(&w.scroll))))
-            .children(back.map(|b| div().text_xs().text_color(muted).child(b))))
+            .children(back))
     }
 
     fn draw_line(&self, pane: usize, i: usize, cx: &mut Context<Self>) -> AnyElement {

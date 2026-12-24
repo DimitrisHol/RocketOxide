@@ -33,6 +33,8 @@ pub struct Room {
     pub alert: bool,
     pub last_ts: i64,
     pub coverage: Option<Coverage>,
+    /// The user wants all of its history on this PC.
+    pub whole: bool,
     /// The main room of a team.
     pub team: bool,
     pub favourite: bool,
@@ -129,7 +131,8 @@ CREATE TABLE IF NOT EXISTS room(
   unread INTEGER NOT NULL, mentions INTEGER NOT NULL, alert INTEGER NOT NULL, open INTEGER NOT NULL,
   last_ts INTEGER NOT NULL DEFAULT 0, covered_from INTEGER, covered_to INTEGER, has_older INTEGER NOT NULL DEFAULT 1,
   team INTEGER NOT NULL DEFAULT 0, favourite INTEGER NOT NULL DEFAULT 0,
-  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT '', alerts TEXT NOT NULL DEFAULT ''
+  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT '', alerts TEXT NOT NULL DEFAULT '',
+  whole INTEGER NOT NULL DEFAULT 0, apart_from INTEGER NOT NULL DEFAULT 0, apart_to INTEGER NOT NULL DEFAULT 0, apart_older INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS message(
   n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
@@ -183,7 +186,7 @@ impl Store {
         if !db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'thread'")?.exists([])? {
             db.execute_batch("ALTER TABLE outbox ADD COLUMN thread TEXT; ALTER TABLE outbox ADD COLUMN quote TEXT")?;
         }
-        for column in ["team", "favourite"] {
+        for column in ["team", "favourite", "whole", "apart_from", "apart_to", "apart_older"] {
             if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = ?")?.exists([column])? {
                 db.execute_batch(&format!("ALTER TABLE room ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))?;
             }
@@ -281,7 +284,7 @@ impl Store {
     }
 
     fn listed(&self, open: bool) -> Result<Vec<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts, whole
             FROM room WHERE open = ? ORDER BY last_ts DESC, rid")?.query_map([open], room)?.collect()
     }
 
@@ -292,6 +295,10 @@ impl Store {
 
     pub fn favourite(&self, rid: &str, on: bool) -> Result<()> {
         self.db.execute("UPDATE room SET favourite = ?2 WHERE rid = ?1", params![rid, on]).map(|_| ())
+    }
+
+    pub fn set_whole(&self, rid: &str, on: bool) -> Result<()> {
+        self.db.execute("UPDATE room SET whole = ?2 WHERE rid = ?1", params![rid, on]).map(|_| ())
     }
 
     pub fn set_alerts(&self, rid: &str, alerts: &Alerts) -> Result<()> {
@@ -313,7 +320,7 @@ impl Store {
     }
 
     pub fn room(&self, rid: &str) -> Result<Option<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts, whole
             FROM room WHERE rid = ?")?.query_row([rid], room).optional()
     }
 
@@ -465,7 +472,19 @@ impl Store {
             // Nothing before it, or a gap in between: start again from this page.
             _ => Coverage { from, to: to.max(last_ts), has_older },
         };
-        tx.execute("UPDATE room SET covered_from = ?2, covered_to = ?3, has_older = ?4 WHERE rid = ?1", params![rid, c.from, c.to, c.has_older])?;
+        // What lies behind a gap is remembered, the longest stretch if there are several. Once older pages reach it, it
+        // belongs to the rest again, and doesn't have to be asked for a second time.
+        let behind = tx.query_row("SELECT apart_from, apart_to, apart_older FROM room WHERE rid = ? AND apart_to > 0", [rid],
+            |r| Ok(Coverage { from: r.get(0)?, to: r.get(1)?, has_older: r.get(2)? })).optional()?;
+        let lost = old.filter(|o| before.is_none() && o.to < c.from);
+        let (c, behind) = match behind.into_iter().chain(lost).max_by_key(|b| b.to - b.from) {
+            Some(b) if c.from <= b.from => (c, None),
+            Some(b) if c.from <= b.to => (Coverage { from: b.from, to: c.to, has_older: b.has_older }, None),
+            b => (c, b),
+        };
+        let b = behind.unwrap_or(Coverage { from: 0, to: 0, has_older: false });
+        tx.execute("UPDATE room SET covered_from = ?2, covered_to = ?3, has_older = ?4, apart_from = ?5, apart_to = ?6, apart_older = ?7 WHERE rid = ?1",
+            params![rid, c.from, c.to, c.has_older, b.from, b.to, b.has_older])?;
         tx.commit()
     }
 
@@ -583,7 +602,7 @@ fn room(r: &Row) -> Result<Room> {
         rid: r.get(0)?, kind: RoomKind::from_code(&r.get::<_, String>(1)?).unwrap_or(RoomKind::Channel), name: r.get(2)?, display: r.get(3)?,
         other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage, team: r.get(12)?, favourite: r.get(13)?,
         topic: r.get(14)?, announcement: r.get(15)?, roles: r.get::<_, String>(16)?.split(',').filter(|r| !r.is_empty()).map(str::to_owned).collect(),
-        alerts: serde_json::from_str(r.get_ref(17)?.as_str()?).unwrap_or_default(),
+        alerts: serde_json::from_str(r.get_ref(17)?.as_str()?).unwrap_or_default(), whole: r.get(18)?,
     })
 }
 
@@ -863,6 +882,23 @@ mod tests {
         // Scrolling back closes the gap again.
         s.save_page("r", &[msg("a", 10, "old"), msg("b", 20, "b"), msg("c", 30, "c"), msg("d", 40, "d")], Some(90), 100).unwrap();
         assert_eq!(s.latest("r", 10).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn what_lies_behind_a_gap_is_not_fetched_twice() {
+        let mut s = store();
+        let covered = |s: &Store| { let c = s.room("r").unwrap().unwrap().coverage.unwrap(); (c.from, c.to, c.has_older) };
+        s.save_page("r", &[msg("c", 30, "c"), msg("d", 40, "d")], None, 2).unwrap();
+        s.save_page("r", &[msg("a", 10, "a")], Some(30), 2).unwrap();
+        // Two gaps, one after the other. The longer stretch counts.
+        s.save_page("r", &[msg("p", 60, "p"), msg("q", 65, "q")], None, 2).unwrap();
+        s.save_page("r", &[msg("x", 90, "x"), msg("y", 95, "y")], None, 2).unwrap();
+        assert_eq!(covered(&s), (90, 95, true));
+        s.save_page("r", &[msg("q", 65, "q"), msg("u", 80, "u")], Some(90), 2).unwrap();
+        assert_eq!(covered(&s), (65, 95, true));
+        s.save_page("r", &[msg("d", 40, "d"), msg("p", 60, "p")], Some(65), 2).unwrap();
+        assert_eq!(covered(&s), (0, 95, false), "the rest was there already");
+        assert_eq!(ids(s.latest("r", 10).unwrap()), ["a", "c", "d", "p", "q", "u", "x", "y"]);
     }
 
     #[test]

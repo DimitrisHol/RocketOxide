@@ -1,6 +1,6 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly trial cold again files threads uploads avatars]
-const fs = require('fs'), os = require('os'), path = require('path'), { spawn } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly trial cold again files threads uploads avatars whole catchup]
+const fs = require('fs'), os = require('os'), path = require('path'), { spawn, execFileSync } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
 env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
 const exe = process.argv[2], peek = require('./peek.js')(exe), sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
@@ -34,6 +34,34 @@ const cold = async () => {
   for (const n of ['web-team', 'web-help', 'data-team', 'payments-team', 'printers-help', 'mobile-team', 'mobile-help', 'support-help', 'drivers-team', 'support-team']) { const t = Date.now(); s.send('open ' + n); await until(async () => (await s.ask('last ' + n, 'last')).n > 1, 20_000); took.push(Date.now() - t); await sleep(700); }
   s.check('the first five chats open without waiting', took.slice(0, 5).every(ms => ms < 1500), took.slice(0, 5).join(', ') + ' ms'); s.check('and even the tenth in a row within 10 seconds', took.every(ms => ms < 11_000), took.slice(5).join(', ') + ' ms');
   await sleep(Math.max(0, 60_000 - (Date.now() - on.t))); const { covered } = await s.ask('state', 'state'); s.check('after a minute others are stored too, though filling in steps aside for clicks', covered >= 15, `${covered} chats`); s.check('never more than 8 pages in 10 seconds', busiest(s) <= 8, `${busiest(s)}`); await s.end();
+};
+// Old messages, written into the database, because sending this many takes too long. The first one can have a word to search for.
+const fill = (rid, from, n, word = '', step = 1000) => execFileSync('docker', ['exec', '-i', 'rc-testserver-mongo-1', 'mongosh', 'rocketchat', '--quiet'], { input: `const u = db.users.findOne({ username: 'alex.ashford' }), from = ${from}; print(db.rocketchat_message.insertMany([...Array(${n}).keys()].map(i => ({ _id: '${rid}-' + from + '-' + i, rid: '${rid}', msg: i ? 'number ' + i : 'the first ${word}', ts: new Date(from + i * ${step}), u: { _id: u._id, username: u.username, name: u.name }, _updatedAt: new Date(), urls: [], mentions: [], channels: [] }))).acknowledged)\n` });
+// Downloading everything a chat ever had, and stopping halfway.
+const whole = async bot => {
+  const stamp = Date.now(), long = await quiet(bot, 'whole'), other = await quiet(bot, 'enough');
+  fill(long.id, stamp - 30 * 86_400_000, 450, 'heron' + stamp); fill(other.id, stamp - 30 * 86_400_000, 900);
+  const s = await start('whole', 3279); s.send('login'); await s.wait('online');
+  const count = async (n, e = 'last') => (await s.ask(`${e} ${n}`, e)).n, found = async () => (await s.ask('search heron' + stamp, 'found')).n, stored = async () => (await s.ask('state', 'state')).messages;
+  s.send('open ' + long.name); await until(async () => await count(long.name) === 100); s.check('an old message is not found at first', await found() === 0);
+  const t = Date.now(); s.send('whole ' + long.name); s.check('the whole chat is downloaded, also while others are being filled in', await until(async () => await count(long.name) === 451, 45_000), `451 messages in ${Math.round((Date.now() - t) / 1000)} s`); s.check('and the old message is found', await found() === 1);
+  s.check('others were filled in too', (await s.ask('state', 'state')).covered >= 4); s.check('at most 3 pages in 10 seconds in the background', busiest(s) <= 4, `${busiest(s)}, one of them for the open chat`);
+  s.send('open ' + other.name); await until(async () => await count(other.name) === 100, 15_000); s.send('whole ' + other.name); await until(async () => await count(other.name) > 100, 20_000); s.send('enough ' + other.name); await sleep(1500);
+  const had = await count(other.name); await sleep(9000); s.check('it stops when asked to', had < 901 && await count(other.name) === had, `${had} messages`);
+  await s.end(); await long.end(); await other.end();
+};
+// The app is closed during a download, and meanwhile more happens than fits on one page.
+const catchup = async bot => {
+  const long = await quiet(bot, 'catchup'), other = await quiet(bot, 'later'); fill(long.id, Date.now() - 30 * 86_400_000, 250); fill(other.id, Date.now() - 30 * 86_400_000, 250);
+  let s = await start('catchup', 3281); s.send('login'); await s.wait('online'); const count = async n => (await s.ask('last ' + n, 'last')).n;
+  s.send('open ' + long.name); await until(async () => await count(long.name) === 100); s.send('whole ' + long.name); s.check('the whole chat is downloaded', await until(async () => await count(long.name) === 251, 30_000), `${await count(long.name)} messages`);
+  s.send('whole ' + other.name); await sleep(500); const data = s.data + '-again'; fs.cpSync(s.data, data, { recursive: true }); await s.end(); await sleep(500);
+  fill(long.id, Date.now() - 20_000, 150, '', 100); await api(bot, 'chat.postMessage', { roomId: long.id, text: 'last' });
+  s = await start('catchup', 3281, { RO_DATA: data }); s.send('login'); await s.wait('online'); s.send('open ' + long.name);
+  s.check('after a gap the chat is whole again', await until(async () => await count(long.name) === 402, 30_000), `${await count(long.name)} messages`); await sleep(500);
+  const mine = s.p.log.filter(e => e.asked?.includes(long.id)).length; s.check('and only the gap was asked for', mine >= 2 && mine <= 3, `${mine} pages`);
+  s.send('open ' + other.name); s.check('a download goes on after a restart', await until(async () => await count(other.name) === 251, 40_000), `${await count(other.name)} messages`);
+  await s.end(); fs.rmSync(data, { recursive: true, force: true }); await long.end(); await other.end();
 };
 const normal = async (bot, admin) => {
   const room = await quiet(bot, 'normal');
@@ -386,7 +414,7 @@ const avatars = async (bot, admin) => {
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), again: () => again(bot), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), trial: () => trial(bot, me), cold, files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin) };
+  const all = { normal: () => normal(bot, admin), again: () => again(bot), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), trial: () => trial(bot, me), cold, files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin), whole: () => whole(bot), catchup: () => catchup(bot) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

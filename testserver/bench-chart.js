@@ -6,7 +6,7 @@ const sorted = l => l.filter(v => v != null).sort((a, b) => a - b), median = l =
 const MIN = 5, FRAME = 17, enough = (a, b) => a.length >= MIN && b.length >= MIN, clear = (a, b) => { const [x, y] = [sorted(a), sorted(b)]; return enough(a, b) && (x.at(-1) < y[0] || y.at(-1) < x[0]); };
 const times = n => `${n >= 10 ? Math.round(n) : n.toFixed(1)}×`, mb = v => `${Math.round(v)} MB`;
 const rows = [ // what, its name in the results, how to show it, in the chart, tiny times have no factor
-  ['Start, until the chats are up to date', 'start', time, true, true], ['Open a chat, first time since the start', 'open', time, true, true], ['The same, until its pictures are there too', 'openAll', time, false, true], ['Open a chat again', 'again', time, true, true],
+  ['Start, until the chats are up to date', 'start', time, true, true], ['Open a chat, first time since the start', 'open', time, true, true], ['Open a chat again', 'again', time, true, true],
   ['Find a chat, after the last letter', 'find', time, true, true], ['A letter, from the key to the screen', 'letter', time, true, true], ['Your message in the chat, after Enter', 'send', time, true, true], ['Somebody\'s message, after it was sent', 'receive', time, false, true], ['Back online, until the missed message is there', 'offline', time, false, true],
   ['Scrolling, longest standstill', 'hitch', time, false, true], ['Memory after a start and two chats', 'memory', mb, true], ['Memory after the session', 'memoryAfter', mb], ['Processor time for the session', 'work', v => `${v.toFixed(1)} s`], ['Processor use while idle, of one core', 'idle', v => `${v.toFixed(1)}%`]];
 const values = (r, k) => r?.[k] ?? [], cell = (r, k, show) => { const s = sorted(values(r, k)), n = r?.tried[k] ?? 0; return !n ? 'not measured' : !s.length ? `**all ${n} failed**` : `${show(median(s))} (${show(s[0])} to ${show(s.at(-1))})${s.length < n ? `, **${n - s.length} of ${n} failed**` : ''}`; };
@@ -23,7 +23,7 @@ To say next to the numbers:
 - With nothing stored, the official app still has the browser's own store of its program files and pictures.
 - Both apps had been started before on the same day, so these are not first starts after switching the PC on.
 - RocketOxide talks HTTP/1.1 to the server, the official app HTTP/2. The connection is slow to answer, but not limited in speed.
-- Chats open with their pictures. Those are of different sizes in the two apps.
+- Opening a chat ends when its messages are there. RocketOxide often shows a picture right away too, the official app has it just above the visible part.
 - "Ranges overlap" means that at least one try of the slower app was faster than one of the faster app.`);
 if (to) {
   const chart = rows.filter(([, k, , yes]) => yes && values(ours, k).length && values(theirs, k).length), W = 840, LEFT = 24, BAR = 470, TOP = 84, ROW = 74, H = TOP + chart.length * ROW + 8, bar = (x, y, w, h) => { const r = Math.min(4, w); return `M${x} ${y}h${(w - r).toFixed(1)}a${r} ${r} 0 0 1 ${r} ${r}v${h - 2 * r}a${r} ${r} 0 0 1 -${r} ${r}h-${(w - r).toFixed(1)}z`; };

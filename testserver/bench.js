@@ -27,6 +27,9 @@ const meter = talk('powershell', ['-NoProfile', '-Command', `while ($l = [Consol
 const watch = DRY ? { ask: async l => /^progress/.test(l) ? { changed: 1000, of: 1000, progress: [[1, 1, 0]] } : /^frames/.test(l) ? { frames: [1, 2, 3] } : /^settle/.test(l) ? sleep(+l.split(' ')[5]).then(() => ({ settled: true })) : { front: true }, end() {} } : talk(path.join(__dirname, 'stopwatch/target/release/stopwatch.exe'), []);
 const gone = f => fs.rmSync(f, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }), copy = (a, b) => { gone(b + '-part'); fs.cpSync(a, b + '-part', { recursive: true }); gone(b); fs.renameSync(b + '-part', b); };
 
+/** The address the server gives itself. The official app builds the addresses of pictures from it, so it has to be the one it is reached at,
+ *  as with any real server. Otherwise it asks past the distance, and without its login. */
+const site = async value => { await call(await login(env.ADMIN_USERNAME, env.ADMIN_PASS), 'settings/Site_Url', { value }); await sleep(1500); };
 /** Another chat, which was in the list before anything was typed. As long as it is there, the search is not done. */
 const other = c => c === 'day-atlas' ? 'day-grove' : 'day-atlas';
 /** Puts back what an app had stored before the runs with nothing stored, also after a run that was cut off. */
@@ -70,6 +73,7 @@ const theirs = () => {
     // It keeps its chat list in the browser's database. The browser's own store of program files and pictures stays, which helps it.
     async forget() { copy(data, data + '-full'); for (const f of fs.readdirSync(data, { recursive: true })) if (/(^|[\\/])IndexedDB$/.test(f)) fs.rmSync(path.join(data, f), { recursive: true, force: true }); copy(data, data + '-bare'); },
     has: c => js(`!!${row(c)}`), async at(c) { await js(`(async () => { ${row(c)}.scrollIntoView({ block: 'nearest' }); await new Promise(r => setTimeout(r, 60)); })()`); return rect(row(c)); }, box: () => rect(`document.querySelector('[name=msg]')`), finds: c => js(`(l => l.some(t => t.includes('${c}')) && !l.some(t => t.includes('${other(c)}')))([...document.querySelectorAll('[role=listbox] a, [role=option]')].map(e => e.textContent))`), shows: id => js(`!!document.getElementById('${id}-content') || !!document.getElementById('${id}')`),
+    broken: () => js(`[...document.querySelectorAll('main *')].some(e => !e.children.length && e.textContent.trim() === 'Retry')`),
     parts: async () => { const nav = await rect(`${row(chats[0])}.closest('nav, [role=navigation], .rcx-sidebar-v2, aside') ?? document.querySelector('nav')`), item = await rect(row(chats[0])), box = await a.box(), x = item.left + item.width + 30; return { list: [item.left, Math.max(nav.top, 80), item.width, SIZE.height - 200], chat: [x, 120, SIZE.width - x - 40, box.top - 135], box: [box.left, box.top, box.width, box.height], found: [offset.x + 372, offset.y + 42, 618, 440] }; },
     quiet: {
       click: p => { const e = { x: p.x - offset.x, y: p.y - offset.y, button: 'left', clickCount: 1 }; page('Input.dispatchMouseEvent', { type: 'mousePressed', ...e }); page('Input.dispatchMouseEvent', { type: 'mouseReleased', ...e }); }, text: t => page('Input.dispatchKeyEvent', { type: 'keyDown', text: t, key: t }).then(() => page('Input.dispatchKeyEvent', { type: 'keyUp', key: t })),
@@ -88,6 +92,9 @@ const points = part => part.map(Math.round).join(' '), settle = async (part, cal
 const read = (part, at) => watch.ask(`progress ${points(part)} ${at}`).catch(e => { if (!/too many/.test(e.message)) throw e; return { progress: [], changed: 0, of: 1 }; });
 /** Does something, and waits until that part of the window has changed, stands still for `calm` ms and has what was waited for. Then it says after how many ms
  * it first looked as it did in the end: half, nearly (90%) and entirely (99%), and since when it stayed so. Not ok if too little changed or it isn't there. */
+let looks = 0;
+/** For looking closely at a try: every picture of it, named after the ms since it began. */
+const looked = async (name, at) => { const d = path.join(process.env.LOOK, name); fs.mkdirSync(d, { recursive: true }); await watch.ask(`shots ${d} ${at}`); };
 const timed = async (part, { calm = 1000, max = 10_000, least = 0.005, few, wait, there }, doing) => {
   await watch.ask('record'); const at = await doing(); let ok = true, why = '';
   if (wait) await sleep(wait); else {
@@ -96,10 +103,11 @@ const timed = async (part, { calm = 1000, max = 10_000, least = 0.005, few, wait
   }
   await watch.ask('stop'); const { progress, changed, of } = await read(part, at), first = share => progress.find(([, p]) => p >= share)?.[0] ?? null;
   if (changed < (few ?? least * of)) { ok = false; why += `Only ${changed} of ${of} points changed. `; }
+  if (process.env.LOOK) { await looked(String(++looks).padStart(3, '0'), at); console.log(`look ${looks}:`, progress.map(([ms, p]) => `${Math.round(ms)}:${(p * 100).toFixed(1)}%`).join(' ')); }
   return { ok, why: `${why}${progress.length} pictures, ${changed} of ${of} points, 90% after ${first(0.9)} ms, at rest after ${progress.at(-1)?.[0]} ms`, half: first(0.5), near: first(0.9), full: first(0.99), still: progress[Math.min(progress.length - 1, progress.findLastIndex(([, p]) => p < 0.99) + 1)]?.[0] ?? null };
 };
 /** Keeps a value, or counts the try as failed. */
-const note = (r, row, value, ok = true, why = '') => { (r.tried[row] ??= 0); r.tried[row]++; (r[row] ??= []); if (ok && value != null) r[row].push(value); else console.log(`  ${r.name}, ${row}: failed. ${why}`); };
+const note = (r, row, value, ok = true, why = '') => { if (process.env.LOOK) console.log(r.name, row, Math.round(value), ok ? 'ok' : 'FAILED', 'look', looks); (r.tried[row] ??= 0); r.tried[row]++; (r[row] ??= []); if (ok && value != null) r[row].push(value); else console.log(`  ${r.name}, ${row}: failed. ${why}`); };
 const shot = async (a, name) => { if (SHOTS && DRY) await a.look(path.join(SHOTS, `${a.id}-${name}.png`)).catch(e => console.log('no picture:', e.message.slice(0, 100))); else if (SHOTS) await watch.ask(`shot ${path.join(SHOTS, `${a.id}-${name}.pgm`)}`); };
 const rooms = {}, gaps = [], say = async (who, chat, text) => (await call(who, 'chat.postMessage', { channel: '#' + chat, text })).message._id;
 const newest = async (me, chat) => (await call(me, `channels.messages?roomId=${rooms[chat]}&count=20`)).messages.find(m => !m.t && !m.tmid)._id;
@@ -112,7 +120,7 @@ const begin = async a => {
 const openChat = async (a, r, me, chat, rows, pace, name) => {
   const from = performance.now(), id = await newest(me, chat), place = await a.at(chat), n = a.far.log.length, t = await timed(r.parts.chat, { least: 0.01, there: () => a.shows(id) }, () => act(a, 'click', place));
   // With nothing stored, a chat our app has already fetched by itself doesn't count.
-  const early = r.bare && a.id === 'ours' && !a.far.log.slice(n).some(e => /loadHistory/.test(e.path)); if (early) r.early++; else if (rows) { note(r, rows[0], t.near, t.ok, t.why); if (rows[1]) note(r, rows[1], t.full, t.ok, t.why); }
+  const early = r.bare && a.id === 'ours' && !a.far.log.slice(n).some(e => /loadHistory/.test(e.path)); if (early) r.early++; else if (rows) note(r, rows[0], t.near, t.ok, t.why);
   await shot(a, `${name}-${chat}`); await sleep(Math.max(0, pace - (performance.now() - from)));
 };
 /** The official app opens the last chat again when it starts, so that is made one that isn't measured. */
@@ -120,9 +128,9 @@ const park = async a => { await a.ready(); if (!QUIET) { await watch.ask(`watch 
 /** One start until the chat list is as the server has it, and two chats right after it. Someone wrote in `news` while the app was closed, so that chat has to move
  * above `top`, which was the first one before. The list counts as right when at most 0.1% of its points still differ from the end: a single row in the wrong place is more. */
 const short = async (a, r, me, news, top, two, kind) => {
-  if (r.bare) copy(a.data + '-bare', a.data); const { list } = r.parts, from = a.far.log.length, at = await begin(a), ok = await settle(list, 4000, 25_000); await a.ready(); const still = await settle(list, 1000, 25_000); await watch.ask('stop'); const { progress, of } = await read(list, at); const fetched = a.far.log.slice(from).reduce((n, e) => n + (e.bytes ?? 0), 0) / 1024; await shot(a, `${kind}-start`); if (process.env.LOOK) { fs.mkdirSync(path.join(process.env.LOOK, `${a.id}-${kind}`), { recursive: true }); await watch.ask(`shots ${path.join(process.env.LOOK, `${a.id}-${kind}`)} ${at}`); } if (process.env.LOOK) console.log(a.name, kind, 'points left of', of, progress.filter(([, , l], i, all) => i === all.length - 1 || l !== all[i + 1][2]).map(([t, , l]) => `${Math.round(t)}:${l}`).join(' '));
+  if (r.bare) copy(a.data + '-bare', a.data); const { list } = r.parts, from = a.far.log.length, at = await begin(a), ok = await settle(list, 4000, 25_000); await a.ready(); const still = await settle(list, 1000, 25_000); await watch.ask('stop'); const { progress, of } = await read(list, at); const fetched = a.far.log.slice(from).reduce((n, e) => n + (e.bytes ?? 0), 0) / 1024; await shot(a, `${kind}-start`); if (process.env.LOOK) { await looked(`${a.id}-${kind}-start`, at); console.log(a.name, kind, 'points left of', of, progress.filter(([, , l], i, all) => i === all.length - 1 || l !== all[i + 1][2]).map(([t, , l]) => `${Math.round(t)}:${l}`).join(' ')); }
   const moved = (await a.at(news)).top < (await a.at(top)).top; note(r, 'start', progress.find(([, , left]) => left <= of / 1000)?.[0], ok && still && moved); note(r, 'startKB', fetched);
-  for (const c of two) await openChat(a, r, me, c, ['open', 'openAll'], 2500, kind); note(r, 'memory', (await meter.ask(a.mark)).memory); await a.quit(); await sleep(1000);
+  for (const c of two) { await openChat(a, r, me, c, ['open'], 2500, kind); if (await a.broken?.()) throw new Error(`${a.name}: a picture in ${c} can't be loaded, so the times would be worth nothing`); } note(r, 'memory', (await meter.ask(a.mark)).memory); await a.quit(); await sleep(1000);
 };
 const session = async (a, r, me, ada, half) => {
   const n = x => QUICK ? 2 : x, mine = half ? ['day-grove', 'day-juno', 'day-koala'] : ['day-atlas', 'day-haven', 'day-iris'], find = half ? ['ember', 'fjord', 'juno', 'koala'] : ['birch', 'cedar', 'delta', 'lotus'], do_ = p => !only || only.includes(p), { chat, box, found, list } = r.parts;
@@ -156,7 +164,7 @@ const session = async (a, r, me, ada, half) => {
   const latest = {}; for (const r of (await call(me, 'rooms.get')).update) if (chats.includes(r.name)) { rooms[r.name] = r._id; latest[r.name] = +new Date(r.lastMessage?.ts?.$date ?? r.lastMessage?.ts ?? 0); }
   let top = chats.reduce((x, y) => latest[y] > latest[x] ? y : x);
   try {
-    apps.forEach(restore); await far(135);
+    apps.forEach(restore); await site(`https://localhost:${ports.theirs}`); await far(135);
     for (const a of apps) if (!fs.existsSync(path.join(folder, a.id + '.ready'))) { console.log('getting ready:', a.name); await a.signIn(); await a.settle(); await a.quit(); fs.writeFileSync(path.join(folder, a.id + '.ready'), ''); }
     if (process.env.PREPARE) return;
     // Both get up to date first, and say where things are.
@@ -173,7 +181,7 @@ const session = async (a, r, me, ada, half) => {
       try { if (kind === 'bare') for (const a of apps) { a.begin(); await park(a); await a.quit(); await a.forget(me); } await starts(kind, 5); } finally { for (const a of apps) { out[a.name][kind].refused = a.far.refused; if (kind === 'bare') { await a.quit().catch(() => {}); restore(a); } } }
     }
   } catch (e) { out.stopped = e.message; console.log('STOPPED', e.message); for (const a of apps) { if (SHOTS) await shot(a, 'stopped').catch(() => {}); await a.quit?.().catch(() => {}); } } finally {
-    const quickest = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 4)]; out.about = { pictures: quickest ? Math.round(1000 / quickest) : null, date: new Date().toISOString().slice(0, 10), minutes: Math.round((Date.now() - from) / 60_000), quick: !!QUICK, quiet: !!QUIET, official: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-Item '${OFFICIAL}').VersionInfo.ProductVersion`]).toString().trim(), pc: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Processor).Name.Trim() + ', ' + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) + ' GB, ' + ((Get-CimInstance Win32_VideoController).CurrentRefreshRate | Select-Object -First 1) + ' Hz, ' + (Get-CimInstance Win32_OperatingSystem).Caption`]).toString().trim() };
-    if (!DRY && !process.env.PREPARE) fs.writeFileSync(path.join(folder, 'result.json'), JSON.stringify(out, null, 1)); console.log(JSON.stringify(out, (k, v) => k === 'parts' ? undefined : typeof v === 'number' ? +v.toFixed(1) : v)); meter.end(); watch.end(); for (const a of apps) a.far?.close(); setTimeout(() => process.exit(out.stopped ? 1 : 0), 500);
+    const quickest = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 4)]; out.about = { pictures: quickest ? Math.round(1000 / quickest) : null, date: new Date().toLocaleDateString('sv'), minutes: Math.round((Date.now() - from) / 60_000), quick: !!QUICK, quiet: !!QUIET, official: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-Item '${OFFICIAL}').VersionInfo.ProductVersion`]).toString().trim(), pc: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Processor).Name.Trim() + ', ' + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) + ' GB, ' + ((Get-CimInstance Win32_VideoController).CurrentRefreshRate | Select-Object -First 1) + ' Hz, ' + (Get-CimInstance Win32_OperatingSystem).Caption`]).toString().trim() };
+    if (!DRY && !process.env.PREPARE) fs.writeFileSync(path.join(folder, 'result.json'), JSON.stringify(out, null, 1)); console.log(JSON.stringify(out, (k, v) => k === 'parts' ? undefined : typeof v === 'number' ? +v.toFixed(1) : v)); meter.end(); watch.end(); for (const a of apps) a.far?.close(); await site('http://localhost:3000').catch(e => console.log('the server keeps the wrong address:', e.message)); setTimeout(() => process.exit(out.stopped ? 1 : 0), 500);
   }
 })().catch(e => { console.error(e.message); process.exit(1); });

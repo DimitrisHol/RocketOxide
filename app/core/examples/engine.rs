@@ -78,6 +78,7 @@ fn main() {
                 engine.send(Command::Open(shown.clone()));
             }
             "older" => if let Some(rid) = rid() { engine.send(Command::Older(rid)) },
+            "whole" | "enough" => if let Some(rid) = rid() { engine.send(Command::Whole { rid, on: word == "whole" }) },
             // Paths hold no spaces, as the server sends them.
             "pictures" => engine.send(Command::Pictures(rest.split_whitespace().map(|p| Wanted { id: file_id(p).unwrap_or_default(), path: p.into() }).collect())),
             // People by username, rooms by "#" and their name.

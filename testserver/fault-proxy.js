@@ -17,6 +17,7 @@ module.exports = ({ port, oneWay = 67 }) => {
       if (sending && p.throttle) { q.pause(); setTimeout(() => q.resume(), d.length / p.throttle * 1000); }
     }); a.on('close', () => entry.done = Date.now()); // open until then, for counting how many at once
     q.on('end', () => {
+      if (entry.path.endsWith('/loadHistory')) entry.asked = String(Buffer.concat(body)); // which chat
       const answer = (code, json, headers = {}) => later(() => { entry.status = code; a.writeHead(code, { 'content-type': 'application/json', ...headers }); a.end(JSON.stringify(json)); });
       if (entry.mode === 'error') return answer(503, { success: false, error: 'made-up trouble' });
       if (entry.mode === 'limit') return answer(429, { success: false, error: 'Error, too many requests. [error-too-many-requests]' }, { 'x-ratelimit-reset': String(Date.now() + 10_000) });

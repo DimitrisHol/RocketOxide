@@ -478,6 +478,7 @@ impl ChatWindow {
             Event::Messages(rid) => if let Some(i) = self.pane_with(&rid) {
                 self.panes[i].asked_older = false;
                 self.reload(i, cx);
+                self.look_again(i, cx);
                 self.reload_thread(i, cx);
             },
             Event::Statuses(list) => self.statuses.extend(list),

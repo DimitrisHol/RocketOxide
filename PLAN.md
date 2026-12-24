@@ -45,7 +45,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 11. **Profile photos** of people, channels and private groups, in the chat list, the messages and the suggestions. Without one there are initials.
 12. **Hiding chats,** with a right click. The next message brings a chat back, as in the official client.
 13. **Who is typing,** above the message box. The app doesn't tell others when you type.
-14. **Search in one chat** with Ctrl+F. It looks at the stored messages, and says how far back they go.
+14. **Search in one chat** with Ctrl+F. It looks at the stored messages, and says how far back they go. One click downloads the rest of the chat in the background, and what is found there appears by itself.
 15. **All actions and shortcuts** in one list with Ctrl+Shift+P. It finds them by name or by shortcut. A test fails if a shortcut is missing there.
 16. **Two chats side by side,** each with its own message box, thread and search. The keys go to the side with the line on top. Both count as read while they are in view. Below 900 pixels only that side shows. A chat can be dragged there from the list or by the top of its side: the middle of a side replaces its chat, the left and right parts open it beside that one, and with two chats open it always replaces one. A chat that is open already swaps sides with the other. While dragging, the side goes dark and says what will happen. The code allows for more than two.
 17. **Hiding the chat list** with Ctrl+B. The next start shows it again. While it is hidden, a line above the chat says when the app is offline.
@@ -80,7 +80,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - [ ] **Switches that are off** can be seen in every theme. In Kanagawa they can't.
 - [ ] **GIFs from Giphy** show in the chat. Now there is only a link.
 - [ ] **`/giphy`** sends one.
-- [ ] **Searching a chat's whole history:** a download in the background of what is not on this PC yet, started from the search in the chat.
+- [x] **Searching a chat's whole history:** a download in the background of what is not on this PC yet, started from the search in the chat.
 - [ ] **Releases on GitHub,** so that other people can download the app.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.
@@ -112,14 +112,14 @@ So only the ninth new chat within 10 seconds has to wait, and never longer than 
 
 - **First run:** the latest messages of every chat, newest chats first. About 15 to 18 chats a minute, so 110 chats take roughly 7 minutes, once.
 - **Scrolling back:** older messages load as you scroll and are kept. This goes ahead of everything else in the queue.
-- **Chosen chats:** pick chats to download completely in the background.
+- **Chosen chats:** "Download them" in the search of a chat fetches all of its history in the background: 3 requests in 10 seconds, so up to 1,800 messages a minute. It takes turns with the other chats, goes on after a restart, and stops with a click. When many messages came while the app was closed, only the gap is fetched, not everything again.
 - **Overnight:** a time window for the big downloads, when few people are online. Eight hours is at most 240,000 messages. The PC and the app have to stay on.
 
-Version 1 has the first two. Chosen chats and the overnight window come right after it.
+The overnight window is not there yet.
 
 Limits to know about:
 
-- Local search finds only what has been stored. Older messages will need the "search on server" button.
+- Local search finds only what has been stored. Older messages have to be downloaded first, or will need the "search on server" button.
 - Message search ignores accents and capitals in any alphabet. It matches words from their beginning, so "rinter" does not find "printer". A single letter is ignored until a second one is typed. Chat names match from the first letter, anywhere in the name.
 - The database holds only chats you can already open. Tested on 8.5.5: a normal user gets nothing from other people's direct messages or from private groups they are not in, live or by asking.
 - What is stored is encrypted, see "Encryption". A database that this version has opened can't be opened by versions from before that.

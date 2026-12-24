@@ -132,7 +132,7 @@ mod tests {
     use core::prelude::v1::test;
 
     fn room(kind: RoomKind, team: bool, favourite: bool, unread: i64) -> Room {
-        Room { rid: String::new(), kind, name: String::new(), display: String::new(), topic: String::new(), announcement: String::new(), roles: vec![], alerts: Default::default(), other_uid: None, unread, mentions: 0, alert: false, last_ts: 0, coverage: None, team, favourite }
+        Room { rid: String::new(), kind, name: String::new(), display: String::new(), topic: String::new(), announcement: String::new(), roles: vec![], alerts: Default::default(), other_uid: None, unread, mentions: 0, alert: false, last_ts: 0, coverage: None, whole: false, team, favourite }
     }
 
     #[test]

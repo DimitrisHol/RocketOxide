@@ -12,6 +12,14 @@ A fast desktop client for Rocket.Chat, written in Rust. Messages are stored in S
 
 See [PLAN.md](PLAN.md) for the design and the server safety rules.
 
+## Download
+
+For Windows 10 or 11 (64-bit). The [releases page](https://github.com/DimitrisHol/RocketOxide/releases) has a zip for each version. Unpack it anywhere and start `RocketOxide.exe`. There is no installer and it doesn't update itself.
+
+The program is not signed, so the first start shows "Windows protected your PC": click **More info**, then **Run anyway**. On Windows 11 with Smart App Control on, Windows blocks it and offers no way past that.
+
+RocketOxide is an unofficial client: it is not made by Rocket.Chat or connected to it. You need a Rocket.Chat server where you log in with a username and password, because logging in through another service (SSO) is not supported yet. It is made and tested with Rocket.Chat 8.5.5.
+
 ## Next to the official app
 
 <picture>

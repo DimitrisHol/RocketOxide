@@ -362,7 +362,8 @@ impl ChatWindow {
                     return this.focus_chat(window, cx);
                 }
                 let l = &this.login;
-                let field = if l.code_needed { &l.code } else if l.user.read(cx).value().is_empty() { &l.user } else { &l.password };
+                let empty = |f: &Entity<InputState>| f.read(cx).value().is_empty();
+                let field = if l.code_needed { &l.code } else if empty(&l.server) { &l.server } else if empty(&l.user) { &l.user } else { &l.password };
                 field.clone().update(cx, |f, cx| f.focus(window, cx));
             }).ok()).ok();
         });
@@ -524,8 +525,13 @@ impl ChatWindow {
         if self.login.busy || self.session.is_some() {
             return;
         }
-        if user.trim().is_empty() || password.is_empty() {
-            self.login.error = Some("Enter your username and password.".into());
+        let missing = if server.trim().is_empty() {
+            Some("Enter the address of your server.")
+        } else {
+            (user.trim().is_empty() || password.is_empty()).then_some("Enter your username and password.")
+        };
+        if let Some(missing) = missing {
+            self.login.error = Some(missing.into());
             return cx.notify();
         }
         self.login.busy = true;

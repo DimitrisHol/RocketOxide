@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RocketOxide: licences of the libraries it is built from</title>
+<style>
+body { font-family: "Segoe UI", sans-serif; max-width: 55em; margin: 2em auto; padding: 0 1em; }
+pre { white-space: pre-wrap; background: #f4f4f4; padding: 1em; }
+</style>
+</head>
+<body>
+<h1>Licences of the libraries in RocketOxide</h1>
+<p>RocketOxide is built from the libraries below. Each licence is shown with the libraries that use it. Other parts, such as the colour themes, icons and emoji names, are in EXTRA-LICENSES.txt. RocketOxide's own licence is in LICENSE.</p>
+<ul>
+{{#each overview}}
+<li>{{name}} ({{count}})</li>
+{{/each}}
+</ul>
+{{#each licenses}}
+<h2>{{name}}</h2>
+<ul>
+{{#each used_by}}
+<li>{{#if crate.repository}}<a href="{{crate.repository}}">{{crate.name}}</a>{{else}}{{crate.name}}{{/if}} {{crate.version}}</li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</body>
+</html>

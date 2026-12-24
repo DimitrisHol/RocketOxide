@@ -1,0 +1,105 @@
+# Builds when a tag like v0.1.0 is pushed, and puts a zip on the releases page. A tag with -rc. in it becomes a
+# pre-release, any other the latest release. Pushing the tag is the decision to publish: there is no draft.
+# The text of the release is releases/<tag>.md.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write       # for the build provenance
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: app   # so that app/.cargo/config.toml is used
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag must match the version in Cargo.toml, and have its release notes
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -cne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match version $v" }
+          $notes = "..\releases\$env:GITHUB_REF_NAME.md"
+          if (-not (Test-Path $notes)) { throw "Write releases/$env:GITHUB_REF_NAME.md first: it is the text of the release" }
+          New-Item -ItemType Directory dist, dist\RocketOxide | Out-Null
+          Copy-Item $notes dist\RELEASE-NOTES.md
+
+      - name: Rust, one fixed version
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default 1.100.1
+
+      - name: Is the shader compiler there?
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\fxc.exe"
+          if (-not $fxc) { throw 'fxc.exe not found' }
+          $fxc.FullName
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: |
+          # Static C runtime, and no folder names of the build machine inside the exe.
+          $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=home --remap-path-prefix=$env:GITHUB_WORKSPACE=src"
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p rocketoxide
+
+      - name: Licence texts
+        run: |
+          cargo install --locked --features cli cargo-about --version 0.9.3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # cargo-about reads the manifests of every platform's libraries, and --frozen lets it download none.
+          cargo fetch --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo about generate --frozen --fail -m ui\Cargo.toml -c about.toml -o dist\RocketOxide\THIRD-PARTY-LICENSES.html about.hbs
+
+      - name: Zip and checksum
+        run: |
+          Copy-Item target\x86_64-pc-windows-msvc\release\rocketoxide.exe dist\RocketOxide\RocketOxide.exe
+          Copy-Item ..\LICENSE, EXTRA-LICENSES.txt dist\RocketOxide\
+          $zip = "dist\RocketOxide-$env:GITHUB_REF_NAME-windows-x64.zip"
+          Compress-Archive dist\RocketOxide $zip
+          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())  $(Split-Path $zip -Leaf)" |
+            Set-Content dist\SHA256SUMS.txt -Encoding ascii
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: app/dist/*.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            app/dist/*.zip
+            app/dist/SHA256SUMS.txt
+            app/dist/RELEASE-NOTES.md
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # only this job may create the release; it runs no project code
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then kind=(--prerelease --latest=false); else kind=(--latest); fi
+          gh release create "$GITHUB_REF_NAME" dist/*.zip dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" \
+            --verify-tag "${kind[@]}" --title "RocketOxide $GITHUB_REF_NAME" --notes-file dist/RELEASE-NOTES.md

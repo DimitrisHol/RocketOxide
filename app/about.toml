@@ -1,0 +1,27 @@
+# For cargo-about, which the release workflow runs to write THIRD-PARTY-LICENSES.html. A licence that is not listed
+# here makes the release fail, so that it is looked at before it is passed on. What no tool finds is in
+# EXTRA-LICENSES.txt.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "0BSD",
+]
+
+targets = ["x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+# Build dependencies stay in: the source of SQLCipher comes in as one.
+private = { ignore = true }
+
+# MPL-2.0 asks that changes to its files be shared. Only used while building, by a macro, and not changed.
+[option-ext]
+accepted = ["MPL-2.0"]
+
+# The SQLite blessing, and the licence of LibTomCrypt, which is in this crate but not built into the app.
+[sqlcipher-src]
+accepted = ["blessing", "WTFPL"]

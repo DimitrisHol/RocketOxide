@@ -1,6 +1,7 @@
 //! The one door everything we ask of the server goes through. It exists to protect the server:
 //! only listed calls, few per minute, two at a time, and a full stop when the server struggles.
 
+use crate::model::Role;
 use rand::Rng;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -19,16 +20,43 @@ pub enum Call {
     Subscriptions,
     Rooms,
     Presence,
+    /// The user's own status.
+    SetStatus,
     /// A chat's messages, asked for the way the official client does. The server counts these per login and
     /// for 10 seconds, and not per network address for a minute like its other calls.
     History,
     Thread,
+    /// Who is in a public chat, or in a private one.
+    ChannelMembers,
+    GroupMembers,
+    /// The same for who has a role there.
+    ChannelRoles,
+    GroupRoles,
+    /// Gives a role in a chat, or takes it away.
+    Role { role: Role, on: bool, private: bool },
+    Topic { private: bool },
+    Announcement { private: bool },
+    /// The user's own account, for the roles they have on the whole server.
+    Me,
+    /// Which roles may do what.
+    Permissions,
     Message,
     Settings,
     React,
     Delete,
     /// Puts a hidden chat back in the list.
     Show,
+    Favourite,
+    /// The notification settings of one chat.
+    Alerts,
+    /// The user's own settings for everything.
+    Prefer,
+    PinnedMessages,
+    StarredMessages,
+    Pin,
+    Unpin,
+    Star,
+    Unstar,
     /// A picture or a file. It is not part of the API and has a lane of its own, see `files.rs`.
     File,
     /// The two steps of sending a file: its bytes, then the message that shows it. They share a third lane.
@@ -46,13 +74,47 @@ impl Call {
             Self::Subscriptions => "subscriptions.get",
             Self::Rooms => "rooms.get",
             Self::Presence => "users.presence",
+            Self::SetStatus => "users.setStatus",
             Self::History => "method.call/loadHistory",
             Self::Thread => "chat.getThreadMessages",
+            Self::ChannelMembers => "channels.members",
+            Self::GroupMembers => "groups.members",
+            Self::ChannelRoles => "channels.roles",
+            Self::GroupRoles => "groups.roles",
+            Self::Role { role, on, private } => match (role, on, private) {
+                (Role::Owner, true, false) => "channels.addOwner",
+                (Role::Owner, false, false) => "channels.removeOwner",
+                (Role::Owner, true, true) => "groups.addOwner",
+                (Role::Owner, false, true) => "groups.removeOwner",
+                (Role::Moderator, true, false) => "channels.addModerator",
+                (Role::Moderator, false, false) => "channels.removeModerator",
+                (Role::Moderator, true, true) => "groups.addModerator",
+                (Role::Moderator, false, true) => "groups.removeModerator",
+                (Role::Leader, true, false) => "channels.addLeader",
+                (Role::Leader, false, false) => "channels.removeLeader",
+                (Role::Leader, true, true) => "groups.addLeader",
+                (Role::Leader, false, true) => "groups.removeLeader",
+            },
+            Self::Topic { private: false } => "channels.setTopic",
+            Self::Topic { private: true } => "groups.setTopic",
+            Self::Announcement { private: false } => "channels.setAnnouncement",
+            Self::Announcement { private: true } => "groups.setAnnouncement",
+            Self::Me => "me",
+            Self::Permissions => "permissions.listAll",
             Self::Message => "chat.getMessage",
             Self::Settings => "settings.public",
             Self::React => "chat.react",
             Self::Delete => "chat.delete",
             Self::Show => "rooms.open",
+            Self::Favourite => "rooms.favorite",
+            Self::Alerts => "rooms.saveNotification",
+            Self::Prefer => "users.setPreferences",
+            Self::PinnedMessages => "chat.getPinnedMessages",
+            Self::StarredMessages => "chat.getStarredMessages",
+            Self::Pin => "chat.pinMessage",
+            Self::Unpin => "chat.unPinMessage",
+            Self::Star => "chat.starMessage",
+            Self::Unstar => "chat.unStarMessage",
             Self::File => "file", // only the name in the log: the address is the file's own
             Self::Media => "rooms.media",
             Self::MediaConfirm => "rooms.mediaConfirm",
@@ -65,7 +127,7 @@ impl Call {
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::History | Self::React | Self::Delete | Self::Show | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Alerts | Self::Prefer | Self::Pin | Self::Unpin | Self::Star | Self::Unstar | Self::Role { .. } | Self::Topic { .. } | Self::Announcement { .. } | Self::Media | Self::MediaConfirm)
     }
 }
 

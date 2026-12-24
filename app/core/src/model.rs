@@ -1,5 +1,7 @@
 //! The few things version 1 knows about, read from the server's JSON.
 
+use crate::alerts::Alerts;
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -48,6 +50,15 @@ impl Status {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Away => "away",
+            Self::Busy => "busy",
+            Self::Offline => "offline",
+        }
+    }
+
     /// The live connection sends statuses as numbers.
     pub fn from_number(n: i64) -> Self {
         match n {
@@ -86,6 +97,10 @@ pub struct Subscription {
     pub alert: bool,
     /// False when the user has hidden the chat from their list.
     pub open: bool,
+    pub favourite: bool,
+    /// The user's own roles in this chat.
+    pub roles: Vec<String>,
+    pub alerts: Alerts,
 }
 
 impl Subscription {
@@ -101,6 +116,9 @@ impl Subscription {
             mentions: v["userMentions"].as_i64().unwrap_or(0),
             alert: v["alert"].as_bool().unwrap_or(false),
             open: v["open"].as_bool().unwrap_or(true),
+            favourite: v["f"].as_bool().unwrap_or(false),
+            roles: words(&v["roles"]),
+            alerts: Alerts::parse(v),
         })
     }
 }
@@ -114,6 +132,9 @@ pub struct RoomInfo {
     pub last_message: Option<Message>,
     /// Whether it is the main room of a team. `None` when we were not told.
     pub team: Option<bool>,
+    /// Empty when there is none, and `None` when we were not told.
+    pub topic: Option<String>,
+    pub announcement: Option<String>,
 }
 
 impl RoomInfo {
@@ -124,7 +145,117 @@ impl RoomInfo {
             uids: v["uids"].as_array().map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
             last_message: Message::parse(&v["lastMessage"]),
             team: Some(v["teamMain"].as_bool().unwrap_or(false)),
+            topic: Some(text(v, "topic").unwrap_or_default()),
+            announcement: Some(text(v, "announcement").unwrap_or_default()),
         })
+    }
+}
+
+/// The two texts about a chat that can be changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Topic,
+    Announcement,
+}
+
+/// The roles in a chat that the app shows and can change, the highest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Role {
+    Owner,
+    Moderator,
+    Leader,
+}
+
+impl Role {
+    pub const ALL: [Self; 3] = [Self::Owner, Self::Moderator, Self::Leader];
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "owner" => Some(Self::Owner),
+            "moderator" => Some(Self::Moderator),
+            "leader" => Some(Self::Leader),
+            _ => None,
+        }
+    }
+}
+
+/// Who is in a chat with several people.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Roster {
+    /// Up to a few hundred of them.
+    pub people: Vec<(Person, Status)>,
+    pub total: usize,
+    /// The roles of those who have one, by user id.
+    pub roles: Vec<(String, Vec<Role>)>,
+}
+
+impl Roster {
+    /// From the answer of `channels.roles`.
+    pub fn parse_roles(answer: &Value) -> Vec<(String, Vec<Role>)> {
+        list(&answer["roles"]).filter_map(|v| {
+            let roles: Vec<Role> = list(&v["roles"]).filter_map(|r| Role::from_code(r.as_str()?)).collect();
+            Some((text(&v["u"], "_id")?, roles)).filter(|(_, r)| !r.is_empty())
+        }).collect()
+    }
+}
+
+/// What the app may want to know whether the user is allowed to do in a chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Right {
+    EditRoom,
+    SetOwner,
+    SetModerator,
+    SetLeader,
+    PinMessage,
+}
+
+impl Right {
+    const ALL: [(Self, &str); 5] = [(Self::EditRoom, "edit-room"), (Self::SetOwner, "set-owner"), (Self::SetModerator, "set-moderator"), (Self::SetLeader, "set-leader"), (Self::PinMessage, "pin-message")];
+}
+
+/// The user's own roles on the whole server, and which roles may do the things in [`Right`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rights {
+    mine: Vec<String>,
+    by: [Vec<String>; 5],
+}
+
+impl Rights {
+    pub fn new(me: &Value, grants: &Grants) -> Self {
+        Self { mine: words(&me["roles"]), by: grants.by.clone() }
+    }
+
+    /// `in_chat` are the user's own roles in the chat in question.
+    pub fn may(&self, right: Right, in_chat: &[String]) -> bool {
+        self.by[right as usize].iter().any(|r| self.mine.contains(r) || in_chat.contains(r))
+    }
+}
+
+/// Which roles may do the things in [`Right`]. The server's whole list has some thousand entries, so this is kept,
+/// and from then on it is asked only for what changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Grants {
+    by: [Vec<String>; 5],
+    /// The newest change in it, in milliseconds since 1970. 0 if nothing is known yet.
+    pub newest: i64,
+}
+
+impl Grants {
+    /// Takes over an answer of `permissions.listAll`: everything, or what changed.
+    pub fn update(&mut self, answer: &Value) {
+        let place = |p: &Value| Right::ALL.iter().position(|(_, name)| p["_id"] == *name);
+        for p in list(&answer["update"]) {
+            self.newest = self.newest.max(time(&p["_updatedAt"]).unwrap_or(0));
+            if let Some(i) = place(p) {
+                self.by[i] = words(&p["roles"]);
+            }
+        }
+        for p in list(&answer["remove"]) {
+            self.newest = self.newest.max(time(&p["_deletedAt"]).unwrap_or(0));
+            if let Some(i) = place(p) {
+                self.by[i].clear();
+            }
+        }
     }
 }
 
@@ -134,11 +265,15 @@ pub struct Notification {
     pub rid: String,
     pub title: String,
     pub text: String,
+    /// Who wrote it: the username, and the name to show.
+    pub from: Option<(String, String)>,
 }
 
 impl Notification {
     pub fn parse(v: &Value) -> Option<Self> {
-        Some(Self { rid: text(&v["payload"], "rid").filter(|r| !r.is_empty())?, title: text(v, "title").unwrap_or_default(), text: text(v, "text").unwrap_or_default() })
+        let (sender, some) = (&v["payload"]["sender"], |v: &Value, key| text(v, key).filter(|t| !t.is_empty()));
+        let from = some(sender, "username").map(|username| (username.clone(), some(sender, "name").unwrap_or(username)));
+        Some(Self { rid: some(&v["payload"], "rid")?, title: text(v, "title").unwrap_or_default(), text: text(v, "text").unwrap_or_default(), from })
     }
 }
 
@@ -174,6 +309,25 @@ pub struct Extra {
     /// How many answers its thread has, and when the last one came.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replies: Option<(i64, i64)>,
+    /// What the server found out about the links in it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// The ids of those who starred it. The server tells live messages about everybody's stars.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub starred: Vec<String>,
+    /// For the notice that a message was pinned: when that one was written, and by whom. The server does not send
+    /// the message itself again then.
+    #[serde(skip)]
+    pub pin_of: Option<(i64, String)>,
+}
+
+impl Extra {
+    /// The quoted messages.
+    pub fn quotes(&self) -> impl Iterator<Item = &Card> {
+        self.cards.iter().filter(|c| c.quoted.is_some())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -197,6 +351,99 @@ pub struct Picture {
     pub height: u32,
 }
 
+/// A link in a message, with what its preview shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Link {
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub site: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub about: String,
+    /// The address of its picture. Empty when it has none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub image: String,
+    /// The link is a picture or a GIF, which shows by itself instead of a card.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picture: bool,
+    /// Of the picture, zero when the server doesn't say.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A message has no more previews than this.
+const PREVIEWS: usize = 3;
+
+/// Giphy offers every GIF at this height too, which is plenty here and a fraction of the size.
+const SMALL_GIF: u32 = 200;
+
+impl Link {
+    fn parse(v: &Value) -> Option<Self> {
+        let address = text(v, "url")?;
+        let url = Url::parse(&address).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+        if v["ignoreParse"] == true {
+            return None; // a link to a message, which is shown as a quote
+        }
+        let meta = &v["meta"];
+        let first = |keys: &[&str]| keys.iter().find_map(|k| text(meta, k).filter(|s| !s.trim().is_empty()));
+        let line = |keys: &[&str], most: usize| first(keys).map_or_else(String::new, |s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect());
+        let host = url.host_str()?.to_owned();
+        let kind = v["headers"]["contentType"].as_str().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        // The server's lookup of a picture finds no page, only what kind of file it is.
+        let file = matches!(kind.as_str(), "image/gif" | "image/png" | "image/jpeg" | "image/webp");
+        let image = if file {
+            Some(url.clone())
+        } else {
+            first(&["ogImage", "twitterImage", "msapplicationTileImage", "oembedThumbnailUrl"]).and_then(|i| url.join(i.trim()).ok())
+        };
+        let gif_site = ["giphy.com", "tenor.com"].iter().any(|s| host == *s || host.ends_with(&format!(".{s}")));
+        let side = |keys: &[&str]| first(keys).and_then(|n| n.parse::<u32>().ok()).filter(|_| !file).unwrap_or(0);
+        let (mut width, mut height) = (side(&["ogImageWidth", "oembedThumbnailWidth"]), side(&["ogImageHeight", "oembedThumbnailHeight"]));
+        let image = image.map(|i| match smaller(&i) {
+            Some(small) => {
+                if height > SMALL_GIF {
+                    (width, height) = ((u64::from(width) * u64::from(SMALL_GIF) / u64::from(height)) as u32, SMALL_GIF);
+                }
+                small
+            }
+            None => i.into(),
+        });
+        let picture = image.is_some() && (file || gif_site);
+        let mut title = line(&["ogTitle", "twitterTitle", "pageTitle", "oembedTitle", "title"], 200);
+        if file {
+            title = url.path_segments().and_then(|mut p| p.next_back()).unwrap_or("").to_owned();
+        }
+        if title.is_empty() && !picture {
+            return None;
+        }
+        let site = Some(line(&["ogSiteName", "oembedProviderName"], 60)).filter(|s| !s.is_empty()).unwrap_or_else(|| host.strip_prefix("www.").unwrap_or(&host).to_owned());
+        let about = if file { String::new() } else { line(&["ogDescription", "twitterDescription", "description"], 300) };
+        Some(Self { url: address, site, title, about, image: image.unwrap_or_default(), picture, width, height })
+    }
+}
+
+/// The links of a message that get a preview. Those to the server itself, at any of its addresses, get none.
+pub fn previews<'a>(links: &'a [Link], own: &[String]) -> impl Iterator<Item = &'a Link> {
+    let server = |address: &str| Url::parse(address).ok().and_then(|u| Some((u.host_str()?.to_owned(), u.port())));
+    let own: Vec<_> = own.iter().filter_map(|a| server(a)).collect();
+    links.iter().filter(move |l| server(&l.url).is_some_and(|s| !own.contains(&s))).take(PREVIEWS)
+}
+
+/// The smaller GIF of one at Giphy.
+fn smaller(image: &Url) -> Option<String> {
+    let host = image.host_str()?;
+    let giphy = host == "i.giphy.com" || host.starts_with("media") && host.ends_with(".giphy.com");
+    let (path, name) = image.path().rsplit_once('/')?;
+    (giphy && matches!(name, "giphy.gif" | "giphy.webp")).then(|| {
+        let mut small = image.clone();
+        small.set_path(&format!("{path}/{SMALL_GIF}.gif"));
+        small.set_query(None);
+        small.into()
+    })
+}
+
 /// A quoted message, or what a bot attached to its message.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -212,7 +459,16 @@ pub struct Card {
     pub link: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// Where a quoted message is from, as its link says: "channel/name", "group/name" or "direct/id".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
+    /// What a quoted message had attached.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<File>,
 }
+
+/// Stands for the text of a message that the app can't decrypt.
+const ENCRYPTED: &str = "[encrypted message]";
 
 impl Message {
     pub fn parse(v: &Value) -> Option<Self> {
@@ -221,7 +477,7 @@ impl Message {
         let kind = text(v, "t");
         // We can't decrypt these yet, and what they hold instead is unreadable.
         let secret = kind.as_deref() == Some("e2e");
-        let mut body = if secret { "[encrypted message]".to_owned() } else { text(v, "msg").unwrap_or_default() };
+        let mut body = if secret { ENCRYPTED.to_owned() } else { text(v, "msg").unwrap_or_default() };
         let mut extra = Extra { replies: v["tcount"].as_i64().filter(|n| *n > 0).map(|n| (n, time(&v["tlm"]).unwrap_or(ts))), ..Extra::default() };
         for a in list(&v["attachments"]).filter(|_| !secret) {
             match File::parse(a) {
@@ -240,6 +496,12 @@ impl Message {
             let Some(end) = body.find(')') else { break };
             body = body[end + 1..].trim_start().to_owned();
         }
+        extra.links = list(&v["urls"]).filter(|_| !secret).filter_map(Link::parse).collect();
+        extra.pinned = v["pinned"] == true;
+        extra.starred = list(&v["starred"]).filter_map(|s| text(s, "_id")).collect();
+        if kind.as_deref() == Some("message_pinned") {
+            extra.pin_of = time(&v["attachments"][0]["ts"]).zip(text(&v["attachments"][0], "author_name"));
+        }
         for (emoji, who) in v["reactions"].as_object().into_iter().flatten() {
             extra.reactions.push((emoji.clone(), list(&who["usernames"]).filter_map(|u| u.as_str().map(str::to_owned)).collect()));
         }
@@ -256,6 +518,28 @@ impl Message {
             updated_at: time(&v["_updatedAt"]).unwrap_or(ts),
             extra,
         })
+    }
+
+    /// Notices have nothing to pass on, and an encrypted one can't be read here.
+    pub fn can_forward(&self) -> bool {
+        self.system.is_none() && self.body != ENCRYPTED
+    }
+
+    /// Whether it is pinned, or with `star`, whether this user has starred it.
+    pub fn is_kept(&self, star: bool, uid: &str) -> bool {
+        if star { self.extra.starred.iter().any(|s| s == uid) } else { self.extra.pinned }
+    }
+
+    /// Pins or unpins it, or with `star` adds or takes back this user's star.
+    pub fn keep(&mut self, star: bool, uid: &str, on: bool) {
+        if !star {
+            self.extra.pinned = on;
+            return;
+        }
+        self.extra.starred.retain(|s| s != uid);
+        if on {
+            self.extra.starred.push(uid.to_owned());
+        }
     }
 
     /// Adds or takes back a reaction.
@@ -411,14 +695,22 @@ impl Card {
             let (title, value) = (f["title"].as_str().unwrap_or(""), f["value"].as_str().map_or_else(|| f["value"].to_string(), str::to_owned));
             add_line(&mut body, &if title.is_empty() { value } else { format!("*{title}* {value}") });
         }
-        // Files and quotes inside a quote, by name only.
-        for inner in list(&a["attachments"]).filter_map(File::parse) {
-            add_line(&mut body, &format!("[file: {}]", inner.name));
-        }
+        let files: Vec<File> = list(&a["attachments"]).filter_map(File::parse).collect();
+        let from = if quoted.is_some() { place(&link) } else { String::new() };
         let first = |keys: &[&str]| keys.iter().find_map(|k| text(a, k).filter(|s| !s.is_empty())).unwrap_or_default();
         let link = if quoted.is_some() { String::new() } else { first(&["title_link", "author_link", "image_url", "video_url", "audio_url"]) };
-        let c = Self { quoted, author: first(&["author_name"]), title: first(&["title"]), link, text: body };
+        let c = Self { quoted, author: first(&["author_name"]), title: first(&["title"]), link, text: body, from, files };
         (c != Self::default()).then_some(c)
+    }
+}
+
+/// The last two parts of the path of a link to a message.
+fn place(link: &str) -> String {
+    let path = link.split_once('?').map_or(link, |(path, _)| path);
+    let mut parts = path.rsplit('/');
+    match (parts.next(), parts.next()) {
+        (Some(name), Some(kind @ ("channel" | "group" | "direct"))) => format!("{kind}/{name}"),
+        _ => String::new(),
     }
 }
 
@@ -431,6 +723,10 @@ fn add_line(all: &mut String, line: &str) {
 
 fn list(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
+}
+
+fn words(v: &Value) -> Vec<String> {
+    list(v).filter_map(|w| w.as_str().map(str::to_owned)).collect()
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -499,6 +795,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reads_what_is_said_about_a_chat_and_the_users_roles_there() {
+        let s = Subscription::parse(&json!({"rid":"r","t":"p","name":"x","roles":["owner","leader"]})).unwrap();
+        assert_eq!(s.roles, ["owner", "leader"]);
+        assert!(Subscription::parse(&json!({"rid":"r","t":"c","name":"x"})).unwrap().roles.is_empty());
+        let room = RoomInfo::parse(&json!({"_id":"r","topic":"Plans","announcement":"Friday"})).unwrap();
+        assert_eq!((room.topic.as_deref(), room.announcement.as_deref()), (Some("Plans"), Some("Friday")));
+        let bare = RoomInfo::parse(&json!({"_id":"r"})).unwrap();
+        assert_eq!((bare.topic.as_deref(), bare.announcement.as_deref()), (Some(""), Some("")), "a removed one is left out");
+    }
+
+    #[test]
+    fn reads_the_roles_of_the_people_in_a_chat() {
+        let answer = json!({"roles":[{"u":{"_id":"a"},"roles":["owner","leader"]},{"u":{"_id":"b"},"roles":["special"]},{"u":{"_id":"c"},"roles":["moderator"]}]});
+        assert_eq!(Roster::parse_roles(&answer), [("a".to_owned(), vec![Role::Owner, Role::Leader]), ("c".to_owned(), vec![Role::Moderator])]);
+        assert_eq!([Role::Leader, Role::Owner, Role::Moderator].iter().min(), Some(&Role::Owner), "the highest comes first");
+    }
+
+    #[test]
+    fn rights_come_from_the_users_roles_on_the_server_and_in_the_chat() {
+        let permissions = json!({"update":[{"_id":"edit-room","roles":["admin","owner","moderator"]},{"_id":"set-owner","roles":["admin","owner"]},{"_id":"other","roles":["user"]}]});
+        let (owner, moderator, none) = (["owner".to_owned()], ["moderator".to_owned()], []);
+        let mut grants = Grants::default();
+        grants.update(&permissions);
+        let user = Rights::new(&json!({"roles":["user"]}), &grants);
+        assert!(user.may(Right::EditRoom, &owner) && user.may(Right::EditRoom, &moderator) && user.may(Right::SetOwner, &owner));
+        assert!(!user.may(Right::SetOwner, &moderator) && !user.may(Right::EditRoom, &none) && !user.may(Right::PinMessage, &owner));
+        let admin = Rights::new(&json!({"roles":["user","admin"]}), &grants);
+        assert!(admin.may(Right::SetOwner, &none));
+        assert!(!Rights::default().may(Right::EditRoom, &owner), "nothing is allowed while nothing is known");
+    }
+
+    #[test]
+    fn grants_take_over_only_what_changed() {
+        let (owner, moderator) = (["owner".to_owned()], ["moderator".to_owned()]);
+        let mut g = Grants::default();
+        g.update(&json!({"update":[{"_id":"edit-room","_updatedAt":"2026-12-22T20:41:41.682Z","roles":["owner"]},{"_id":"pin-message","_updatedAt":"2026-12-22T20:41:40.000Z","roles":["owner"]},{"_id":"other","_updatedAt":"2026-12-22T20:41:51.795Z","roles":[]}],"remove":[]}));
+        assert_eq!(to_iso(g.newest), "2026-12-22T20:41:51.795Z", "also of one the app has no use for");
+        let kept: Grants = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+        assert_eq!(kept, g);
+        g.update(&json!({"update":[],"remove":[]}));
+        assert_eq!(kept, g, "nothing new changes nothing");
+        g.update(&json!({"update":[{"_id":"edit-room","_updatedAt":"2026-12-23T08:00:00.000Z","roles":["moderator"]}],"remove":[{"_id":"pin-message","_deletedAt":"2026-12-23T09:00:00.000Z"}]}));
+        let user = Rights::new(&json!({"roles":["user"]}), &g);
+        assert!(user.may(Right::EditRoom, &moderator) && !user.may(Right::EditRoom, &owner) && !user.may(Right::PinMessage, &owner));
+        assert_eq!(to_iso(g.newest), "2026-12-23T09:00:00.000Z");
+    }
+
     fn message(more: Value) -> Message {
         let mut v = json!({"_id":"a","rid":"r","ts":{"$date":5},"msg":"hi","u":{"username":"bo","name":"Bo B"}});
         v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -527,10 +871,66 @@ mod tests {
         assert_eq!((m.thread.as_deref(), m.extra.replies), (Some("t"), Some((2, 9))));
         assert_eq!(m.extra.reactions, [(":tada:".to_owned(), vec!["bo".to_owned(), "al".to_owned()])]);
         assert_eq!(m.extra.cards, [
-            Card { quoted: Some("abc".into()), author: "al".into(), text: "Shall we?\n[file: b.png]".into(), ..Card::default() },
+            Card { quoted: Some("abc".into()), author: "al".into(), text: "Shall we?".into(), from: "channel/y".into(), files: vec![File { name: "b.png".into(), path: "/file-upload/4/b.png".into(), size: None, picture: Some(Picture { path: "/file-upload/4/b.png".into(), width: 0, height: 0 }) }], ..Card::default() },
             Card { title: "Build 7".into(), link: "https://ci/7".into(), text: "failed\n*Branch* main".into(), ..Card::default() }]);
         assert!(m.extra.files.is_empty(), "pictures from elsewhere are never fetched");
         assert_eq!(m.all_text(), "hi\nBuild 7\nfailed\n*Branch* main");
+    }
+
+    #[test]
+    fn a_quote_says_which_chat_it_is_from() {
+        assert_eq!(place("https://chat.example.com/sub/group/plans?msg=abc"), "group/plans");
+        assert_eq!(place("https://chat.example.com/direct/r1?msg=abc&x=1"), "direct/r1");
+        assert_eq!(place("https://ci.example.com/build/7?msg=abc"), "");
+    }
+
+    #[test]
+    fn notices_and_encrypted_messages_are_not_passed_on() {
+        assert!(message(json!({})).can_forward());
+        assert!(!message(json!({"t":"uj"})).can_forward() && !message(json!({"t":"e2e"})).can_forward());
+    }
+
+    #[test]
+    fn reads_what_the_server_found_about_links() {
+        let m = message(json!({"urls":[
+            {"url":"https://www.example.com/a","meta":{"pageTitle":"Page","ogTitle":" The\n title ","twitterDescription":"About it","ogImage":"/i.png"},"headers":{"contentType":"text/html; charset=utf-8"}},
+            {"url":"https://media.giphy.com/media/x/giphy.gif","meta":{},"headers":{"contentType":"image/gif"}},
+            {"url":"https://giphy.com/gifs/cat-x","meta":{"ogTitle":"Cat","ogSiteName":"GIPHY","ogImage":"https://media2.giphy.com/media/v1.abc/x/giphy.webp","ogImageWidth":"480","ogImageHeight":"360"}},
+            {"url":"https://tenor.com/view/x","meta":{"ogTitle":"Wave","ogImage":"https://media1.tenor.com/m/y/wave.gif"}},
+            {"url":"https://example.com/nothing","meta":{"ogImage":"https://example.com/i.png"}},
+            {"url":"https://example.com/logo.svg","meta":{},"headers":{"contentType":"image/svg+xml"}},
+            {"url":"http://localhost:3000/channel/x?msg=1","meta":{"ogTitle":"A quote"},"ignoreParse":true},
+            {"url":"//example.com/no-scheme","meta":{"ogTitle":"x"}}]}));
+        let l = &m.extra.links;
+        assert_eq!(l.len(), 4);
+        assert_eq!(l[0], Link { url: "https://www.example.com/a".into(), site: "example.com".into(), title: "The title".into(), about: "About it".into(), image: "https://www.example.com/i.png".into(), ..Link::default() });
+        assert!(l[1].picture && l[1].image == "https://media.giphy.com/media/x/200.gif" && l[1].title == "giphy.gif" && l[1].width == 0);
+        assert_eq!((l[2].picture, l[2].image.as_str(), l[2].width, l[2].height, l[2].site.as_str()), (true, "https://media2.giphy.com/media/v1.abc/x/200.gif", 266, 200, "GIPHY"));
+        assert!(l[3].picture && l[3].image == "https://media1.tenor.com/m/y/wave.gif");
+        assert!(message(json!({"t":"e2e","urls":[{"url":"https://a.example","meta":{"ogTitle":"x"}}]})).extra.links.is_empty());
+    }
+
+    #[test]
+    fn three_links_to_other_places_get_a_preview() {
+        let link = |url: &str| Link { url: url.into(), ..Link::default() };
+        let all = [link("https://chat.example.com/channel/x"), link("http://localhost:3000/a"), link("https://a.example"), link("http://127.0.0.1:8000/b"), link("https://b.example"), link("https://c.example")];
+        let shown = |own: &[&str]| previews(&all, &own.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|l| l.url.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(&["https://chat.example.com", "http://localhost:3000"]), ["https://a.example", "http://127.0.0.1:8000/b", "https://b.example"]);
+    }
+
+    #[test]
+    fn reads_pins_and_stars() {
+        let mut m = message(json!({"pinned":true,"starred":[{"_id":"u1"},{"_id":"u2"}]}));
+        assert!(m.is_kept(false, "me") && m.is_kept(true, "u2") && !m.is_kept(true, "me"), "somebody else's star is not ours");
+        m.keep(true, "me", true);
+        m.keep(true, "me", true);
+        assert_eq!(m.extra.starred, ["u1", "u2", "me"]);
+        m.keep(true, "me", false);
+        m.keep(false, "me", false);
+        assert_eq!((m.extra.starred.len(), m.extra.pinned), (2, false));
+        assert!(!message(json!({"pinned":false,"starred":[]})).extra.pinned);
+        let notice = message(json!({"t":"message_pinned","msg":"","attachments":[{"text":"hi","author_name":"al","ts":{"$date":3}}]}));
+        assert_eq!(notice.extra.pin_of, Some((3, "al".to_owned())));
     }
 
     #[test]

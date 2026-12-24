@@ -52,6 +52,8 @@ pub struct Style {
     pub italic: bool,
     pub strike: bool,
     pub code: bool,
+    /// One of the words the user wants to see marked.
+    pub marked: bool,
     pub target: Option<Target>,
 }
 
@@ -91,6 +93,61 @@ pub fn parse(message: &str) -> Vec<Block> {
         return vec![Block::BigEmoji(emoji)];
     }
     Parser::new(text).blocks()
+}
+
+/// Marks the user's words in all of the text. A word has to stand alone, as the server sees it when it decides whom to tell.
+pub fn mark(all: &mut [Block], words: &[String]) {
+    if words.is_empty() {
+        return;
+    }
+    for b in all {
+        match b {
+            Block::Text(r) | Block::Heading(_, r) => mark_in(r, words),
+            Block::Quote(inner) => mark(inner, words),
+            Block::List(items) => items.iter_mut().for_each(|i| mark_in(&mut i.text, words)),
+            Block::Code { .. } | Block::BigEmoji(_) => {}
+        }
+    }
+}
+
+fn mark_in(r: &mut Rich, words: &[String]) {
+    let mut found: Vec<Range<usize>> = words.iter().flat_map(|w| places(&r.text, w)).collect();
+    if found.is_empty() {
+        return;
+    }
+    found.sort_by_key(|f| f.start);
+    // Every edge of a span or of a word begins a new span.
+    let mut edges: Vec<usize> = found.iter().chain(r.spans.iter().map(|s| &s.range)).flat_map(|f| [f.start, f.end]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let old = std::mem::take(&mut r.spans);
+    r.spans = edges.windows(2).map(|e| e[0]..e[1]).filter_map(|range| {
+        let style = old.iter().find(|s| s.range.contains(&range.start)).map(|s| s.style.clone());
+        let marked = found.iter().any(|f| f.contains(&range.start));
+        (style.is_some() || marked).then(|| Span { range, style: Style { marked, ..style.unwrap_or_default() } })
+    }).collect();
+}
+
+/// Where `word` stands in the text, in small or capital letters.
+fn places(text: &str, word: &str) -> Vec<Range<usize>> {
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut all = vec![];
+    let mut before = None;
+    let mut from = 0;
+    for (at, c) in text.char_indices() {
+        if at >= from && !before.is_some_and(in_word) {
+            let mut rest = text[at..].char_indices();
+            let mut last = 0;
+            let fits = word.chars().all(|w| rest.next().is_some_and(|(i, c)| { last = i + c.len_utf8(); same(w, c) }));
+            if fits && last > 0 && !text[at + last..].starts_with(in_word) {
+                all.push(at..at + last);
+                from = at + last;
+            }
+        }
+        before = Some(c);
+    }
+    all
 }
 
 /// Rocket.Chat marks a quoted message with an invisible link in front of the answer.
@@ -1052,6 +1109,28 @@ mod tests {
             done = s.range.end;
         }
         out + &r.text[done..]
+    }
+
+    #[test]
+    fn the_users_words_are_marked_where_they_stand_alone() {
+        let marked = |text: &str, words: &[&str]| {
+            let mut all = parse(text);
+            mark(&mut all, &words.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+            let mut out = vec![];
+            for b in &all {
+                if let Block::Text(r) = b { out.extend(r.spans.iter().filter(|s| s.style.marked).map(|s| r.text[s.range.clone()].to_owned())) }
+            }
+            out
+        };
+        assert_eq!(marked("Tea? No teapot, steak or green TEA.", &["tea"]), ["Tea", "TEA"]);
+        assert_eq!(marked("Green tea, please", &["green tea", "TEA"]), ["Green ", "tea"], "one inside another");
+        assert_eq!(marked("Καλημέρα ΩΜΈΓΑ, ωμέγας", &["Ωμέγα"]), ["ΩΜΈΓΑ"]);
+        assert_eq!(marked("50% off_50%", &["50%"]), ["50%"]);
+        assert!(marked("nothing here `tea`", &["", "no"]).is_empty());
+        let mut all = parse("*green tea* and [the tea](https://a.example)");
+        mark(&mut all, &["tea".into()]);
+        let Block::Text(r) = &all[0] else { panic!() };
+        assert_eq!(rich(r), "{b|green }{b|tea} and {link https://a.example|the }{link https://a.example|tea}", "what was there stays");
     }
 
     fn show(blocks: &[Block]) -> String {

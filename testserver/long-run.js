@@ -3,7 +3,7 @@
 // Usage: node long-run.js <exe built with --features driver> <folder made by the "fill" example> <hours> <report file>
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process'), { DatabaseSync } = require('node:sqlite');
 const { open, env, sleep } = require('./window.js'), proxy = require('./fault-proxy.js'), [, , exe, filled, hours, report] = process.argv;
-const say = s => fs.appendFileSync(report, `${new Date().toTimeString().slice(0, 8)}  ${s}\n`), MINUTE = 60_000;
+const peek = require('./peek.js')(exe), say = s => fs.appendFileSync(report, `${new Date().toTimeString().slice(0, 8)}  ${s}\n`), MINUTE = 60_000;
 (async () => {
   const p = await proxy({ port: 3218 }), data = fs.mkdtempSync(path.join(os.tmpdir(), 'rocketoxide-long-')); fs.cpSync(filled, data, { recursive: true });
   const db = new DatabaseSync(path.join(data, 'chat.sqlite')); db.exec("UPDATE meta SET value = 'http://127.0.0.1:3218' WHERE key = 'server'"); db.close();
@@ -12,7 +12,7 @@ const say = s => fs.appendFileSync(report, `${new Date().toTimeString().slice(0,
   const as = { 'Content-Type': 'application/json', 'X-Auth-Token': b.authToken, 'X-User-Id': b.userId }, post = async (ep, body) => (await fetch('http://127.0.0.1:3000/api/v1/' + ep, { method: 'POST', headers: as, body: JSON.stringify(body) })).json();
   const { group } = await post('groups.create', { name: 'long-run-' + Date.now(), members: [env.TESTER_USERNAME] });
   const w = open(exe, { data }), sent = [], start = Date.now(), end = start + hours * 3600_000; let minute = 0, failed = 0;
-  const stored = () => { const d = new DatabaseSync(path.join(data, 'chat.sqlite'), { readOnly: true }); try { const q = d.prepare('SELECT 1 x FROM message WHERE id = ?'); return sent.filter(s => Date.now() - s.t > 2 * MINUTE && !q.get(s.id)).length; } finally { d.close(); } };
+  const stored = () => peek.database(data, d => { const q = d.prepare('SELECT 1 x FROM message WHERE id = ?'); return sent.filter(s => Date.now() - s.t > 2 * MINUTE && !q.get(s.id)).length; });
   await sleep(1500); await w.login('http://127.0.0.1:3218'); say(`logged in: ${await w.until('id:chat-general-chat-team', 15_000) !== null}`);
   while (Date.now() < end) {
     const next = start + ++minute * MINUTE;

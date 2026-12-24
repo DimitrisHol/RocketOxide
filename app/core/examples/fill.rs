@@ -8,7 +8,7 @@ fn main() {
     let copies: i64 = args.get(2).map_or(1, |n| n.parse().unwrap());
     std::fs::create_dir_all(&args[1]).unwrap();
     let file = std::path::Path::new(&args[1]).join("chat.sqlite");
-    let mut store = Store::open(&file).unwrap();
+    let mut store = Store::open_readable(&file).unwrap();
     let mut chats: HashMap<String, Vec<Message>> = HashMap::new();
     for line in std::io::stdin().lock().lines() {
         let v: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();

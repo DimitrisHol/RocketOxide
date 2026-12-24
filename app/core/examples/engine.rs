@@ -14,7 +14,7 @@ fn main() {
         v["at"] = json!(started.elapsed().as_millis() as u64);
         println!("{v}");
     };
-    let (engine, mut events) = engine::start(config).expect("engine starts");
+    let (engine, mut events, vault) = engine::start(config).expect("engine starts");
     std::thread::spawn(move || {
         while let Some(e) = events.blocking_recv() {
             say(match e {
@@ -27,7 +27,17 @@ fn main() {
                 Event::Rooms => json!({"e": "rooms"}),
                 Event::Messages(rid) => json!({"e": "messages", "rid": rid}),
                 Event::Notification(n) => json!({"e": "notification", "rid": n.rid, "title": n.title, "text": n.text}),
+                Event::Members { rid, result } => json!({ "e": "members", "rid": rid, "names": result.as_ref().ok().map(|all| all.people.iter().map(|(p, _)| p.username.clone()).collect::<Vec<_>>()), "error": result.err() }),
+                Event::Role { rid, uid, role, on } => json!({"e": "role", "rid": rid, "uid": uid, "role": format!("{role:?}"), "on": on}),
+                Event::RolesChanged(rid) => json!({"e": "roles-changed", "rid": rid}),
+                Event::Preferences => json!({"e": "preferences"}),
+                Event::Rights(_) => json!({"e": "rights"}),
                 Event::People => json!({"e": "people"}),
+                Event::Kept { rid, result } => json!({ "e": "kept", "rid": rid, "ids": result.as_ref().ok().map(|(all, _)| all.iter().map(|m| m.id.clone()).collect::<Vec<_>>()), "error": result.err() }),
+                Event::Changed(m) => json!({"e": "changed", "rid": m.rid, "id": m.id, "pinned": m.extra.pinned, "starred": m.extra.starred}),
+                Event::Deleted(id) => json!({"e": "deleted", "id": id}),
+                Event::Unlisted(rid) => json!({"e": "unlisted", "rid": rid}),
+                Event::Remembered(m) => json!({"e": "remembered", "id": m.id}),
                 Event::Direct(rid) => json!({"e": "direct", "rid": rid}),
                 Event::Typing { rid, thread, who, on } => json!({"e": "typing", "rid": rid, "thread": thread, "who": who, "on": on}),
                 Event::Refused(why) => json!({"e": "refused", "why": why}),
@@ -54,7 +64,7 @@ fn main() {
             });
         }
     });
-    let store = Store::open(&database).expect("database opens");
+    let store = Store::open(&database, &vault).expect("database opens");
     let mut shown: Vec<Shown> = vec![];
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -122,6 +132,7 @@ fn main() {
             }
             "find-people" => engine.send(Command::FindPeople(rest.into())),
             "people" => say(json!({"e": "known", "list": store.people(rest, 8).unwrap().iter().map(|p| &p.username).collect::<Vec<_>>()})),
+            "members" => engine.send(Command::Members(rest.into())),
             "direct" => engine.send(Command::Direct(rest.into())),
             // In the first of them.
             "thread" => {

@@ -48,7 +48,8 @@ impl ChatWindow {
         });
         let rows = Rc::new(self.thread_lines(&id, &rid));
         let count = rows.len();
-        let scroller = cx.new(|cx| MessageScrollerState::new(count, cx).with_alignment(ListAlignment::Bottom));
+        let scroller = ChatWindow::new_scroller(count, cx);
+        (self.here_mut().members, self.here_mut().kept) = (None, None); // the same place
         self.here_mut().thread = Some(Thread { id, rid, rows, scroller, composer, _typed: typed });
         self.tell_open();
         self.focus_thread(window, cx);
@@ -83,7 +84,7 @@ impl ChatWindow {
         let mut all: Vec<Message> = self.store.message(id).ok().flatten().into_iter().collect();
         all.extend(self.store.thread(id).unwrap_or_default());
         let outbox: Vec<_> = self.store.outbox(rid).unwrap_or_default().into_iter().filter(|o| o.thread.as_deref() == Some(id)).collect();
-        rows::build(&all, None, self.session.as_deref().unwrap_or(""), &outbox, Place::Thread)
+        rows::build(&all, None, self.session.as_deref().unwrap_or(""), &outbox, &[], Place::Thread, &|c| self.author(c))
     }
 
     pub(super) fn reload_thread(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -96,13 +97,14 @@ impl ChatWindow {
         }
     }
 
-    fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.here().is_editing(Place::Thread) {
             return self.save_edit(window, cx);
         }
         let Some(t) = self.here().thread.as_ref().filter(|_| !self.read_only) else { return };
         let (rid, id, composer, scroller) = (t.rid.clone(), t.id.clone(), t.composer.clone(), t.scroller.clone());
         let body = composer.read(cx).value().to_string();
+        let body = arts::drawn(&body).unwrap_or(body);
         let files = self.has_files(&id);
         if body.trim().is_empty() && !files || self.refuse_command(&body, cx) {
             return;
@@ -118,26 +120,26 @@ impl ChatWindow {
     }
 
     pub(super) fn draw_thread(&self, i: usize, t: &Thread, window: &Window, cx: &mut Context<Self>) -> Div {
-        let (tools, beside) = (self.tools(i, Place::Thread, cx), self.beside(window));
+        let beside = self.beside(window);
         let list = self.list_button(i, cx).filter(|_| !beside);
         let theme = cx.theme();
         let over = theme.link.opacity(0.08);
         // Without its chat beside it, the panel has to say where it is.
         let alone = self.is_split() && !beside;
         let title = self.rooms.iter().find(|r| alone && r.rid == t.rid).map_or("Thread".into(), |r| SharedString::from(format!("Thread in {}", r.display)));
+        let head = h_flex().id("thread-head").relative().flex_none().h(unit(44.)).px_5().gap_2().border_b_1().border_color(theme.border);
         v_flex().h_full().min_w_0().capture_any_mouse_up(self.after_click(Place::Thread, cx)).drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(over))
             .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
                 this.go_to_pane(i, window, cx);
                 this.drop_files(Place::Thread, files, window, cx);
             }))
-            .map(|d| if beside { d.flex_none().w(px(WIDTH)).border_l_1().border_color(theme.border) } else { d.flex_1() })
-            .child(h_flex().relative().flex_none().h(px(44.)).px_5().gap_2().border_b_1().border_color(theme.border)
+            .map(|d| if beside { d.flex_none().w(unit(WIDTH)).border_l_1().border_color(theme.border) } else { d.flex_1() })
+            .child(match self.rooms.iter().find(|r| alone && r.rid == t.rid) { Some(r) => self.draggable(head, r), None => head }
                 .when(alone && i == self.at, |d| d.child(panes::active_line(theme.link))).children(list)
                 .child(div().min_w_0().font_semibold().truncate().when(alone && i != self.at, |d| d.text_color(theme.muted_foreground)).child(title)).child(div().flex_1())
                 .child(Button::new("close-thread").ghost().small().icon(IconName::Close).tooltip("Close the thread (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| { this.close_thread(); this.focus_chat(window, cx); cx.notify(); }))))
-            .child(div().flex_1().min_h_0().child(
-                MessageScroller::new("thread", t.scroller.clone(), self.panes[i].drawer(Place::Thread, t.rows.clone(), tools)).with_row_style(StyleRefinement::default().px(px(0.)).pb(px(0.)))))
+            .children(self.part(What::Messages(i, Place::Thread), StyleRefinement::default().w_full().flex_1().min_h_0()))
             .when(!self.read_only, |d| d.child(self.draw_compose(i, Place::Thread, Textarea::new(&t.composer).accessibility_id("compose-reply").aria_label("Reply"), cx)))
     }
 }

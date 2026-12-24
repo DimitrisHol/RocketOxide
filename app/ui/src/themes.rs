@@ -1,5 +1,9 @@
 //! Colour themes: Omarchy's files (MIT, see ../themes), how they become the toolkit's colours, and the list to pick from.
 
+use crate::fonts;
+use crate::looks;
+use crate::titlebar;
+use crate::zoom::{self, unit};
 use crate::settings::Settings;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeConfig, ThemeMode, ThemeRegistry};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -281,6 +285,12 @@ fn readable_surface(colour: Rgb, side: Rgb, least: f32, text: Rgb) -> Rgb {
 // ---- putting a theme on screen
 
 fn apply(choice: Choice, window: &mut Window, cx: &mut App) {
+    colour(choice, window, cx);
+    zoom::apply_saved(cx);
+    fonts::apply_saved(cx);
+}
+
+fn colour(choice: Choice, window: &mut Window, cx: &mut App) {
     let Some(i) = choice else {
         let registry = ThemeRegistry::global(cx);
         let (light, dark) = (registry.default_light_theme().clone(), registry.default_dark_theme().clone());
@@ -455,7 +465,7 @@ impl Picker {
         let Some((open, line)) = self.open.as_ref().and_then(|o| Some((o, *o.shown.get(i)?))) else { return div().into_any_element() };
         let (choice, on_top) = match line {
             Line::Theme { choice, on_top } => (choice, on_top),
-            Line::Title(title) => return div().relative().h(px(LINE)).w_full().px_4().flex().items_end().pb_1()
+            Line::Title(title) => return div().relative().h(unit(LINE)).w_full().px_4().flex().items_end().pb_1()
                 .when(i > 0, |d| d.child(div().absolute().top(px(5.)).left_2().right_2().h(px(1.)).bg(t.border)))
                 .child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(title)).into_any_element(),
         };
@@ -463,7 +473,7 @@ impl Picker {
         let colours = choice.map(|c| Palette::new(FILES[c].1).swatches());
         let row = h_flex().id(SharedString::from(format!("{}-{}", if on_top { "favourite" } else { "theme" }, choice.map_or("windows", |c| FILES[c].0))))
             .role(Role::Button).aria_label(name(choice))
-            .group("theme").h(px(LINE)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
+            .group("theme").h(unit(LINE)).w_full().px_2().gap_2().rounded_md().text_sm().cursor_pointer()
             .when(i == open.chosen, |d| d.bg(t.list_active)).when(i != open.chosen, |d| d.hover(|d| d.bg(t.list_hover)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(open) = &mut this.open {
@@ -489,15 +499,18 @@ impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(open) = &self.open else { return div().absolute() };
         let t = cx.theme();
-        let height = (open.shown.len() as f32 * LINE).min(f32::from(window.viewport_size().height) - 135.);
+        let height = (open.shown.len() as f32 * LINE * zoom::scale(window)).min(f32::from(window.viewport_size().height) - 235. * zoom::scale(window) - titlebar::HIGH).max(LINE);
         let lines = uniform_list("themes", open.shown.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_line(i, cx)).collect::<Vec<_>>()))
             .track_scroll(&self.scroll).h(px(height));
-        let panel = v_flex().w(px(320.)).py_2().gap_1().rounded_lg().border_1().border_color(t.input).shadow_lg()
+        let panel = v_flex().w(unit(320.)).py_2().gap_1().rounded_lg().border_1().border_color(t.input).shadow_lg()
             .bg(t.sidebar).text_color(t.foreground).occlude()
             .on_mouse_down_out(cx.listener(|this, _, window, cx| this.cancel(window, cx)))
             .child(div().px_2().child(Input::new(&self.filter).id("theme-filter").small().aria_label("Filter themes")))
             .child(lines)
-            .child(div().px_4().text_xs().text_color(t.muted_foreground).child(if open.shown.is_empty() { "No theme has that name" } else { "Enter: use   Ctrl+F: favourite   Esc: cancel" }));
+            .child(div().px_4().text_xs().text_color(t.muted_foreground).child(if open.shown.is_empty() { "No theme has that name" } else { "Enter: use   Ctrl+F: favourite   Esc: cancel" }))
+            .child(v_flex().mt_1().mx_2().px_2().pt_2().gap_1().border_t_1().border_color(t.border)
+                .child(div().text_xs().font_semibold().text_color(t.muted_foreground).child("App icon"))
+                .child(looks::choices(cx)));
         // Off to the right, so that the chat list and the messages show the theme being tried.
         div().absolute().top_0().left_0().size_full().flex().items_start().justify_end().p_4().occlude().key_context("Themes")
             .on_action(cx.listener(|this, _: &NextTheme, window, cx| this.step(1, window, cx)))

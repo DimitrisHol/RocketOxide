@@ -1,10 +1,11 @@
 //! The unread count on the taskbar button. Drawn by hand, because Windows only takes a small picture.
 
+use raw_window_handle::RawWindowHandle;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, DestroyIcon, HICON, HWND_BOTTOM, ICONINFO, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
 use windows::core::{HSTRING, Result};
 
 const SIZE: usize = 32;
@@ -57,6 +58,14 @@ fn icon(count: i64) -> Result<HICON> {
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());
         icon
+    }
+}
+
+/// Behind every other window, for tests.
+pub fn to_the_back(window: &gpui_kit::Window) {
+    if let Ok(RawWindowHandle::Win32(h)) = raw_window_handle::HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        // SAFETY: a plain call. Asynchronous, so that Windows doesn't call back into an update.
+        let _ = unsafe { SetWindowPos(HWND(h.hwnd.get() as *mut _), Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) };
     }
 }
 

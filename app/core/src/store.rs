@@ -3,14 +3,20 @@
 //! A message's row number is made from its time, so "newest first" is simply the order of the
 //! row numbers. That lets search stop after the first page instead of sorting every match.
 
-use crate::model::{Extra, Message, Person, RoomInfo, RoomKind, Subscription};
-use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::path::Path;
+use crate::alerts::{Alerts, Preferences};
+use crate::model::{Detail, Extra, Message, Person, RoomInfo, RoomKind, Subscription};
+use crate::vault::Vault;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
+use std::collections::HashMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub type Result<T> = rusqlite::Result<T>;
 
 const SLOTS: i64 = 1024;
+
+const PREFERENCES: &str = "preferences";
 
 /// Raise this when the tables change. Older files are emptied, since everything in them can be fetched again.
 const VERSION: i64 = 2;
@@ -29,9 +35,47 @@ pub struct Room {
     pub coverage: Option<Coverage>,
     /// The main room of a team.
     pub team: bool,
+    pub favourite: bool,
+    /// Empty when there is none, like the announcement.
+    pub topic: String,
+    pub announcement: String,
+    /// The user's own roles in this chat.
+    pub roles: Vec<String>,
+    pub alerts: Alerts,
 }
 
 impl Room {
+    /// The number of unread messages to show, which the user may have turned off for this chat.
+    pub fn count(&self) -> i64 {
+        match (self.alerts.hide_unread, self.alerts.hide_mentions) {
+            (false, _) => self.unread,
+            (true, false) => self.mentions,
+            (true, true) => 0,
+        }
+    }
+
+    /// Has something the user hasn't seen, and wants to be shown.
+    pub fn is_new(&self) -> bool {
+        self.count() > 0 || !self.alerts.hide_unread && self.alert
+    }
+
+    /// New, and not only in a chat the user has muted. There it takes a mention.
+    pub fn stands_out(&self) -> bool {
+        self.is_new() && (!self.alerts.muted || self.mentions > 0)
+    }
+
+    /// The part of the number that also counts outside of the chat list. Of a muted chat that is only the mentions.
+    pub fn loud(&self) -> i64 {
+        if self.alerts.muted { self.count().min(self.mentions) } else { self.count() }
+    }
+
+    pub fn detail(&self, what: Detail) -> &str {
+        match what {
+            Detail::Topic => &self.topic,
+            Detail::Announcement => &self.announcement,
+        }
+    }
+
     /// How many people a direct chat has when there are more than two. The server names it after the others.
     pub fn several(&self) -> Option<usize> {
         (self.kind == RoomKind::Direct && self.name.contains(',')).then(|| self.name.split(',').count() + 1)
@@ -84,7 +128,8 @@ CREATE TABLE IF NOT EXISTS room(
   rid TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, display TEXT NOT NULL, other_uid TEXT,
   unread INTEGER NOT NULL, mentions INTEGER NOT NULL, alert INTEGER NOT NULL, open INTEGER NOT NULL,
   last_ts INTEGER NOT NULL DEFAULT 0, covered_from INTEGER, covered_to INTEGER, has_older INTEGER NOT NULL DEFAULT 1,
-  team INTEGER NOT NULL DEFAULT 0
+  team INTEGER NOT NULL DEFAULT 0, favourite INTEGER NOT NULL DEFAULT 0,
+  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT '', alerts TEXT NOT NULL DEFAULT ''
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS message(
   n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, username TEXT NOT NULL, sender TEXT NOT NULL,
@@ -92,6 +137,7 @@ CREATE TABLE IF NOT EXISTS message(
   extra TEXT);
 CREATE INDEX IF NOT EXISTS message_by_thread ON message(thread, n) WHERE thread IS NOT NULL;
 CREATE INDEX IF NOT EXISTS message_by_room ON message(rid, n);
+CREATE INDEX IF NOT EXISTS message_by_author ON message(username, rid, n) WHERE system IS NULL;
 CREATE TABLE IF NOT EXISTS person(username TEXT PRIMARY KEY, name TEXT NOT NULL, uid TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS outbox(n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, rid TEXT NOT NULL, body TEXT NOT NULL, made INTEGER NOT NULL, error TEXT, thread TEXT, quote TEXT);
 CREATE TABLE IF NOT EXISTS draft(rid TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID;
@@ -110,8 +156,14 @@ fn message(r: &Row) -> Result<Message> {
 }
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::prepare(Connection::open(path)?)
+    /// Encrypted, except while `protect` could not do its work.
+    pub fn open(path: &Path, vault: &Vault) -> Result<Self> {
+        Self::prepare(connect(path, (!is_readable(path)).then_some(vault))?)
+    }
+
+    /// Without encryption, as older versions stored it. For tests.
+    pub fn open_readable(path: &Path) -> Result<Self> {
+        Self::prepare(connect(path, None)?)
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -131,8 +183,16 @@ impl Store {
         if !db.prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = 'thread'")?.exists([])? {
             db.execute_batch("ALTER TABLE outbox ADD COLUMN thread TEXT; ALTER TABLE outbox ADD COLUMN quote TEXT")?;
         }
-        if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = 'team'")?.exists([])? {
-            db.execute_batch("ALTER TABLE room ADD COLUMN team INTEGER NOT NULL DEFAULT 0")?;
+        for column in ["team", "favourite"] {
+            if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = ?")?.exists([column])? {
+                db.execute_batch(&format!("ALTER TABLE room ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))?;
+            }
+        }
+        // The whole chat list is asked for at every start, which fills these for all chats.
+        for column in ["topic", "announcement", "roles", "alerts"] {
+            if !db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = ?")?.exists([column])? {
+                db.execute_batch(&format!("ALTER TABLE room ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"))?;
+            }
         }
         db.set_prepared_statement_cache_capacity(64);
         Ok(Self { db })
@@ -158,11 +218,12 @@ impl Store {
     pub fn save_subscriptions(&mut self, subs: &[Subscription]) -> Result<()> {
         let tx = self.db.transaction()?;
         {
-            let mut q = tx.prepare_cached("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open) VALUES(?,?,?,?,?,?,?,?)
+            let mut q = tx.prepare_cached("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open, favourite, roles, alerts) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(rid) DO UPDATE SET kind = excluded.kind, name = excluded.name, display = excluded.display,
-                unread = excluded.unread, mentions = excluded.mentions, alert = excluded.alert, open = excluded.open")?;
+                unread = excluded.unread, mentions = excluded.mentions, alert = excluded.alert, open = excluded.open,
+                favourite = excluded.favourite, roles = excluded.roles, alerts = excluded.alerts")?;
             for s in subs {
-                q.execute(params![s.rid, s.kind.code(), s.name, s.display, s.unread, s.mentions, s.alert, s.open])?;
+                q.execute(params![s.rid, s.kind.code(), s.name, s.display, s.unread, s.mentions, s.alert, s.open, s.favourite, s.roles.join(","), written(&s.alerts)])?;
             }
         }
         tx.commit()
@@ -173,8 +234,9 @@ impl Store {
         let tx = self.db.transaction()?;
         for r in rooms {
             let other = r.uids.iter().find(|u| *u != me).or(r.uids.first());
-            let known = tx.prepare_cached("UPDATE room SET last_ts = max(last_ts, ifnull(?2, 0)), other_uid = ifnull(?3, other_uid), team = ifnull(?4, team) WHERE rid = ?1")?
-                .execute(params![r.rid, r.last_ts, other, r.team])?;
+            let known = tx.prepare_cached("UPDATE room SET last_ts = max(last_ts, ifnull(?2, 0)), other_uid = ifnull(?3, other_uid), team = ifnull(?4, team),
+                    topic = ifnull(?5, topic), announcement = ifnull(?6, announcement) WHERE rid = ?1")?
+                .execute(params![r.rid, r.last_ts, other, r.team, r.topic, r.announcement])?;
             if let (1, Some(m)) = (known, &r.last_message) {
                 put(&tx, m)?;
             }
@@ -207,13 +269,19 @@ impl Store {
         self.listed(true)
     }
 
+    /// The chats someone wrote in, and when they last did.
+    pub fn wrote(&self, username: &str) -> Result<HashMap<String, i64>> {
+        self.db.prepare_cached("SELECT rid, max(n) FROM message WHERE username = ? AND system IS NULL GROUP BY rid")?
+            .query_map([username], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?.div_euclid(SLOTS))))?.collect()
+    }
+
     /// The chats the user has hidden.
     pub fn hidden(&self) -> Result<Vec<Room>> {
         self.listed(false)
     }
 
     fn listed(&self, open: bool) -> Result<Vec<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts
             FROM room WHERE open = ? ORDER BY last_ts DESC, rid")?.query_map([open], room)?.collect()
     }
 
@@ -222,8 +290,30 @@ impl Store {
         self.db.execute("UPDATE room SET open = ?2 WHERE rid = ?1", params![rid, open]).map(|_| ())
     }
 
+    pub fn favourite(&self, rid: &str, on: bool) -> Result<()> {
+        self.db.execute("UPDATE room SET favourite = ?2 WHERE rid = ?1", params![rid, on]).map(|_| ())
+    }
+
+    pub fn set_alerts(&self, rid: &str, alerts: &Alerts) -> Result<()> {
+        self.db.execute("UPDATE room SET alerts = ?2 WHERE rid = ?1", params![rid, written(alerts)]).map(|_| ())
+    }
+
+    /// What the user has set for all chats, as the server said last.
+    pub fn preferences(&self) -> Result<Preferences> {
+        Ok(self.meta(PREFERENCES)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+    }
+
+    pub fn set_preferences(&self, p: &Preferences) -> Result<()> {
+        self.set_meta(PREFERENCES, &serde_json::to_string(p).unwrap_or_default())
+    }
+
+    pub fn describe(&self, rid: &str, what: Detail, text: &str) -> Result<()> {
+        let column = match what { Detail::Topic => "topic", Detail::Announcement => "announcement" };
+        self.db.execute(&format!("UPDATE room SET {column} = ?2 WHERE rid = ?1"), params![rid, text]).map(|_| ())
+    }
+
     pub fn room(&self, rid: &str) -> Result<Option<Room>> {
-        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team
+        self.db.prepare_cached("SELECT rid, kind, name, display, other_uid, unread, mentions, alert, last_ts, covered_from, covered_to, has_older, team, favourite, topic, announcement, roles, alerts
             FROM room WHERE rid = ?")?.query_row([rid], room).optional()
     }
 
@@ -243,6 +333,11 @@ impl Store {
                 .execute(params![p.username, p.name, p.uid])?;
         }
         tx.commit()
+    }
+
+    /// The username and the name of who wrote a message.
+    pub fn author_of(&self, id: &str) -> Result<Option<(String, String)>> {
+        self.db.prepare_cached("SELECT username, sender FROM message WHERE id = ?")?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()
     }
 
     pub fn name_of(&self, username: &str) -> Result<Option<String>> {
@@ -324,6 +419,15 @@ impl Store {
         tx.execute("UPDATE room SET last_ts = max(last_ts, ?2) WHERE rid = ?1", params![m.rid, m.ts])?;
         if contiguous {
             tx.execute("UPDATE room SET covered_to = max(covered_to, ?2) WHERE rid = ?1 AND covered_to IS NOT NULL", params![m.rid, m.ts])?;
+        }
+        tx.commit()
+    }
+
+    /// Stores messages that say nothing about those around them.
+    pub fn save_loose(&mut self, messages: &[Message]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for m in messages {
+            put(&tx, m)?;
         }
         tx.commit()
     }
@@ -455,6 +559,21 @@ impl Store {
     }
 }
 
+fn written(alerts: &Alerts) -> String {
+    if *alerts == Alerts::default() { String::new() } else { serde_json::to_string(alerts).unwrap_or_default() }
+}
+
+impl Room {
+    /// As it stands in a link to one of its messages.
+    pub fn path(&self) -> String {
+        match self.kind {
+            RoomKind::Channel => format!("channel/{}", self.name),
+            RoomKind::Group => format!("group/{}", self.name),
+            RoomKind::Direct => format!("direct/{}", self.rid),
+        }
+    }
+}
+
 fn room(r: &Row) -> Result<Room> {
     let coverage = match (r.get::<_, Option<i64>>(9)?, r.get::<_, Option<i64>>(10)?) {
         (Some(from), Some(to)) => Some(Coverage { from, to, has_older: r.get(11)? }),
@@ -462,7 +581,9 @@ fn room(r: &Row) -> Result<Room> {
     };
     Ok(Room {
         rid: r.get(0)?, kind: RoomKind::from_code(&r.get::<_, String>(1)?).unwrap_or(RoomKind::Channel), name: r.get(2)?, display: r.get(3)?,
-        other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage, team: r.get(12)?,
+        other_uid: r.get(4)?, unread: r.get(5)?, mentions: r.get(6)?, alert: r.get(7)?, last_ts: r.get(8)?, coverage, team: r.get(12)?, favourite: r.get(13)?,
+        topic: r.get(14)?, announcement: r.get(15)?, roles: r.get::<_, String>(16)?.split(',').filter(|r| !r.is_empty()).map(str::to_owned).collect(),
+        alerts: serde_json::from_str(r.get_ref(17)?.as_str()?).unwrap_or_default(),
     })
 }
 
@@ -477,8 +598,12 @@ fn put(db: &Connection, m: &Message) -> Result<()> {
         .query_row([&m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     if let Some((n, updated_at, extra)) = old {
         // In direct chats the server first answers without the quote, and then sends the same version again with it.
-        let quote_came = || !m.extra.cards.is_empty() && extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default().cards.is_empty();
-        if updated_at > m.updated_at || updated_at == m.updated_at && !quote_came() {
+        // The same for pins and stars of messages that an older version stored without them.
+        let more_came = || {
+            let old = extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default();
+            !m.extra.cards.is_empty() && old.cards.is_empty() || !m.extra.links.is_empty() && old.links.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
+        };
+        if updated_at > m.updated_at || updated_at == m.updated_at && !more_came() {
             return Ok(()); // already have this version or a newer one
         }
         delete_row(db, n)?;
@@ -531,6 +656,105 @@ fn fts_query(typed: &str) -> Option<String> {
     Some(q)
 }
 
+// ---- encryption
+
+fn connect(path: &Path, vault: Option<&Vault>) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    if let Some(v) = vault {
+        db.pragma_update(None, "key", v.database_key())?;
+    }
+    Ok(db)
+}
+
+/// An encrypted file, a new one and an empty one don't begin like this.
+fn is_readable(path: &Path) -> bool {
+    let mut start = [0; 16];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut start)).is_ok() && start == *b"SQLite format 3\0"
+}
+
+/// Call it once at the start, before the database is opened. Encrypts one that an older version left readable, and
+/// puts one aside that the key doesn't fit. Returns what the user should know.
+pub(crate) fn protect(path: &Path, vault: &Vault) -> Option<String> {
+    if is_readable(path) {
+        return encrypt(path, vault).err().map(|e| format!("Your stored messages are not encrypted yet, because that failed: {e}. The next start tries again."));
+    }
+    let tried = connect(path, Some(vault)).and_then(|db| db.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())));
+    if tried.is_err_and(|e| e.sqlite_error_code() == Some(ErrorCode::NotADatabase)) {
+        for end in ["-wal", "-shm", ""] {
+            let _ = std::fs::rename(beside(path, end), beside(&path.with_file_name("chat-unreadable.sqlite"), end));
+        }
+        return Some("Windows has lost the key to the stored messages, so the app starts without them.".into());
+    }
+    None
+}
+
+/// SQLite's other files are named after the database.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
+/// The original goes only once an encrypted copy has been compared with it.
+fn encrypt(path: &Path, vault: &Vault) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let new = path.with_file_name("chat-new.sqlite");
+    let clear = || for end in ["-journal", "-wal", "-shm", ""] { let _ = std::fs::remove_file(beside(&new, end)); };
+    clear();
+    let copied = copy_encrypted(path, &new, vault).and_then(|()| Ok(std::fs::rename(&new, path)?));
+    if copied.is_err() {
+        clear();
+    }
+    copied
+}
+
+fn copy_encrypted(path: &Path, new: &Path, vault: &Vault) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let old = connect(path, None)?;
+    // Brings everything into the one file, and leaves no other that would be taken for part of the new one.
+    let mode: String = old.pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))?;
+    if mode != "delete" || beside(path, "-wal").exists() {
+        return Err("another program is using them".into());
+    }
+    let version: i64 = old.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    old.execute("ATTACH ? AS new KEY ?", params![new.to_str().ok_or("the folder has an unusual name")?, vault.database_key()])?;
+    old.query_row("SELECT sqlcipher_export('new')", [], |_| Ok(()))?;
+    old.pragma_update(Some("new"), "user_version", version)?;
+    old.execute_batch("DETACH new")?;
+
+    let copy = connect(new, Some(vault))?;
+    let tables = |db: &Connection| db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage > 0 ORDER BY name")?.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>>>();
+    let all = tables(&old)?;
+    let mut same = tables(&copy)? == all && copy.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? == version;
+    for table in all {
+        same = same && same_rows(&old, &copy, &table)?;
+    }
+    if same { Ok(()) } else { Err("the copy was not the same".into()) }
+}
+
+fn same_rows(a: &Connection, b: &Connection, table: &str) -> Result<bool> {
+    let query = format!("SELECT * FROM \"{table}\"");
+    let (mut a, mut b) = (a.prepare(&query)?, b.prepare(&query)?);
+    let columns = a.column_count();
+    let (mut a, mut b) = (a.query([])?, b.query([])?);
+    loop {
+        match (a.next()?, b.next()?) {
+            (None, None) => return Ok(true),
+            (Some(x), Some(y)) => for i in 0..columns {
+                if x.get_ref(i)? != y.get_ref(i)? {
+                    return Ok(false);
+                }
+            },
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// A readable copy, to look into what a test stored.
+pub fn export(path: &Path, vault: &Vault, to: &Path) -> Result<()> {
+    let db = connect(path, (!is_readable(path)).then_some(vault))?;
+    db.execute("ATTACH ? AS readable KEY ''", [to.to_string_lossy()])?;
+    db.query_row("SELECT sqlcipher_export('readable')", [], |_| Ok(()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,7 +764,7 @@ mod tests {
     }
 
     fn sub(rid: &str) -> Subscription {
-        Subscription { rid: rid.into(), kind: RoomKind::Channel, name: rid.into(), display: rid.into(), unread: 0, mentions: 0, alert: false, open: true }
+        Subscription { rid: rid.into(), kind: RoomKind::Channel, name: rid.into(), display: rid.into(), unread: 0, mentions: 0, alert: false, open: true, favourite: false, roles: vec![], alerts: Alerts::default() }
     }
 
     fn store() -> Store {
@@ -732,13 +956,52 @@ mod tests {
     #[test]
     fn a_team_is_known_by_its_room_and_an_older_file_learns_about_it() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(&SCHEMA.replace(",\n  team INTEGER NOT NULL DEFAULT 0", "")).unwrap();
+        db.execute_batch(&SCHEMA.replace(",\n  team INTEGER NOT NULL DEFAULT 0, favourite INTEGER NOT NULL DEFAULT 0", "")).unwrap();
         db.pragma_update(None, "user_version", VERSION).unwrap();
         db.execute_batch("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open) VALUES('r', 'p', 'r', 'r', 0, 0, 0, 1)").unwrap();
         let mut s = Store::prepare(db).unwrap();
-        let info = |team| RoomInfo { rid: "r".into(), last_ts: None, uids: vec![], last_message: None, team };
+        let info = |team| RoomInfo { rid: "r".into(), last_ts: None, uids: vec![], last_message: None, team, topic: None, announcement: None };
         let mut told = |team| { s.save_rooms(&[info(team)], "").unwrap(); s.rooms().unwrap()[0].team };
         assert_eq!([None, Some(true), None, Some(false)].map(&mut told), [false, true, true, false]);
+        assert!(!s.rooms().unwrap()[0].favourite);
+        s.save_subscriptions(&[Subscription { favourite: true, ..sub("r") }]).unwrap();
+        assert!(s.room("r").unwrap().unwrap().favourite);
+        s.favourite("r", false).unwrap();
+        assert!(!s.rooms().unwrap()[0].favourite);
+    }
+
+    #[test]
+    fn an_older_file_keeps_everything_and_learns_what_is_said_about_its_chats() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&SCHEMA.replace(",\n  topic TEXT NOT NULL DEFAULT '', announcement TEXT NOT NULL DEFAULT '', roles TEXT NOT NULL DEFAULT '', alerts TEXT NOT NULL DEFAULT ''", "")).unwrap();
+        db.pragma_update(None, "user_version", VERSION).unwrap();
+        assert!(!db.prepare("SELECT 1 FROM pragma_table_info('room') WHERE name = 'topic'").unwrap().exists([]).unwrap());
+        db.execute_batch("INSERT INTO room(rid, kind, name, display, unread, mentions, alert, open, favourite) VALUES('r', 'p', 'r', 'Room', 3, 1, 1, 1, 1);
+            INSERT INTO draft VALUES('r', 'half a thought'); INSERT INTO meta VALUES('uid', 'me')").unwrap();
+        let mut s = Store::prepare(db).unwrap();
+        let r = s.room("r").unwrap().unwrap();
+        assert_eq!((r.display.as_str(), r.unread, r.favourite, r.topic.as_str(), r.announcement.as_str(), r.roles.len()), ("Room", 3, true, "", "", 0));
+        assert_eq!((s.drafts().unwrap().len(), s.meta("uid").unwrap().as_deref()), (1, Some("me")));
+        s.save_subscriptions(&[Subscription { roles: vec!["owner".into(), "leader".into()], ..sub("r") }]).unwrap();
+        let info = |topic: Option<&str>| RoomInfo { rid: "r".into(), last_ts: None, uids: vec![], last_message: None, team: None, topic: topic.map(str::to_owned), announcement: topic.map(str::to_owned) };
+        s.save_rooms(&[info(Some("Plans"))], "").unwrap();
+        s.save_rooms(&[info(None)], "").unwrap();
+        let r = s.room("r").unwrap().unwrap();
+        assert_eq!((r.topic.as_str(), r.announcement.as_str(), r.roles), ("Plans", "Plans", vec!["owner".to_owned(), "leader".to_owned()]));
+        s.describe("r", Detail::Announcement, "").unwrap();
+        assert_eq!((s.rooms().unwrap()[0].topic.as_str(), s.rooms().unwrap()[0].announcement.as_str()), ("Plans", ""));
+    }
+
+    #[test]
+    fn it_knows_where_someone_wrote_last() {
+        let mut s = store();
+        s.save_subscriptions(&[sub("q")]).unwrap();
+        let by = |id: &str, rid: &str, ts, who: &str| Message { rid: rid.into(), username: who.into(), ..msg(id, ts, id) };
+        for m in [by("1", "r", 10, "bo"), by("2", "r", 20, "bo"), by("3", "r", 30, "al"), by("4", "q", 5, "bo"), Message { system: Some("uj".into()), ..by("5", "q", 40, "bo") }] {
+            s.save_live(&m, true).unwrap();
+        }
+        assert_eq!(s.wrote("bo").unwrap(), HashMap::from([("r".into(), 20), ("q".into(), 5)]));
+        assert!(s.wrote("nobody").unwrap().is_empty());
     }
 
     #[test]
@@ -800,6 +1063,27 @@ mod tests {
     }
 
     #[test]
+    fn what_the_user_wants_to_be_told_is_kept_and_decides_what_is_shown() {
+        let mut s = store();
+        let of = |alerts: &Alerts| Subscription { unread: 5, mentions: 2, alert: true, alerts: alerts.clone(), ..sub("r") };
+        let muted = Alerts { muted: true, ..Alerts::default() };
+        s.save_subscriptions(&[of(&muted)]).unwrap();
+        let r = s.room("r").unwrap().unwrap();
+        assert_eq!((r.alerts.muted, r.count(), r.loud(), r.is_new(), r.stands_out()), (true, 5, 2, true, true));
+        assert!(!Room { mentions: 0, ..r }.stands_out());
+        let show = |hide_mentions| {
+            s.set_alerts("r", &Alerts { hide_unread: true, hide_mentions, ..Alerts::default() }).unwrap();
+            let r = &s.rooms().unwrap()[0];
+            (r.count(), r.loud(), r.is_new(), r.unread)
+        };
+        assert_eq!((show(false), show(true)), ((2, 2, true, 5), (0, 0, false, 5)));
+        assert_eq!(s.preferences().unwrap(), Preferences::default());
+        let p = Preferences { words: vec!["tea".into()], ..Preferences::default() };
+        s.set_preferences(&p).unwrap();
+        assert_eq!(s.preferences().unwrap(), p);
+    }
+
+    #[test]
     fn logging_out_forgets_everything() {
         let mut s = store();
         s.set_meta("uid", "me").unwrap();
@@ -808,5 +1092,70 @@ mod tests {
         s.save_subscriptions(&[sub("r")]).unwrap();
         assert!(found(&s, "secret").is_empty());
         assert_eq!(s.meta("uid").unwrap(), None);
+    }
+
+    #[test]
+    fn a_readable_database_is_encrypted_with_everything_in_it() {
+        let d = crate::vault::test_folder("encrypt");
+        let (path, vault) = (d.join("chat.sqlite"), Vault::open(&d).unwrap());
+        assert_eq!(protect(&path, &vault), None, "nothing stored yet");
+        let _ = std::fs::remove_file(&path);
+        let m = msg("a", 5, "the word is xylophone");
+        {
+            let mut old = Store::open_readable(&path).unwrap();
+            old.save_subscriptions(&[sub("r")]).unwrap();
+            old.save_page("r", std::slice::from_ref(&m), None, 50).unwrap();
+            old.set_draft("r", "half a thought").unwrap();
+            old.db.execute("INSERT INTO outbox(id, rid, body, made) VALUES('x', 'r', 'unsent', 7)", []).unwrap();
+            // As after a crash: the last changes are still in the other file.
+            std::fs::create_dir(d.join("crash")).unwrap();
+            for end in ["", "-wal"] { std::fs::copy(beside(&path, end), beside(&d.join("crash/chat.sqlite"), end)).unwrap(); }
+        }
+        for path in [path, d.join("crash/chat.sqlite")] {
+            assert!(is_readable(&path));
+            assert_eq!(protect(&path, &vault), None);
+            // As an older version left it: encrypted, and without what is said about a chat.
+            Store::open(&path, &vault).unwrap().db.execute_batch("ALTER TABLE room DROP COLUMN topic; ALTER TABLE room DROP COLUMN announcement; ALTER TABLE room DROP COLUMN roles; ALTER TABLE room DROP COLUMN alerts").unwrap();
+            let s = Store::open(&path, &vault).unwrap();
+            assert_eq!((s.rooms().unwrap().len(), s.room("r").unwrap().unwrap().topic.as_str()), (1, ""));
+            assert_eq!((s.latest("r", 9).unwrap(), s.search("xylo", 9).unwrap().len()), (vec![m.clone()], 1));
+            assert_eq!((s.drafts().unwrap().len(), s.outbox("r").unwrap()[0].body.as_str()), (1, "unsent"));
+            assert_eq!(s.db.query_row("PRAGMA cipher_provider", [], |r| r.get::<_, String>(0)).unwrap(), "cng", "Windows does the work");
+            drop(s);
+            let folder = path.parent().unwrap();
+            for f in std::fs::read_dir(folder).unwrap().flatten().filter(|f| f.path().is_file()) {
+                let bytes = std::fs::read(f.path()).unwrap();
+                assert!(!bytes.starts_with(b"SQLite") && !["xylophone", "thought", "unsent"].iter().any(|w| bytes.windows(w.len()).any(|b| b == w.as_bytes())), "{:?}", f.path());
+            }
+            assert_eq!(protect(&path, &vault), None, "nothing left to do");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_original_stays_while_it_can_not_be_encrypted() {
+        let d = crate::vault::test_folder("busy");
+        let (path, vault) = (d.join("chat.sqlite"), Vault::open(&d).unwrap());
+        let mut busy = Store::open_readable(&path).unwrap();
+        busy.save_page("r", &[msg("a", 5, "hello")], None, 50).unwrap();
+        assert!(protect(&path, &vault).unwrap().contains("another program") || is_readable(&path));
+        assert!(is_readable(&path) && !d.join("chat-new.sqlite").exists());
+        assert_eq!(Store::open(&path, &vault).unwrap().message_count().unwrap(), 1);
+        drop(busy);
+        assert_eq!((protect(&path, &vault), is_readable(&path)), (None, false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn without_its_key_a_database_is_put_aside() {
+        let d = crate::vault::test_folder("aside");
+        let path = d.join("chat.sqlite");
+        Store::open(&path, &Vault::open(&d).unwrap()).unwrap().set_meta("a", "b").unwrap();
+        std::fs::remove_file(d.join("key")).unwrap();
+        let vault = Vault::open(&d).unwrap();
+        assert!(protect(&path, &vault).is_some() && d.join("chat-unreadable.sqlite").exists());
+        assert_eq!(Store::open(&path, &vault).unwrap().meta("a").unwrap(), None);
+        assert_eq!(protect(&path, &vault), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

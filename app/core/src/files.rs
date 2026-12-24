@@ -4,6 +4,7 @@
 use crate::api::{Api, Error, Miss, REPORT_EVERY, Session};
 use crate::gate::{Call, Who};
 use crate::model::Message;
+use crate::vault::Vault;
 use futures_util::stream;
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 pub const FOLDER_LIMIT: u64 = 500_000_000;
-const PICTURE_BYTES: usize = 10_000_000;
+pub(crate) const PICTURE_BYTES: usize = 10_000_000;
 const PICTURE_PIXELS: usize = 40_000_000;
 /// Longest a picture may take altogether, so a trickling one doesn't keep its place for ever.
 const PICTURE_TIME: Duration = Duration::from_secs(60);
@@ -81,7 +82,7 @@ pub(crate) fn looks_like_picture(start: &[u8]) -> bool {
 }
 
 /// Judged by the content alone. `Err` holds the word for the log and the sentence for the user.
-fn check_picture(bytes: &[u8]) -> Result<(), (&'static str, &'static str)> {
+pub(crate) fn check_picture(bytes: &[u8]) -> Result<(), (&'static str, &'static str)> {
     let size = looks_like_picture(bytes).then(|| imagesize::blob_size(bytes).ok()).flatten();
     match size {
         None => Err(NOT_A_PICTURE),
@@ -113,15 +114,9 @@ pub(crate) async fn fetch_picture(api: &Api, s: &Session, path: &str, on_sent: i
     Ok(bytes)
 }
 
-/// Under another name first, so a half-written picture is never shown.
-pub(crate) fn store_picture(data: &Path, id: &str, bytes: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(pictures_folder(data))?;
-    let part = picture_file(data, id).with_extension("part");
-    let done = fs::write(&part, bytes).and_then(|()| fs::rename(&part, picture_file(data, id)));
-    if done.is_err() {
-        let _ = fs::remove_file(&part);
-    }
-    done
+/// A stored picture, for reading off the window's thread.
+pub fn read_picture(vault: &Vault, id: &str) -> Option<Vec<u8>> {
+    vault.read(&picture_file(vault.folder(), id), PICTURE_BYTES)
 }
 
 pub(crate) fn clear_pictures(data: &Path) {

@@ -1,11 +1,12 @@
 //! The REST calls the app needs, and fetching and sending files.
 
+use crate::alerts::Preferences;
 use crate::avatars::{Avatar, Told};
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
-use crate::model::{Message, Person, RoomInfo, Rules, Status, Subscription, time, to_iso};
+use crate::model::{Detail, Grants, Message, Person, Rights, Role, RoomInfo, Roster, Rules, Status, Subscription, time, to_iso};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -15,6 +16,11 @@ const ALLOWED_HOSTS: [&str; 2] = ["localhost", "127.0.0.1"];
 /// The one real server this run may talk to. Only [`allow_trial`] sets it, and nothing changes it afterwards.
 static TRIAL: OnceLock<Url> = OnceLock::new();
 pub const PAGE: usize = 100;
+/// Pinned or starred messages in one answer. No more are asked for.
+const KEPT: usize = 50;
+/// Members in one answer, which is the most the server gives, and how many answers are asked for at most.
+const MEMBERS: usize = 100;
+const MEMBER_PAGES: usize = 3;
 const AVATAR_TIME: Duration = Duration::from_secs(30);
 /// A file may take any time to leave, but not this long without a byte moving.
 const UPLOAD_SILENCE: Duration = Duration::from_secs(30);
@@ -183,14 +189,33 @@ fn no_file(e: &reqwest::Error) -> (&'static str, Outcome, &'static str) {
     }
 }
 
+/// Lists are asked for from a minute earlier than needed, which covers writes that were in progress.
+const OVERLAP: i64 = 60_000;
+
 pub struct Lists {
     /// The photo of every channel and group in the list, or that it has none.
     pub(crate) avatars: Vec<(Avatar, Told)>,
     pub subscriptions: Vec<Subscription>,
-    pub removed: Vec<String>,
+    /// Some chats are gone. The server doesn't say which, only the ids of entries the app doesn't keep.
+    pub gone: bool,
     pub rooms: Vec<RoomInfo>,
     /// Pass this back next time to get only what changed.
     pub cursor: i64,
+}
+
+/// In a test build, the certificate of the benchmark's own server on this PC, named in RO_TEST_ROOT.
+#[cfg(feature = "driver")]
+pub fn test_root() -> Option<Vec<u8>> {
+    std::fs::read(std::env::var_os("RO_TEST_ROOT")?).ok()
+}
+
+/// A normal build trusts what Windows trusts, and nothing else.
+fn trusting(client: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(feature = "driver")]
+    if let Some(root) = test_root().and_then(|pem| reqwest::Certificate::from_pem(&pem).ok()) {
+        return client.tls_certs_merge([root]);
+    }
+    client
 }
 
 #[derive(Clone)]
@@ -205,7 +230,7 @@ pub struct Api {
 
 impl Api {
     pub fn new(gate: Arc<Gate>) -> Self {
-        let client = || reqwest::Client::builder()
+        let client = || trusting(reqwest::Client::builder())
             .user_agent(concat!("RocketOxide/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none()) // never follow the server to another address
             .no_proxy()
@@ -425,9 +450,9 @@ impl Api {
         let newest = |l: &[Value]| l.iter().filter_map(|v| time(&v["_updatedAt"])).max().unwrap_or(0);
         Ok(Lists {
             avatars: ru.iter().filter_map(crate::avatars::of_room).collect(),
-            removed: list(&subs, "remove").iter().filter_map(|v| v["rid"].as_str().map(str::to_owned)).collect(),
-            // A minute of overlap covers writes that were in progress.
-            cursor: newest(&su).max(newest(&ru)).saturating_sub(60_000).max(cursor.unwrap_or(0)),
+            // What went before the last list was made is not news.
+            gone: cursor.is_some_and(|c| list(&subs, "remove").iter().any(|v| time(&v["_deletedAt"]).is_none_or(|t| t > c + OVERLAP))),
+            cursor: newest(&su).max(newest(&ru)).saturating_sub(OVERLAP).max(cursor.unwrap_or(0)),
             subscriptions: su.iter().filter_map(Subscription::parse).collect(),
             rooms: ru.iter().filter_map(RoomInfo::parse).collect(),
         })
@@ -438,6 +463,11 @@ impl Api {
         let r = self.send(&s.server, Some(s), Call::Presence, Who::User, &[], None, || ()).await?;
         Ok(r["users"].as_array().into_iter().flatten()
             .filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str()?), u["avatarETag"].as_str().map(str::to_owned)))).collect())
+    }
+
+    /// The status text stays as it is.
+    pub async fn set_status(&self, s: &Session, status: Status) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::SetStatus, Who::User, &[], Some(json!({ "status": status.name() })), || ()).await.map(|_| ())
     }
 
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.
@@ -468,6 +498,63 @@ impl Api {
         Ok((all, complete))
     }
 
+    /// Who is in a chat, up to a few hundred, how many there are, and who has a role there. The newer call that gives
+    /// all of it is not used, because it can make the server write to its database.
+    pub async fn members(&self, s: &Session, rid: &str, private: bool) -> Result<Roster, Error> {
+        let (call, mut all, mut asked) = (if private { Call::GroupMembers } else { Call::ChannelMembers }, vec![], 0);
+        loop {
+            let query = [("roomId", rid.to_owned()), ("count", MEMBERS.to_string()), ("offset", asked.to_string())];
+            let r = self.send(&s.server, Some(s), call, Who::User, &query, None, || ()).await?;
+            let page = r["members"].as_array().map_or(&[][..], |p| p.as_slice());
+            all.extend(page.iter().filter_map(|u| Some((Person::parse(u)?, Status::from_name(u["status"].as_str().unwrap_or_default())))));
+            asked += page.len();
+            let total = r["total"].as_u64().map_or(asked, |n| n as usize);
+            if page.is_empty() || asked >= total || asked >= MEMBERS * MEMBER_PAGES {
+                let call = if private { Call::GroupRoles } else { Call::ChannelRoles };
+                let r = self.send(&s.server, Some(s), call, Who::User, &[("roomId", rid.to_owned())], None, || ()).await?;
+                return Ok(Roster { people: all, total, roles: Roster::parse_roles(&r) });
+            }
+        }
+    }
+
+    /// What the user has set for all chats.
+    pub async fn preferences(&self, s: &Session, who: Who) -> Result<Preferences, Error> {
+        self.send(&s.server, Some(s), Call::Me, who, &[], None, || ()).await.map(|me| Preferences::parse(&me))
+    }
+
+    pub async fn set_preferences(&self, s: &Session, changes: Map<String, Value>) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Prefer, Who::User, &[], Some(json!({ "data": changes })), || ()).await.map(|_| ())
+    }
+
+    pub async fn set_alerts(&self, s: &Session, rid: &str, changes: Map<String, Value>) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Alerts, Who::User, &[], Some(json!({ "roomId": rid, "notifications": changes })), || ()).await.map(|_| ())
+    }
+
+    /// `grants` is what is stored already, so that only later changes are asked for.
+    pub async fn rights(&self, s: &Session, mut grants: Grants) -> Result<(Rights, Grants), Error> {
+        let since: Vec<_> = (grants.newest > 0).then(|| ("updatedSince", to_iso(grants.newest))).into_iter().collect();
+        let (me, permissions) = tokio::try_join!(
+            self.send(&s.server, Some(s), Call::Me, Who::User, &[], None, || ()),
+            self.send(&s.server, Some(s), Call::Permissions, Who::User, &since, None, || ()),
+        )?;
+        grants.update(&permissions);
+        Ok((Rights::new(&me, &grants), grants))
+    }
+
+    /// Changes the topic or the announcement. An empty text removes it.
+    pub async fn describe(&self, s: &Session, rid: &str, private: bool, what: Detail, text: &str) -> Result<(), Error> {
+        let (call, body) = match what {
+            Detail::Topic => (Call::Topic { private }, json!({ "roomId": rid, "topic": text })),
+            Detail::Announcement => (Call::Announcement { private }, json!({ "roomId": rid, "announcement": text })),
+        };
+        self.send(&s.server, Some(s), call, Who::User, &[], Some(body), || ()).await.map(|_| ())
+    }
+
+    pub async fn set_role(&self, s: &Session, rid: &str, private: bool, uid: &str, role: Role, on: bool) -> Result<(), Error> {
+        let call = Call::Role { role, on, private };
+        self.send(&s.server, Some(s), call, Who::User, &[], Some(json!({ "roomId": rid, "userId": uid })), || ()).await.map(|_| ())
+    }
+
     pub async fn rules(&self, s: &Session) -> Result<Rules, Error> {
         let query = [("_id", Rules::NAMES.join(",")), ("count", "20".into())];
         self.send(&s.server, Some(s), Call::Settings, Who::Background, &query, None, || ()).await.map(|r| Rules::parse(&r["settings"]))
@@ -480,6 +567,32 @@ impl Api {
 
     pub async fn delete(&self, s: &Session, rid: &str, id: &str) -> Result<(), Error> {
         self.send(&s.server, Some(s), Call::Delete, Who::User, &[], Some(json!({ "roomId": rid, "msgId": id })), || ()).await.map(|_| ())
+    }
+
+    pub async fn favourite(&self, s: &Session, rid: &str, on: bool) -> Result<(), Error> {
+        self.send(&s.server, Some(s), Call::Favourite, Who::User, &[], Some(json!({ "roomId": rid, "favorite": on })), || ()).await.map(|_| ())
+    }
+
+    /// A chat's pinned messages, or with `star` the ones the user has starred there: the newest [`KEPT`], and how many
+    /// there are.
+    pub async fn kept(&self, s: &Session, rid: &str, star: bool) -> Result<(Vec<Message>, usize), Error> {
+        let call = if star { Call::StarredMessages } else { Call::PinnedMessages };
+        let query = [("roomId", rid.to_owned()), ("count", KEPT.to_string()), ("offset", "0".into()), ("sort", r#"{"ts":-1}"#.into())];
+        let r = self.send(&s.server, Some(s), call, Who::User, &query, None, || ()).await?;
+        let all: Vec<Message> = r["messages"].as_array().into_iter().flatten().filter_map(Message::parse).collect();
+        let total = r["total"].as_u64().map_or(all.len(), |n| n as usize);
+        Ok((all, total))
+    }
+
+    /// Pins a message or takes the pin away, or with `star` the same for the user's star.
+    pub async fn keep(&self, s: &Session, id: &str, star: bool, on: bool) -> Result<(), Error> {
+        let call = match (star, on) {
+            (false, true) => Call::Pin,
+            (false, false) => Call::Unpin,
+            (true, true) => Call::Star,
+            (true, false) => Call::Unstar,
+        };
+        self.send(&s.server, Some(s), call, Who::User, &[], Some(json!({ "messageId": id })), || ()).await.map(|_| ())
     }
 
     pub async fn show(&self, s: &Session, rid: &str) -> Result<(), Error> {

@@ -12,7 +12,7 @@ pub fn keys() -> [KeyBinding; 4] {
     [KeyBinding::new("up", Up, here), KeyBinding::new("down", Down, here), KeyBinding::new("enter", Take, here), KeyBinding::new("tab", Take, here)]
 }
 
-/// A name being typed after an @ or a colon, and what it could be.
+/// A name being typed after an @, a colon or a slash, and what it could be.
 pub struct Names {
     place: Place,
     /// Where the sign and the letters after it are.
@@ -25,12 +25,13 @@ pub struct Names {
 enum Name {
     Person(Person),
     Emoji(&'static Emoji),
+    Art(&'static arts::Art),
 }
 
 impl Name {
     /// What it is called on the server.
     fn id(&self) -> &str {
-        match self { Self::Person(p) => &p.username, Self::Emoji(e) => e.name }
+        match self { Self::Person(p) => &p.username, Self::Emoji(e) => e.name, Self::Art(a) => a.command }
     }
 }
 
@@ -78,24 +79,6 @@ fn word_at(text: &str, cursor: usize, sign: char, fits: fn(char) -> bool) -> Opt
     (letters && starts).then_some(at..cursor)
 }
 
-/// Replaces the people in the search results, just before the messages. Returns where the chosen line is now,
-/// because the user may be on the way down the list with the arrow keys.
-fn put_in(found: &mut Vec<Found>, new: Vec<Found>, chosen: usize) -> usize {
-    let title = |f: &Found| matches!(f, Found::Title(_));
-    let end = found.iter().rposition(title).unwrap_or(0);
-    let start = match found.iter().filter(|f| matches!(f, Found::Person(_))).count() { 0 => end, n => end - n - 1 };
-    let name = match found.get(chosen) { Some(Found::Person(p)) => Some(p.username.clone()), _ => None };
-    let added = new.len();
-    found.splice(start..end, new);
-    let now = match name {
-        Some(name) => found.iter().position(|f| matches!(f, Found::Person(p) if p.username == name)).unwrap_or(start),
-        None if chosen >= end => chosen - (end - start) + added,
-        None => chosen,
-    };
-    // A title can't be chosen.
-    if found.get(now).is_some_and(|f| !title(f)) { now } else { found.iter().position(|f| !title(f)).unwrap_or(0) }
-}
-
 impl ChatWindow {
     fn text_box(&self, i: usize, place: Place) -> Option<Entity<TextareaState>> {
         match place {
@@ -113,6 +96,23 @@ impl ChatWindow {
         self.here_mut().editing = Some((m, place));
         input.update(cx, |c, cx| {
             put(c, body, window, cx);
+            c.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Adds the message as a quote to what is being written, with the cursor after it.
+    pub(super) fn quote_text(&mut self, id: &str, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(m), Some(input)) = (self.store.message(id).ok().flatten(), self.text_box(self.at, place)) else { return };
+        if self.read_only {
+            return;
+        }
+        self.stop_editing(window, cx);
+        input.update(cx, |c, cx| {
+            let text = c.value();
+            let line = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+            c.set_selected_range(text.len()..text.len(), cx);
+            c.insert(format!("{line}{}", crate::rows::as_quote(&m.body)), window, cx);
             c.focus(window, cx);
         });
         cx.notify();
@@ -220,6 +220,9 @@ impl ChatWindow {
             let typed = text[range.start + 1..range.end].to_owned();
             let found: Vec<_> = emoji::search(&typed).into_iter().filter(|e| !e.new).take(EMOJI_SHOWN).map(Name::Emoji).collect();
             self.panes[i].names = (!found.is_empty()).then_some(Names { place, range, typed, found, chosen: 0 });
+        } else {
+            let found: Vec<_> = arts::suggested(&text, cursor).into_iter().map(Name::Art).collect();
+            self.panes[i].names = (!found.is_empty()).then(|| Names { place, range: 0..cursor, typed: text.to_string(), found, chosen: 0 });
         }
         if before.is_some() || self.panes[i].names.is_some() {
             cx.notify();
@@ -246,30 +249,18 @@ impl ChatWindow {
 
     /// The server knew more people.
     pub(super) fn more_people(&mut self, cx: &mut Context<Self>) {
-        let people = |n: &&Names| !matches!(n.found.first(), Some(Name::Emoji(_)));
+        let people = |n: &&Names| !matches!(n.found.first(), Some(Name::Emoji(_) | Name::Art(_)));
         if let Some(found) = self.here().names.as_ref().filter(people).map(|n| self.known_names(&n.typed)) && let Some(n) = &mut self.here_mut().names {
             let kept = n.found.get(n.chosen).and_then(|p| found.iter().position(|f| f.id() == p.id()));
             (n.found, n.chosen) = (found, kept.unwrap_or(0));
         }
-        let new = self.strangers(&self.search.read(cx).value());
-        if let Some(found) = &mut self.found {
-            self.chosen = put_in(found, new, self.chosen);
-        }
-    }
-
-    /// The part of the search results with people the user has no direct chat with yet.
-    pub(super) fn strangers(&self, typed: &str) -> Vec<Found> {
-        let mut people = self.known(typed, 20);
-        people.retain(|p| !self.rooms.iter().chain(&self.hidden).any(|r| r.kind == RoomKind::Direct && r.name == p.username));
-        people.truncate(5);
-        let title = (!people.is_empty()).then(|| Found::Title("Start a new chat".into()));
-        title.into_iter().chain(people.into_iter().map(Found::Person)).collect()
+        self.more_strangers(cx);
     }
 
     fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(n) = self.here_mut().names.take() else { return };
         if let (Some(name), Some(input)) = (n.found.get(i), self.text_box(self.at, n.place)) {
-            let text = match name { Name::Person(p) => format!("@{} ", p.username), Name::Emoji(e) => format!(":{}: ", e.name) };
+            let text = match name { Name::Person(p) => format!("@{} ", p.username), Name::Emoji(e) => format!(":{}: ", e.name), Name::Art(a) => format!("/{} ", a.command) };
             input.update(cx, |c, cx| {
                 c.set_selected_range(n.range, cx);
                 c.replace(text, window, cx);
@@ -293,10 +284,22 @@ impl ChatWindow {
         let (here, p) = (cx.weak_entity(), &self.panes[i]);
         let t = cx.theme();
         let (muted, back) = (t.muted_foreground, t.muted.opacity(0.5));
+        // Buttons are level with the last line of the box: its padding and border stay the same whatever the size of the text.
+        let line = |button: Button| h_flex().flex_none().py(px(9.)).child(h_flex().h(rems(1.25)).child(button));
         let bar = |id: &'static str| h_flex().id(id).mb_1().px_3().py_1().gap_2().rounded_md().bg(back).text_xs();
         // Both boxes can be on screen, and must not share the state of their buttons.
         let name = match place { Place::Chat => "write-chat", Place::Thread => "write-thread" };
         let typing = match place { Place::Chat => p.open.as_ref().and_then(|rid| self.typing_line(rid, None)), Place::Thread => p.thread.as_ref().and_then(|t| self.typing_line(&t.rid, Some(&t.id))) };
+        let (text, files) = match (place, &p.thread) { (Place::Thread, Some(t)) => (&t.composer, Some(&t.id)), _ => (&p.composer, p.open.as_ref()) };
+        let ready = !text.read(cx).value().trim().is_empty() || files.is_some_and(|id| self.has_files(id));
+        let send = Button::new("send").icon(icon("send-horizontal")).accessibility_label("Send").disabled(!ready)
+            .tooltip(if p.is_editing(place) { "Save the change (Enter)" } else { "Send (Enter)" })
+            .map(|b| if ready { b.primary() } else { b.ghost() })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.go_to_pane(i, window, cx);
+                match place { Place::Chat => this.send(window, cx), Place::Thread => this.send_reply(window, cx) }
+                this.focus_place(place, window, cx);
+            }));
         div().id(name).relative().flex_none().px_5().pt_1().pb_1().key_context("Compose")
             .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) { this.up_or_down(place, -1, window, cx) }))
             .on_action(cx.listener(move |this, _: &Down, window, cx| if !this.step_name(1, cx) { this.up_or_down(place, 1, window, cx) }))
@@ -315,23 +318,25 @@ impl ChatWindow {
                     .on_click(cx.listener(|this, _, window, cx| { this.stop_editing(window, cx); })))))
             .children(self.draw_files(i, place, cx))
             .child(h_flex().items_end().gap_1()
-                .child(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
-                    .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx))))
-                .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false)))))
+                .child(line(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx)))))
+                .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false))))
+                .child(line(send)))
             // Always there, so that nothing moves when someone starts.
-            .child(div().id("typing").h(px(16.)).pl(px(36.)).text_xs().line_height(px(16.)).truncate().text_color(muted)
+            .child(div().id("typing").h(unit(16.)).pl(unit(36.)).text_xs().line_height(unit(16.)).truncate().text_color(muted)
                 .when_some(typing, |d, text| d.role(Role::Status).aria_label(text.clone()).child(text)).test_support())
     }
 
     fn draw_names(&self, n: &Names, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let (active, hover, muted) = (t.list_active, t.list_hover, t.muted_foreground);
-        deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(px(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
+        deferred(v_flex().id("names").occlude().absolute().left_5().bottom_full().w(unit(320.)).p_1().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
             .children(n.found.iter().enumerate().map(|(i, name)| h_flex().id(SharedString::from(format!("name-{}", name.id()))).px_2().py_1().gap_2().rounded_md().text_sm().cursor_pointer()
                 .when(i == n.chosen, |d| d.bg(active)).when(i != n.chosen, |d| d.hover(move |d| d.bg(hover)))
                 .map(|d| match name {
                     Name::Person(p) => d.child(avatars::person(&p.username, &p.name, 20., cx)).child(div().min_w_0().truncate().child(p.name.clone())).child(div().flex_none().text_xs().text_color(muted).child(p.username.clone())),
-                    Name::Emoji(e) => d.child(div().w(px(24.)).flex_none().text_lg().child(e.shown)).child(div().min_w_0().truncate().child(format!(":{}:", e.name))),
+                    Name::Emoji(e) => d.child(div().w(unit(24.)).flex_none().text_lg().child(e.shown)).child(div().min_w_0().truncate().child(format!(":{}:", e.name))),
+                    Name::Art(a) => d.child(div().flex_1().child(format!("/{}", a.command))).child(div().flex_none().text_color(muted).child(a.shown)),
                 }).test_support()
                 .on_click(cx.listener(move |this, _, window, cx| this.take_name(i, window, cx))))))
     }
@@ -345,7 +350,7 @@ impl ChatWindow {
             line = m.extra.files.first().map(|f| f.name.clone()).unwrap_or_default();
         }
         div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(hsla(0., 0., 0., 0.45)).child(
-            v_flex().id("delete").w(px(420.)).p_5().gap_3().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
+            v_flex().id("delete").w(unit(420.)).p_5().gap_3().bg(t.popover).text_color(t.popover_foreground).border_1().border_color(t.border).rounded_lg().shadow_lg()
                 .child(div().font_semibold().child("Delete this message?"))
                 .child(div().text_sm().truncate().text_color(t.muted_foreground).child(line))
                 .child(div().text_sm().child("It disappears for everyone and can't be brought back."))
@@ -369,34 +374,20 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
-    fn people_found_later_do_not_move_the_choice() {
-        let title = |t: &'static str| Found::Title(t.into());
-        let people = |names: &[&str]| -> Vec<Found> { std::iter::once(title("new")).chain(names.iter().map(|n| Found::Person(Person { username: (*n).into(), name: (*n).into(), uid: String::new() }))).collect() };
-        let hit = || Found::Message { hit: Box::new(Hit { message: Message::default(), room: String::new(), kind: RoomKind::Channel }), line: "".into(), marks: vec![], about: "".into(), time: "".into() };
-        let mut found = vec![title("messages"), hit(), hit()];
-        assert_eq!(put_in(&mut found, people(&["ann", "bo"]), 2), 5, "still the second message");
-        assert_eq!(put_in(&mut found, people(&["bo"]), 2), 1, "still bo");
-        assert_eq!((found.len(), put_in(&mut found, vec![], 3)), (5, 1), "still the first message, and nobody left");
-        assert_eq!(found.len(), 3);
-        let mut nothing = vec![title("no messages")];
-        assert_eq!((put_in(&mut nothing, people(&["ann"]), 0), nothing.len()), (1, 3), "the first person, when nothing was chosen");
-    }
-
-    #[test]
     fn up_and_down_go_through_ones_own_messages() {
         use rocketoxide_core::store::Outgoing;
         let msg = |id: &str, ts: i64, who: &str, body: &str| Message { id: id.into(), rid: "r".into(), ts: 1_700_000_000_000 + ts, username: who.into(), sender: who.into(), body: body.into(), ..Message::default() };
         let all = [msg("a", 1, "me", "one"), msg("b", 2, "bo", "two"), msg("c", 3, "me", "three"), msg("d", 4, "me", ""), msg("e", 5, "me", "five"), msg("f", 6, "bo", "six")];
         let go = |rows: &[Row], from, by| next_own(rows, from, by).map(|s| s.to_string());
-        let rows = rows::build(&all, None, "me", &[], Place::Chat);
+        let rows = rows::build(&all, None, "me", &[], &[], Place::Chat, &|_| unreachable!());
         assert_eq!(go(&rows, None, -1).as_deref(), Some("e"), "the last one");
         assert_eq!(go(&rows, Some("e"), -1).as_deref(), Some("c"), "past the one without text");
         assert_eq!(go(&rows, Some("c"), -1).as_deref(), Some("a"), "past the other person's");
         assert_eq!((go(&rows, Some("a"), -1), go(&rows, Some("e"), 1), go(&rows, Some("gone"), -1)), (None, None, None));
         assert_eq!((go(&rows, Some("a"), 1).as_deref(), go(&rows, Some("c"), 1).as_deref()), (Some("c"), Some("e")));
         let sent = |error: Option<&str>| [Outgoing { id: "g".into(), rid: "r".into(), body: "seven".into(), made: 1_700_000_000_007, error: error.map(Into::into), thread: None, quote: None }];
-        assert_eq!(go(&rows::build(&all, None, "me", &sent(None), Place::Chat), None, -1), None, "the newest is still on its way");
-        assert_eq!(go(&rows::build(&all, None, "me", &sent(Some("offline")), Place::Chat), None, -1).as_deref(), Some("e"), "that one was never sent");
+        assert_eq!(go(&rows::build(&all, None, "me", &sent(None), &[], Place::Chat, &|_| unreachable!()), None, -1), None, "the newest is still on its way");
+        assert_eq!(go(&rows::build(&all, None, "me", &sent(Some("offline")), &[], Place::Chat, &|_| unreachable!()), None, -1).as_deref(), Some("e"), "that one was never sent");
     }
 
     #[test]

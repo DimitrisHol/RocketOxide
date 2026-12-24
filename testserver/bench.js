@@ -23,7 +23,7 @@ const talk = (program, args) => {
 };
 /** Processor time and memory of every process that has `text` in its command line. */
 const meter = talk('powershell', ['-NoProfile', '-Command', `while ($l = [Console]::In.ReadLine()) { $n, $t = $l.Split('|'); $i = @(Get-CimInstance Win32_Process -Filter "Name='$n'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($t) } | ForEach-Object { [int]$_.ProcessId }); $p = @(Get-Process -Id $i -ErrorAction SilentlyContinue); [Console]::Out.WriteLine((ConvertTo-Json -Compress @{ time = ($p | ForEach-Object { $_.TotalProcessorTime.TotalMilliseconds } | Measure-Object -Sum).Sum; memory = ($p | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB; processes = $p.Count })) }`]);
-const watch = DRY ? { ask: async l => /^progress/.test(l) ? { changed: 1, of: 1, progress: [[1, 1, 0]] } : /^frames/.test(l) ? { frames: [1, 2, 3] } : /^settle/.test(l) ? sleep(+l.split(' ')[5]).then(() => ({ settled: true })) : { front: true }, end() {} } : talk(path.join(__dirname, 'stopwatch/target/release/stopwatch.exe'), []);
+const watch = DRY ? { ask: async l => /^progress/.test(l) ? { changed: 1000, of: 1000, progress: [[1, 1, 0]] } : /^frames/.test(l) ? { frames: [1, 2, 3] } : /^settle/.test(l) ? sleep(+l.split(' ')[5]).then(() => ({ settled: true })) : { front: true }, end() {} } : talk(path.join(__dirname, 'stopwatch/target/release/stopwatch.exe'), []);
 const gone = f => fs.rmSync(f, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }), copy = (a, b) => { gone(b + '-part'); fs.cpSync(a, b + '-part', { recursive: true }); gone(b); fs.renameSync(b + '-part', b); };
 
 /** Puts back what an app had stored before the runs with nothing stored, also after a run that was cut off. */
@@ -158,9 +158,9 @@ const session = async (a, r, me, ada, half) => {
     // The same short start three ways, to see where the time goes: as it is, with the server next door, and with nothing stored in either app.
     // The news go round in five chats, always the one furthest down, so that it has to move past the others.
     const news = ['haven', 'iris', 'juno', 'koala', 'lotus'].map(n => 'day-' + n).sort((x, y) => latest[x] - latest[y]), pairs = [['birch', 'cedar'], ['delta', 'ember'], ['cedar', 'fjord'], ['ember', 'birch'], ['fjord', 'delta'], ['birch', 'ember']].map(p => p.map(n => 'day-' + n));
-    const starts = async (kind, times) => { for (let i = 0; i < (QUICK ? 1 : times); i++) { const next = news.shift(); news.push(next); await say(ada, next, 'written while the app was closed'); await sleep(400); for (const a of turns(i)) await short(a, kind === 'far' ? out[a.name] : out[a.name][kind], me, next, top, pairs[i], kind); top = next; } }, want = p => !only || only.includes(p);
+    const starts = async (kind, times) => { for (let i = 0; i < (QUICK ? 1 : times); i++) { const next = news.shift(); news.push(next); await say(ada, next, 'written while the app was closed'); await sleep(400); for (const a of turns(i)) await short(a, kind === 'far' ? out[a.name] : out[a.name][kind], me, next, top, pairs[i], kind); top = next; } console.log(`${kind}: starts done, refused by the server: ${apps.map(a => a.far.refused).join(' and ')}`); }, want = p => !only || only.includes(p);
     if (want('start')) await starts('far', 6);
-    if (!only || only.some(p => !['start', 'near', 'bare'].includes(p))) for (const half of QUICK ? [0] : [0, 1]) { for (const a of turns(half)) await session(a, out[a.name], me, ada, half); top = half ? 'day-grove' : 'day-atlas'; }
+    if (!only || only.some(p => !['start', 'near', 'bare'].includes(p))) for (const half of QUICK ? [0] : [0, 1]) { for (const a of turns(half)) { await session(a, out[a.name], me, ada, half); console.log(`${a.name}: session ${half + 1} done, refused by the server so far: ${a.far.refused}`); } top = half ? 'day-grove' : 'day-atlas'; }
     for (const a of apps) out[a.name].refused = a.far.refused;
     for (const [kind, roundTrip] of [['near', 0], ['bare', 135]]) if (want(kind)) {
       await far(roundTrip); for (const a of apps) out[a.name][kind] = blank(a, { parts: out[a.name].parts, bare: kind === 'bare' });

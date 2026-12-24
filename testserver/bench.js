@@ -46,6 +46,7 @@ const ours = () => {
     // Logged in, but with an empty store: made by the "fill" example and opened once without a connection, so that the app has encrypted it.
     async forget(me) { copy(data, data + '-full'); for (const f of fs.readdirSync(data)) fs.rmSync(path.join(data, f), { recursive: true, force: true }); execFileSync(process.env.FILL ?? path.join(path.dirname(exe), 'examples/fill.exe'), [data], { input: Object.entries({ server: a.far.site, uid: me.u, username: user }).map(([meta, value]) => JSON.stringify({ meta, value })).join('\n') }); a.far.drop(true); a.begin(); await sleep(2500); await a.quit(); a.far.drop(false); copy(data, data + '-bare'); },
     has: c => w.has('id:chat-' + c), at: c => middle('id:chat-' + c), box: () => middle('label:Message'), finds: async c => await w.has(`label:"${c}" within=search-box`) && !await w.has(`label:"${other(c)}" within=search-box`), shows: id => w.has('id:' + id), parts: async () => { const list = await middle('id:chat-' + chats[0]), box = await a.box(), x = list.left + list.width + 30; return { list: [0, 80, list.width, SIZE.height - 160], chat: [x, 120, SIZE.width - x - 30, box.top - 130], box: [box.left, box.top, box.width, box.height], found: [355, 204, 585, 440] }; },
+    pick: () => act(a, 'key', 'enter'),
     quiet: { click: p => input.write(`click ${p.x} ${p.y}\n`), text: t => input.write(`key ${t}\n`), key: k => input.write(`key ${k}\n`), wheel: (p, d) => input.write(`wheel ${p.x} ${p.y} ${d}\n`) },
     look: f => w.do('screenshot ' + f.replaceAll('\\', '/')),
     async quit() { const gone = new Promise(r => w.app.on('exit', r)); w.app.stdin.write('quit\n'); await Promise.race([gone, sleep(4000)]); w.app.kill(); input?.destroy(); await sleep(300); },
@@ -73,6 +74,7 @@ const theirs = () => {
     // It keeps its chat list in the browser's database. The browser's own store of program files and pictures stays, which helps it.
     async forget() { copy(data, data + '-full'); for (const f of fs.readdirSync(data, { recursive: true })) if (/(^|[\\/])IndexedDB$/.test(f)) fs.rmSync(path.join(data, f), { recursive: true, force: true }); copy(data, data + '-bare'); },
     has: c => js(`!!${row(c)}`), async at(c) { await js(`(async () => { ${row(c)}.scrollIntoView({ block: 'nearest' }); await new Promise(r => setTimeout(r, 60)); })()`); return rect(row(c)); }, box: () => rect(`document.querySelector('[name=msg]')`), finds: c => js(`(l => l.some(t => t.includes('${c}')) && !l.some(t => t.includes('${other(c)}')))([...document.querySelectorAll('[role=listbox] a, [role=option]')].map(e => e.textContent))`), shows: id => js(`!!document.getElementById('${id}-content') || !!document.getElementById('${id}')`),
+    pick: async () => { await act(a, 'click', await rect(`document.querySelector('[role=option], [role=listbox] a')`)); await until(() => js(`location.pathname.endsWith('/billing-help')`), 5000, 'the chat to leave it on'); },
     broken: () => js(`[...document.querySelectorAll('main *')].some(e => !e.children.length && e.textContent.trim() === 'Retry')`),
     parts: async () => { const nav = await rect(`${row(chats[0])}.closest('nav, [role=navigation], .rcx-sidebar-v2, aside') ?? document.querySelector('nav')`), item = await rect(row(chats[0])), box = await a.box(), x = item.left + item.width + 30; return { list: [item.left, Math.max(nav.top, 80), item.width, SIZE.height - 200], chat: [x, 120, SIZE.width - x - 40, box.top - 135], box: [box.left, box.top, box.width, box.height], found: [offset.x + 372, offset.y + 42, 618, 440] }; },
     quiet: {
@@ -99,7 +101,9 @@ const timed = async (part, { calm = 1000, max = 10_000, least = 0.005, few, wait
   await watch.ask('record'); const at = await doing(); let ok = true, why = '';
   if (wait) await sleep(wait); else {
     ok = await settle(part, calm, max, at); if (!ok) why = 'nothing changed, or it never came to rest. ';
-    if (there && !await there()) { ok = false; why += 'Not there at once. '; while (!ok && (clock() - at) / 1e4 < max) { await sleep(500); ok = await there(); } if (!ok) why += 'Never there. '; ok &&= await settle(part, calm, calm * 5, at); }
+    // The app may know its result a moment before the screen shows it, so once it says so there is always another look.
+    if (there) { let is = await there(); if (!is) why += 'Not there at once. '; while (!is && (clock() - at) / 1e4 < max) { await sleep(500); is = await there(); } if (is) { await sleep(150); ok = await settle(part, calm, calm * 5, at); } else { ok = false; why += 'Never there. '; } }
+    const seen = async () => (await read(part, at)).changed >= (few ?? least * (part[2] * part[3] / 4)); while (ok && !await seen()) { if ((clock() - at) / 1e4 > max) break; await sleep(100); if (await seen()) ok = await settle(part, calm, calm * 5, at); }
   }
   await watch.ask('stop'); const { progress, changed, of } = await read(part, at), first = share => progress.find(([, p]) => p >= share)?.[0] ?? null;
   if (changed < (few ?? least * of)) { ok = false; why += `Only ${changed} of ${of} points changed. `; }
@@ -125,12 +129,18 @@ const openChat = async (a, r, me, chat, rows, pace, name) => {
 };
 /** The official app opens the last chat again when it starts, so that is made one that isn't measured. */
 const park = async a => { await a.ready(); if (!QUIET) { await watch.ask(`watch ${a.pid} 15000`); await watch.ask('front'); } await act(a, 'click', await a.at('day-atlas')); await sleep(3000); };
+/** Before an app is closed: the mouse leaves the chat list, and a chat further down than the list shows is opened. The official app opens
+ *  its last chat again when it starts and marks it in the list, and that must not count as the list still changing. */
+const leave = async a => {
+  const [x, y, w, h] = a.parts_.chat, p = { x: Math.round(x + w / 2), y: Math.round(y + h / 2) }; if (!QUIET) await watch.ask(`move ${p.x} ${p.y}`);
+  await act(a, 'key', 'ctrl-k'); await sleep(900); for (const l of 'billing') { await act(a, 'text', l); await sleep(110); } await sleep(1500); await a.pick(); await sleep(1500);
+};
 /** One start until the chat list is as the server has it, and two chats right after it. Someone wrote in `news` while the app was closed, so that chat has to move
  * above `top`, which was the first one before. The list counts as right when at most 0.1% of its points still differ from the end: a single row in the wrong place is more. */
 const short = async (a, r, me, news, top, two, kind) => {
   if (r.bare) copy(a.data + '-bare', a.data); const { list } = r.parts, from = a.far.log.length, at = await begin(a), ok = await settle(list, 4000, 25_000); await a.ready(); const still = await settle(list, 1000, 25_000); await watch.ask('stop'); const { progress, of } = await read(list, at); const fetched = a.far.log.slice(from).reduce((n, e) => n + (e.bytes ?? 0), 0) / 1024; await shot(a, `${kind}-start`); if (process.env.LOOK) { await looked(`${a.id}-${kind}-start`, at); console.log(a.name, kind, 'points left of', of, progress.filter(([, , l], i, all) => i === all.length - 1 || l !== all[i + 1][2]).map(([t, , l]) => `${Math.round(t)}:${l}`).join(' ')); }
   const moved = (await a.at(news)).top < (await a.at(top)).top; note(r, 'start', progress.find(([, , left]) => left <= of / 1000)?.[0], ok && still && moved); note(r, 'startKB', fetched);
-  for (const c of two) { await openChat(a, r, me, c, ['open'], 2500, kind); if (await a.broken?.()) throw new Error(`${a.name}: a picture in ${c} can't be loaded, so the times would be worth nothing`); } note(r, 'memory', (await meter.ask(a.mark)).memory); await a.quit(); await sleep(1000);
+  for (const c of two) { await openChat(a, r, me, c, ['open'], 2500, kind); if (await a.broken?.()) throw new Error(`${a.name}: a picture in ${c} can't be loaded, so the times would be worth nothing`); } note(r, 'memory', (await meter.ask(a.mark)).memory); await leave(a); await a.quit(); await sleep(1000);
 };
 const session = async (a, r, me, ada, half) => {
   const n = x => QUICK ? 2 : x, mine = half ? ['day-grove', 'day-juno', 'day-koala'] : ['day-atlas', 'day-haven', 'day-iris'], find = half ? ['ember', 'fjord', 'juno', 'koala'] : ['birch', 'cedar', 'delta', 'lotus'], do_ = p => !only || only.includes(p), { chat, box, found, list } = r.parts;
@@ -155,11 +165,11 @@ const session = async (a, r, me, ada, half) => {
   if (!QUICK) await outage(11);
   const after = await meter.ask(a.mark); note(r, 'work', (after.time - before.time) / 1000); note(r, 'memoryAfter', after.memory); r.processes = after.processes;
   if (do_('idle')) { const x = await meter.ask(a.mark), t = Date.now(); await sleep(QUICK ? 5000 : 15_000); const y = await meter.ask(a.mark); note(r, 'idle', (y.time - x.time) / (Date.now() - t) * 100); }
-  if (!QUICK) await outage(16); await a.quit();
+  if (!QUICK) await outage(16); await leave(a); await a.quit();
 };
 
 (async () => {
-  fs.mkdirSync(folder, { recursive: true }); if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true }); const ada = await login('ada.dayton'), me = await login(user, env.TESTER_PASS), apps = [ours(), theirs()].filter(a => !process.env.APP || a.id === process.env.APP), out = {}, from = Date.now();
+  fs.mkdirSync(folder, { recursive: true }); if (SHOTS) fs.mkdirSync(SHOTS, { recursive: true }); const ada = await login('ada.dayton'), me = await login(user, env.TESTER_PASS), apps = (process.env.FIRST === 'theirs' ? [theirs(), ours()] : [ours(), theirs()]).filter(a => !process.env.APP || a.id === process.env.APP), out = {}, from = Date.now();
   const far = async roundTrip => { for (const a of apps) { a.far?.close(); a.far = await farServer({ port: ports[a.id], roundTrip }); } }, blank = (a, more) => ({ name: a.name, tried: {}, early: 0, refused: 0, ...more }), turns = i => i % 2 ? [...apps].reverse() : apps;
   const latest = {}; for (const r of (await call(me, 'rooms.get')).update) if (chats.includes(r.name)) { rooms[r.name] = r._id; latest[r.name] = +new Date(r.lastMessage?.ts?.$date ?? r.lastMessage?.ts ?? 0); }
   let top = chats.reduce((x, y) => latest[y] > latest[x] ? y : x);
@@ -168,20 +178,20 @@ const session = async (a, r, me, ada, half) => {
     for (const a of apps) if (!fs.existsSync(path.join(folder, a.id + '.ready'))) { console.log('getting ready:', a.name); await a.signIn(); await a.settle(); await a.quit(); fs.writeFileSync(path.join(folder, a.id + '.ready'), ''); }
     if (process.env.PREPARE) return;
     // Both get up to date first, and say where things are.
-    for (const a of apps) { const r = out[a.name] = blank(a); await a.signIn(); await park(a); r.parts = await a.parts(); await a.quit(); console.log(a.name, JSON.stringify(r.parts, (k, v) => typeof v === 'number' ? Math.round(v) : v)); }
+    for (const a of apps) { const r = out[a.name] = blank(a); await a.signIn(); await park(a); r.parts = a.parts_ = await a.parts(); await leave(a); await a.quit(); console.log(a.name, JSON.stringify(r.parts, (k, v) => typeof v === 'number' ? Math.round(v) : v)); }
     // The same short start three ways, to see where the time goes: as it is, with the server next door, and with nothing stored in either app.
     // The news go round in five chats, always the one furthest down, so that it has to move past the others.
     const news = ['haven', 'iris', 'juno', 'koala', 'lotus'].map(n => 'day-' + n).sort((x, y) => latest[x] - latest[y]), pairs = [['birch', 'cedar'], ['delta', 'ember'], ['cedar', 'fjord'], ['ember', 'birch'], ['fjord', 'delta'], ['birch', 'ember']].map(p => p.map(n => 'day-' + n));
-    const starts = async (kind, times) => { for (let i = 0; i < (QUICK ? 1 : times); i++) { const next = news.shift(); news.push(next); await say(ada, next, 'written while the app was closed'); await sleep(400); for (const a of turns(i)) await short(a, kind === 'far' ? out[a.name] : out[a.name][kind], me, next, top, pairs[i], kind); top = next; } console.log(`${kind}: starts done, refused by the server: ${apps.map(a => a.far.refused).join(' and ')}`); }, want = p => !only || only.includes(p);
+    const starts = async (kind, times) => { for (let i = 0; i < (QUICK ? 1 : times); i++) { const next = news.shift(); news.push(next); await say(ada, next, 'written while the app was closed'); await sleep(400); for (const a of turns(i)) await short(a, kind === 'far' ? out[a.name] : out[a.name][kind], me, next, top, pairs[i], kind); top = next; } console.log(`${kind}: starts done, refused by the server: ${apps.map(a => `${a.name} ${a.far.refused}`).join(', ')}`); }, want = p => !only || only.includes(p);
     if (want('start')) await starts('far', 6);
-    if (!only || only.some(p => !['start', 'near', 'bare'].includes(p))) for (const half of QUICK ? [0] : [0, 1]) { for (const a of turns(half)) { await session(a, out[a.name], me, ada, half); console.log(`${a.name}: session ${half + 1} done, refused by the server so far: ${a.far.refused}`); } top = half ? 'day-grove' : 'day-atlas'; }
+    if (!only || only.some(p => !['start', 'near', 'bare'].includes(p))) for (const half of QUICK ? [0] : [0, 1]) { for (const a of turns(half)) { await session(a, out[a.name], me, ada, half); console.log(`${a.name}: session ${half + 1} done, refused by the server so far: ${a.far.refused}${a.far.refused ? ` (${[...new Set(a.far.log.filter(e => e.status === 429).map(e => e.path))].join(', ') || 'over the live connection'})` : ''}`); } top = half ? 'day-grove' : 'day-atlas'; }
     for (const a of apps) out[a.name].refused = a.far.refused;
     for (const [kind, roundTrip] of [['near', 0], ['bare', 135]]) if (want(kind)) {
       await far(roundTrip); for (const a of apps) out[a.name][kind] = blank(a, { parts: out[a.name].parts, bare: kind === 'bare' });
-      try { if (kind === 'bare') for (const a of apps) { a.begin(); await park(a); await a.quit(); await a.forget(me); } await starts(kind, 5); } finally { for (const a of apps) { out[a.name][kind].refused = a.far.refused; if (kind === 'bare') { await a.quit().catch(() => {}); restore(a); } } }
+      try { if (kind === 'bare') for (const a of apps) { a.begin(); await park(a); await leave(a); await a.quit(); await a.forget(me); } await starts(kind, 5); } finally { for (const a of apps) { out[a.name][kind].refused = a.far.refused; if (kind === 'bare') { await a.quit().catch(() => {}); restore(a); } } }
     }
   } catch (e) { out.stopped = e.message; console.log('STOPPED', e.message); for (const a of apps) { if (SHOTS) await shot(a, 'stopped').catch(() => {}); await a.quit?.().catch(() => {}); } } finally {
-    const quickest = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 4)]; out.about = { pictures: quickest ? Math.round(1000 / quickest) : null, date: new Date().toLocaleDateString('sv'), minutes: Math.round((Date.now() - from) / 60_000), quick: !!QUICK, quiet: !!QUIET, official: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-Item '${OFFICIAL}').VersionInfo.ProductVersion`]).toString().trim(), pc: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Processor).Name.Trim() + ', ' + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) + ' GB, ' + ((Get-CimInstance Win32_VideoController).CurrentRefreshRate | Select-Object -First 1) + ' Hz, ' + (Get-CimInstance Win32_OperatingSystem).Caption`]).toString().trim() };
+    const quickest = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 4)]; out.about = { pictures: quickest ? Math.round(1000 / quickest) : null, date: new Date().toLocaleDateString('sv'), minutes: Math.round((Date.now() - from) / 60_000), first: apps[0]?.name, quick: !!QUICK, quiet: !!QUIET, official: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-Item '${OFFICIAL}').VersionInfo.ProductVersion`]).toString().trim(), pc: execFileSync('powershell', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Processor).Name.Trim() + ', ' + [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB) + ' GB, ' + ((Get-CimInstance Win32_VideoController).CurrentRefreshRate | Select-Object -First 1) + ' Hz, ' + (Get-CimInstance Win32_OperatingSystem).Caption`]).toString().trim() };
     if (!DRY && !process.env.PREPARE) fs.writeFileSync(path.join(folder, 'result.json'), JSON.stringify(out, null, 1)); console.log(JSON.stringify(out, (k, v) => k === 'parts' ? undefined : typeof v === 'number' ? +v.toFixed(1) : v)); meter.end(); watch.end(); for (const a of apps) a.far?.close(); await site('http://localhost:3000').catch(e => console.log('the server keeps the wrong address:', e.message)); setTimeout(() => process.exit(out.stopped ? 1 : 0), 500);
   }
 })().catch(e => { console.error(e.message); process.exit(1); });

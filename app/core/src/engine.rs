@@ -7,7 +7,7 @@ use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage
 use crate::gate::{Call, FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
 use crate::alerts::{Alerts, Preferences};
-use crate::model::{Detail, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
+use crate::model::{Detail, Grants, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
 use crate::store::{self, Marks, Outgoing, Room, Store};
 use crate::vault::Vault;
 use crate::web::{self, Web};
@@ -267,7 +267,7 @@ enum Done {
     Preferences(Result<Preferences, Error>),
     Preferred { before: Preferences, after: Preferences, result: Result<(), Error> },
     Members { rid: String, result: Result<Roster, Error> },
-    Rights(Result<Rights, Error>),
+    Rights { result: Result<(Rights, Grants), Error>, whole: bool },
     Described { rid: String, what: Detail, before: String, text: String, result: Result<(), Error> },
     Role { rid: String, uid: String, role: Role, on: bool, result: Result<(), Error> },
     Kept { rid: String, star: bool, result: Result<(Vec<Message>, usize), Error> },
@@ -415,7 +415,7 @@ struct Engine {
 
 const SERVICE: &str = "RocketOxide";
 
-/// How long a stored chat list is only brought up to date, before the whole list is asked for again.
+/// How long the stored chat list, and who may do what, are only brought up to date, before all of it is asked for again.
 const LIST_KEPT: i64 = 20 * 3_600_000;
 
 /// Different for every build of the app.
@@ -534,6 +534,22 @@ impl Engine {
             self.store.set_meta("list_version", version())?;
         }
         self.store.set_meta("list_end", &end.to_string())
+    }
+
+    /// Which roles may do what, as stored. Nothing if all of it has to be asked for, as for the chat list.
+    fn grants(&self) -> rusqlite::Result<Grants> {
+        let recent = self.store.meta("grants_whole")?.and_then(|t| t.parse::<i64>().ok()).is_some_and(|t| (0..LIST_KEPT).contains(&(now_ms() - t)));
+        let same = self.store.meta("grants_version")?.is_some_and(|v| !v.is_empty() && v == version());
+        let stored = self.store.meta("grants")?.and_then(|s| serde_json::from_str(&s).ok());
+        Ok(stored.filter(|_| recent && same).unwrap_or_default())
+    }
+
+    fn set_grants(&mut self, grants: &Grants, whole: bool) -> Stored {
+        if whole {
+            self.store.set_meta("grants_whole", &now_ms().to_string())?;
+            self.store.set_meta("grants_version", version())?;
+        }
+        self.store.set_meta("grants", &serde_json::to_string(grants).unwrap_or_default())
     }
 
     /// Ends the session on this PC. The stored messages go only when the user asked to log out.
@@ -1423,8 +1439,11 @@ impl Engine {
                 self.unchanged(&format!("The settings were not changed. {e}"))?;
                 self.trouble(e)?;
             }
-            Done::Rights(Ok(rights)) => self.tell(Event::Rights(rights)),
-            Done::Rights(Err(e)) => {
+            Done::Rights { result: Ok((rights, grants)), whole } => {
+                self.set_grants(&grants, whole)?;
+                self.tell(Event::Rights(rights));
+            }
+            Done::Rights { result: Err(e), .. } => {
                 self.rights_asked = false; // the next time it is needed
                 self.trouble(e)?;
             }
@@ -1731,8 +1750,9 @@ impl Engine {
     fn ask_rights(&mut self, s: &Session) {
         if !self.rights_asked {
             self.rights_asked = true;
-            let (api, s) = (self.api.clone(), s.clone());
-            self.job(async move { Done::Rights(api.rights(&s).await) });
+            let (api, s, grants) = (self.api.clone(), s.clone(), self.grants().unwrap_or_default());
+            let whole = grants.newest == 0;
+            self.job(async move { Done::Rights { result: api.rights(&s, grants).await, whole } });
         }
     }
 

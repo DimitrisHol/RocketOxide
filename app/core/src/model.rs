@@ -221,15 +221,41 @@ pub struct Rights {
 }
 
 impl Rights {
-    /// From the answers of `me` and `permissions.listAll`.
-    pub fn parse(me: &Value, permissions: &Value) -> Self {
-        let by = Right::ALL.map(|(_, name)| list(&permissions["update"]).find(|p| p["_id"] == name).map_or_else(Vec::new, |p| words(&p["roles"])));
-        Self { mine: words(&me["roles"]), by }
+    pub fn new(me: &Value, grants: &Grants) -> Self {
+        Self { mine: words(&me["roles"]), by: grants.by.clone() }
     }
 
     /// `in_chat` are the user's own roles in the chat in question.
     pub fn may(&self, right: Right, in_chat: &[String]) -> bool {
         self.by[right as usize].iter().any(|r| self.mine.contains(r) || in_chat.contains(r))
+    }
+}
+
+/// Which roles may do the things in [`Right`]. The server's whole list has some thousand entries, so this is kept,
+/// and from then on it is asked only for what changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Grants {
+    by: [Vec<String>; 5],
+    /// The newest change in it, in milliseconds since 1970. 0 if nothing is known yet.
+    pub newest: i64,
+}
+
+impl Grants {
+    /// Takes over an answer of `permissions.listAll`: everything, or what changed.
+    pub fn update(&mut self, answer: &Value) {
+        let place = |p: &Value| Right::ALL.iter().position(|(_, name)| p["_id"] == *name);
+        for p in list(&answer["update"]) {
+            self.newest = self.newest.max(time(&p["_updatedAt"]).unwrap_or(0));
+            if let Some(i) = place(p) {
+                self.by[i] = words(&p["roles"]);
+            }
+        }
+        for p in list(&answer["remove"]) {
+            self.newest = self.newest.max(time(&p["_deletedAt"]).unwrap_or(0));
+            if let Some(i) = place(p) {
+                self.by[i].clear();
+            }
+        }
     }
 }
 
@@ -791,12 +817,30 @@ mod tests {
     fn rights_come_from_the_users_roles_on_the_server_and_in_the_chat() {
         let permissions = json!({"update":[{"_id":"edit-room","roles":["admin","owner","moderator"]},{"_id":"set-owner","roles":["admin","owner"]},{"_id":"other","roles":["user"]}]});
         let (owner, moderator, none) = (["owner".to_owned()], ["moderator".to_owned()], []);
-        let user = Rights::parse(&json!({"roles":["user"]}), &permissions);
+        let mut grants = Grants::default();
+        grants.update(&permissions);
+        let user = Rights::new(&json!({"roles":["user"]}), &grants);
         assert!(user.may(Right::EditRoom, &owner) && user.may(Right::EditRoom, &moderator) && user.may(Right::SetOwner, &owner));
         assert!(!user.may(Right::SetOwner, &moderator) && !user.may(Right::EditRoom, &none) && !user.may(Right::PinMessage, &owner));
-        let admin = Rights::parse(&json!({"roles":["user","admin"]}), &permissions);
+        let admin = Rights::new(&json!({"roles":["user","admin"]}), &grants);
         assert!(admin.may(Right::SetOwner, &none));
         assert!(!Rights::default().may(Right::EditRoom, &owner), "nothing is allowed while nothing is known");
+    }
+
+    #[test]
+    fn grants_take_over_only_what_changed() {
+        let (owner, moderator) = (["owner".to_owned()], ["moderator".to_owned()]);
+        let mut g = Grants::default();
+        g.update(&json!({"update":[{"_id":"edit-room","_updatedAt":"2026-12-22T20:41:41.682Z","roles":["owner"]},{"_id":"pin-message","_updatedAt":"2026-12-22T20:41:40.000Z","roles":["owner"]},{"_id":"other","_updatedAt":"2026-12-22T20:41:51.795Z","roles":[]}],"remove":[]}));
+        assert_eq!(to_iso(g.newest), "2026-12-22T20:41:51.795Z", "also of one the app has no use for");
+        let kept: Grants = serde_json::from_str(&serde_json::to_string(&g).unwrap()).unwrap();
+        assert_eq!(kept, g);
+        g.update(&json!({"update":[],"remove":[]}));
+        assert_eq!(kept, g, "nothing new changes nothing");
+        g.update(&json!({"update":[{"_id":"edit-room","_updatedAt":"2026-12-23T08:00:00.000Z","roles":["moderator"]}],"remove":[{"_id":"pin-message","_deletedAt":"2026-12-23T09:00:00.000Z"}]}));
+        let user = Rights::new(&json!({"roles":["user"]}), &g);
+        assert!(user.may(Right::EditRoom, &moderator) && !user.may(Right::EditRoom, &owner) && !user.may(Right::PinMessage, &owner));
+        assert_eq!(to_iso(g.newest), "2026-12-23T09:00:00.000Z");
     }
 
     fn message(more: Value) -> Message {

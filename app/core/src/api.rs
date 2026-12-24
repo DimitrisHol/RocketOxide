@@ -3,7 +3,7 @@
 use crate::alerts::Preferences;
 use crate::avatars::{Avatar, Told};
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
-use crate::model::{Detail, Message, Person, Rights, Role, RoomInfo, Roster, Rules, Status, Subscription, time, to_iso};
+use crate::model::{Detail, Grants, Message, Person, Rights, Role, RoomInfo, Roster, Rules, Status, Subscription, time, to_iso};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
 use serde_json::{Map, Value, json};
@@ -530,12 +530,15 @@ impl Api {
         self.send(&s.server, Some(s), Call::Alerts, Who::User, &[], Some(json!({ "roomId": rid, "notifications": changes })), || ()).await.map(|_| ())
     }
 
-    pub async fn rights(&self, s: &Session) -> Result<Rights, Error> {
+    /// `grants` is what is stored already, so that only later changes are asked for.
+    pub async fn rights(&self, s: &Session, mut grants: Grants) -> Result<(Rights, Grants), Error> {
+        let since: Vec<_> = (grants.newest > 0).then(|| ("updatedSince", to_iso(grants.newest))).into_iter().collect();
         let (me, permissions) = tokio::try_join!(
             self.send(&s.server, Some(s), Call::Me, Who::User, &[], None, || ()),
-            self.send(&s.server, Some(s), Call::Permissions, Who::User, &[], None, || ()),
+            self.send(&s.server, Some(s), Call::Permissions, Who::User, &since, None, || ()),
         )?;
-        Ok(Rights::parse(&me, &permissions))
+        grants.update(&permissions);
+        Ok((Rights::new(&me, &grants), grants))
     }
 
     /// Changes the topic or the announcement. An empty text removes it.

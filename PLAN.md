@@ -220,7 +220,7 @@ In the `testserver` folder. Rocket.Chat 8.5.5, with rate limits on.
 5. ~~Try it read-only on a real server for 5 minutes, then read the request log together~~ done on 23 December 2026, for 2 minutes: 59 requests, all answered, none refused. A chat took 0.3 s, typically. The trial stays in the app: one address, only reading, and it logs out by itself.
 6. Sending, read marks and pop-ups: work against the test server. On a real server only when its admin agrees to more than the trial.
 7. Run the benchmark against the official desktop app (`testserver/bench.js`, see the README). It is built and checked, but not run yet. The numbers go into the README after that.
-8. Fetch less at a start: about 330 KB now, of which 271 KB is the server's whole list of permissions. The official app fetches 16 KB, and 1,537 KB when nothing is stored, so it keeps more of what it fetched before.
+8. ~~Fetch less at a start~~ done. The server's whole list of permissions was 271 of 330 KB. The app now keeps the few it needs and asks only for changes, as for the chat list. All of it comes once every 20 hours, and after an update of the app.
 
 ## Open questions
 

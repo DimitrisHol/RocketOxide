@@ -1,5 +1,6 @@
 //! The list of everything that can be done, with its shortcuts: searched by name or by shortcut, and run from there.
 
+use crate::icons::icon;
 use crate::themes::{self, CancelThemes, FavouriteTheme, NextTheme, PickTheme, PreviousTheme};
 use crate::window::{self, ByType, ChatAlerts, ClosePane, CloseSearch, DescribeChat, Down, FindInChat, FocusSearch, LeftPane, MarkUnread, Minimize, MuteChat, Newer, NextChat, NextResult, Older, PreviousChat, PreviousResult, ShowMembers, ShowSettings, RightPane, Split, Take, Timing, ToggleList, UnreadFirst, Up};
 use crate::zoom::{self, Bigger, NormalSize, Smaller, unit};
@@ -398,8 +399,10 @@ impl Render for List {
     }
 }
 
-pub fn button() -> Button {
-    Button::new("shortcuts").ghost().xsmall().label("Shortcuts").tooltip_with_action("Everything you can do", &ShowActions, None)
+pub fn button(words: bool) -> Button {
+    Button::new("shortcuts").ghost().xsmall().icon(icon("keyboard")).accessibility_label("Shortcuts")
+        .when(words, |b| b.label("Shortcuts"))
+        .tooltip_with_action(if words { "Everything you can do" } else { "Shortcuts: everything you can do" }, &ShowActions, None)
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowActions), cx))
 }
 

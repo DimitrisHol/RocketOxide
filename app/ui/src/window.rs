@@ -990,6 +990,17 @@ impl ChatWindow {
         let list = uniform_list("chats", self.items.len(), cx.processor(|this, range: Range<usize>, _, cx| range.map(|i| this.draw_item(i, cx)).collect::<Vec<_>>()))
             .track_scroll(&self.list_scroll);
         let (done, total) = self.progress;
+        let stored = done < total && !self.leaving;
+        // Beside that count, and beside the question, there is only room for the signs.
+        let words = !stored && !self.leaving;
+        let leave = Button::new("log-out").ghost().xsmall()
+            .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)));
+        let leave = if self.leaving {
+            leave.label("Delete stored messages and log out?")
+        } else {
+            leave.icon(icon("log-out")).accessibility_label("Log out")
+                .map(|b| if words { b.label("Log out") } else { b.tooltip("Log out") })
+        };
         v_flex().id("chat-list").size_full().border_r_1().border_color(border).bg(side)
             .child(h_flex().p_2().gap_1().child(div().flex_1().min_w_0().child(self.search_button(cx))).child(self.list_options(cx)))
             .children(self.draw_connection(cx))
@@ -998,11 +1009,10 @@ impl ChatWindow {
                 .child(div().flex_1().min_w_0().child(self.draw_profile(cx)))
                 .child(Button::new("settings").ghost().small().icon(icon("settings")).tooltip("Settings (Ctrl+,)").accessibility_label("Settings").on_click(cx.listener(|this, _, window, cx| this.show_settings(window, cx))))))
             .child(h_flex().flex_none().px_3().pb_1().gap_2().text_xs().text_color(muted)
-                .child(div().flex_1().min_w_0().truncate().when(done < total && !self.leaving, |d| d.child(format!("Stored {done} of {total}"))))
-                .child(themes::button(&self.themes))
-                .children((!self.leaving).then(actions::button)) // the question needs the room
-                .child(Button::new("log-out").ghost().xsmall().label(if self.leaving { "Delete stored messages and log out?" } else { "Log out" })
-                    .on_click(cx.listener(|this, _, window, cx| this.log_out(window, cx)))))
+                .child(div().flex_1().min_w_0().truncate().when(stored, |d| d.child(format!("Stored {done} of {total}"))))
+                .child(themes::button(&self.themes, words))
+                .children((!self.leaving).then(|| actions::button(words))) // the question needs the room
+                .child(leave))
     }
 
     /// The user's photo, name and status. A click on it sets another status.

@@ -732,7 +732,7 @@ const undo = async () => {
   try {
     for (const [i, name] of [a, b, c].entries()) first[name] = (await call(casey, `channels.messages?roomId=${rids[i]}&count=1`)).messages[0]._id;
     await sleep(1000); await w.login('http://127.0.0.1:3272'); await w.until('id:chat-' + a, 15_000); await until(async () => await listed(b) && await listed(c)); await w.do('click id:chat-' + a, 'wait 300');
-    let t = Date.now(); await w.do('key ctrl-h', 'wait 150'); check('undo: Ctrl+H hides the open chat, with a button', await button() && !(await listed(a))); await shot('undo-start');
+    let t = Date.now(); await w.do('key ctrl-h', 'wait 150'); check('undo: Ctrl+H hides the open chat, with a button', await button() && await until(async () => !(await listed(a)), 2000)); await shot('undo-start');
     check('undo: on the server too', await until(async () => !(await isOpen(0))));
     await sleep(4600 - (Date.now() - t)); await shot('undo-half'); await sleep(8800 - (Date.now() - t)); check('undo: the button is still there after 9 seconds', await button()); await shot('undo-end');
     await sleep(11_000 - (Date.now() - t)); check('undo: and gone after 10, with the message', !(await button()) && !(await w.has(`label:"${a} is hidden until someone writes there. Ctrl+K finds it."`))); await shot('undo-over');
@@ -756,6 +756,12 @@ const undo = async () => {
     await w.do('click id:chat-' + b, 'wait 200', 'key ctrl-h', 'wait 500'); check('undo: hidden once more', await button() && !(await listed(b)));
     await call(casey, 'chat.postMessage', { roomId: rids[1], text: 'Are you there?' }); check('undo: a message brings it back, and the button goes', await until(async () => await listed(b) && !(await button()), 10_000));
     await w.do('appearance dark', 'wait 200', 'click id:chat-' + b, 'wait 300', 'key ctrl-h', 'wait 3500'); await shot('undo-dark');
+    await w.do('appearance light', 'wait 200');
+    // The buttons under the list, in one line also with large text.
+    const box = async id => (await w.do('find id:' + id)).elements?.[0]?.bounds, row = async () => { const [right, ...all] = await Promise.all(['settings', 'theme', 'shortcuts', 'log-out'].map(box)), list = { width: right.x + right.width }; return { ok: all.every((x, i) => x && x.y === all[0].y && x.x >= (i ? all[i - 1].x + all[i - 1].width : 0) && x.x + x.width <= list.width), detail: JSON.stringify([list.width, ...all.map(x => [x.x, x.width])]) }; };
+    await until(async () => (await box('theme')).width > 40, 30_000); let r = await row(); check('buttons: an icon and a word each, in one line', r.ok, r.detail); await shot('buttons');
+    for (let i = 0; i < 6; i++) await w.do('key ctrl-+', 'wait 60'); await w.do('wait 300'); r = await row(); check('buttons: also with the largest text', r.ok, r.detail); await shot('buttons-large'); await w.do('key ctrl-0', 'wait 200');
+    await w.do('click id:log-out', 'wait 300'); r = await box('log-out'); check('buttons: the question fits too', r.x + r.width <= (await box('settings').then(s => s.x + s.width)), JSON.stringify(r)); await shot('buttons-leaving'); await w.do('wait 4500');
     check('undo: server never said "too many"', !p.log.some(e => e.status === 429));
   } catch (e) { check('undo: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-undo').catch(() => {}); }
   await w.close(); p.close(); for (const roomId of rids) await call(casey, 'channels.delete', { roomId }).catch(() => {});

@@ -70,6 +70,7 @@ pub use list::{ByType, ToggleList, UnreadFirst};
 pub use options::ShowSettings;
 pub use panes::{ClosePane, LeftPane, RightPane, Split};
 pub use members::ShowMembers;
+pub use picker::ShowEmoji;
 use parts::What;
 pub use about::DescribeChat;
 pub use alerts::{ChatAlerts, MuteChat};
@@ -97,6 +98,7 @@ pub fn keys() -> Vec<KeyBinding> {
     keys.extend(options::keys());
     keys.extend(panes::keys());
     keys.extend(list::keys());
+    keys.extend(picker::keys());
     keys
 }
 
@@ -202,6 +204,8 @@ pub struct ChatWindow {
     /// The chat list was hidden by the user.
     list_hidden: bool,
     picker: Option<picker::Picker>,
+    /// Where the emoji button of each message box was last drawn, by the box.
+    smileys: Rc<RefCell<HashMap<EntityId, Bounds<Pixels>>>>,
     forwarding: Option<forward::Forwarding>,
     page: Option<options::Page>,
     tab: options::Tab,
@@ -342,7 +346,7 @@ impl ChatWindow {
         Self {
             engine, store, session: None, me: String::new(), connection: Connection::Connecting { since: Instant::now() }, login, rooms: vec![], own: Rc::default(), hidden: vec![], typing: vec![], items: vec![], statuses: HashMap::new(), members: HashMap::new(), kept: HashMap::new(), progress: (0, 0),
             list_scroll: UniformListScrollHandle::new(), panes: vec![first], at: 0, parts: parts::all(&pictures, cx), narrow: false, list_hidden: false, search,
-            picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
+            picker: None, smileys: Rc::default(), forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, read_only, trial,
             active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), timing: None, _subscriptions: subscriptions,
@@ -927,13 +931,16 @@ impl ChatWindow {
             self.focus_chat(window, cx);
             return cx.notify();
         }
+        if self.close_picker(window, cx) {
+            return;
+        }
         if self.here_mut().names.take().is_some() {
             return cx.notify();
         }
-        if self.deleting.is_none() && self.picker.is_none() && self.stop_editing(window, cx) {
+        if self.deleting.is_none() && self.stop_editing(window, cx) {
             return;
         }
-        let _ = self.deleting.take().is_some() || self.picker.take().is_some() || self.here_mut().quoting.take().is_some() || self.close_within() || self.close_thread() || self.close_members() || self.close_kept();
+        let _ = self.deleting.take().is_some() || self.here_mut().quoting.take().is_some() || self.close_within() || self.close_thread() || self.close_members() || self.close_kept();
         self.focus_chat(window, cx);
         cx.notify();
     }
@@ -1133,6 +1140,7 @@ impl ChatWindow {
         self.listed(root, cx)
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| if this.searching { this.end_search(window, cx) } else { this.go_to_search(window, cx) }))
             .on_action(cx.listener(|this, _: &within::FindInChat, window, cx| this.find_in_chat(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowEmoji, window, cx| this.toggle_emoji(window, cx)))
             .on_action(cx.listener(|this, _: &members::ShowMembers, window, cx| this.show_members(window, cx)))
             .on_action(cx.listener(|this, _: &CloseSearch, window, cx| this.close_search(window, cx)))
             .on_action(cx.listener(|this, _: &NextResult, _, cx| this.step_result(1, cx)))
@@ -1148,7 +1156,7 @@ impl ChatWindow {
                 .child(h_flex().flex_1().w_full().min_h_0().items_start().children((0..self.panes.len()).filter(|i| self.on_screen(*i))
                     .map(|i| div().flex_1().h_full().min_w_0().child(self.draw_pane(i, window, cx))).collect::<Vec<_>>())))
             .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
-            .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
+            .children(self.picker.as_ref().map(|p| self.draw_picker(p, window, cx)))
             .children(self.forwarding.as_ref().map(|f| self.draw_forward(f, cx)))
             .children(self.page.as_ref().map(|p| self.draw_settings(p, cx)))
             .children(self.deleting.as_ref().map(|m| self.draw_delete(m, cx)))

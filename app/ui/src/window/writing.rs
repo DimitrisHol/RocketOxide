@@ -260,6 +260,9 @@ impl ChatWindow {
     fn take_name(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(n) = self.here_mut().names.take() else { return };
         if let (Some(name), Some(input)) = (n.found.get(i), self.text_box(self.at, n.place)) {
+            if let Name::Emoji(e) = name {
+                Self::count_emoji(e.name, cx);
+            }
             let text = match name { Name::Person(p) => format!("@{} ", p.username), Name::Emoji(e) => format!(":{}: ", e.name), Name::Art(a) => format!("/{} ", a.command) };
             input.update(cx, |c, cx| {
                 c.set_selected_range(n.range, cx);
@@ -300,6 +303,20 @@ impl ChatWindow {
                 match place { Place::Chat => this.send(window, cx), Place::Thread => this.send_reply(window, cx) }
                 this.focus_place(place, window, cx);
             }));
+        let (text, seen) = (text.clone(), self.smileys.clone());
+        let id = text.entity_id();
+        // Its place is noted, for the selector to open above it. A press on it while that is open only closes it.
+        let smiley = div().relative().flex_none()
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| if this.picking_for(id) {
+                this.close_picker(window, cx);
+                cx.stop_propagation();
+            }))
+            .child(canvas(move |bounds, _, _| { seen.borrow_mut().insert(id, bounds); }, |_, _, _, _| {}).absolute().size_full())
+            .child(line(Button::new("emoji").ghost().icon(icon("smile")).accessibility_label("Emoji").tooltip_with_action("Choose an emoji", &ShowEmoji, None)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.go_to_pane(i, window, cx);
+                    this.write_emoji(text.clone(), window, cx);
+                }))));
         div().id(name).relative().flex_none().px_5().pt_1().pb_1().key_context("Compose")
             .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) { this.up_or_down(place, -1, window, cx) }))
             .on_action(cx.listener(move |this, _: &Down, window, cx| if !this.step_name(1, cx) { this.up_or_down(place, 1, window, cx) }))
@@ -321,6 +338,7 @@ impl ChatWindow {
                 .child(line(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
                     .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx)))))
                 .child(div().flex_1().min_w_0().child(input.on_paste(move |item, _, cx| here.update(cx, |this, cx| this.paste(place, item, cx)).unwrap_or(false))))
+                .child(smiley)
                 .child(line(send)))
             // Always there, so that nothing moves when someone starts.
             .child(div().id("typing").h(unit(16.)).pl(unit(36.)).text_xs().line_height(unit(16.)).truncate().text_color(muted)

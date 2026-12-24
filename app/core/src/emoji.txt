@@ -1,3 +1,4 @@
+#people
 😀	grinning grinning_face	grin
 😃	smiley	grinning face with big eyes mouth open smile
 😄	smile	grinning face with smiling eyes eye mouth open
@@ -192,19 +193,19 @@
 +🧑	adult person	
 +👩	woman	
 +👨	man	
-+🧑‍🦱	person_curly_hair	
++🧑‍🦱	person_curly_hair		new
 +👩‍🦱	woman_curly_haired	hair
 +👨‍🦱	man_curly_haired	hair
-+🧑‍🦰	person_red_hair	
++🧑‍🦰	person_red_hair		new
 +👩‍🦰	woman_red_haired	hair
 +👨‍🦰	man_red_haired man_red_hair	
 +👱	blond_haired_person person_with_blond_hair	
 +👱‍♀️	blond-haired_woman	hair blonde
 +👱‍♂️	blond-haired_man	hair
-+🧑‍🦳	person_white_hair	
++🧑‍🦳	person_white_hair		new
 +👩‍🦳	woman_white_haired	hair
 +👨‍🦳	man_white_haired	hair
-+🧑‍🦲	person_bald	
++🧑‍🦲	person_bald		new
 +👩‍🦲	woman_bald	
 +👨‍🦲	man_bald	
 +🧔	bearded_person person_beard	
@@ -230,52 +231,52 @@
 +🕵️	detective spy sleuth_or_spy	
 +🕵️‍♀️	woman_detective	sleuth spy
 +🕵️‍♂️	man_detective	sleuth spy
-+🧑‍⚕️	health_worker	
++🧑‍⚕️	health_worker		new
 +👩‍⚕️	woman_health_worker	doctor healthcare nurse therapist
 +👨‍⚕️	man_health_worker	doctor healthcare nurse therapist
-+🧑‍🌾	farmer	
++🧑‍🌾	farmer		new
 +👩‍🌾	woman_farmer	gardener rancher
 +👨‍🌾	man_farmer	gardener rancher
-+🧑‍🍳	cook	
++🧑‍🍳	cook		new
 +👩‍🍳	woman_cook	chef
 +👨‍🍳	man_cook	chef
-+🧑‍🎓	student	
++🧑‍🎓	student		new
 +👩‍🎓	woman_student	graduate
 +👨‍🎓	man_student	graduate
-+🧑‍🎤	singer	
++🧑‍🎤	singer		new
 +👩‍🎤	woman_singer	actor entertainer rock star
 +👨‍🎤	man_singer	actor entertainer rock star
-+🧑‍🏫	teacher	
++🧑‍🏫	teacher		new
 +👩‍🏫	woman_teacher	instructor professor
 +👨‍🏫	man_teacher	instructor professor
-+🧑‍🏭	factory_worker	
++🧑‍🏭	factory_worker		new
 +👩‍🏭	woman_factory_worker	assembly industrial
 +👨‍🏭	man_factory_worker	assembly industrial
-+🧑‍💻	technologist	
++🧑‍💻	technologist		new
 +👩‍💻	woman_technologist	coder developer inventor software
 +👨‍💻	man_technologist	coder developer inventor software
-+🧑‍💼	office_worker	
++🧑‍💼	office_worker		new
 +👩‍💼	woman_office_worker	architect business manager white collar
 +👨‍💼	man_office_worker	architect business manager white collar
-+🧑‍🔧	mechanic	
++🧑‍🔧	mechanic		new
 +👩‍🔧	woman_mechanic	electrician plumber tradesperson
 +👨‍🔧	man_mechanic	electrician plumber tradesperson
-+🧑‍🔬	scientist	
++🧑‍🔬	scientist		new
 +👩‍🔬	woman_scientist	biologist chemist engineer mathematician physicist
 +👨‍🔬	man_scientist	biologist chemist engineer mathematician physicist
-+🧑‍🎨	artist	
++🧑‍🎨	artist		new
 +👩‍🎨	woman_artist	palette
 +👨‍🎨	man_artist	palette
-+🧑‍🚒	firefighter	
++🧑‍🚒	firefighter		new
 +👩‍🚒	woman_firefighter	firetruck
 +👨‍🚒	man_firefighter	firetruck
-+🧑‍✈️	pilot	
++🧑‍✈️	pilot		new
 +👩‍✈️	woman_pilot	plane
 +👨‍✈️	man_pilot	plane
-+🧑‍🚀	astronaut	
++🧑‍🚀	astronaut		new
 +👩‍🚀	woman_astronaut	rocket
 +👨‍🚀	man_astronaut	rocket
-+🧑‍⚖️	judge	
++🧑‍⚖️	judge		new
 +👩‍⚖️	woman_judge	scales
 +👨‍⚖️	man_judge	justice scales
 +👰	person_with_veil	wedding
@@ -374,16 +375,16 @@
 👯‍♀️	women_with_bunny_ears_partying	ear dancer
 👯‍♂️	men_with_bunny_ears_partying	ear dancer
 +🕴️	levitate man_in_business_suit_levitating	
-+🧑‍🦽	person_in_manual_wheelchair	
++🧑‍🦽	person_in_manual_wheelchair		new
 +👩‍🦽	woman_in_manual_wheelchair	
 +👨‍🦽	man_in_manual_wheelchair	
-+🧑‍🦼	person_in_motorized_wheelchair	
++🧑‍🦼	person_in_motorized_wheelchair		new
 +👩‍🦼	woman_in_motorized_wheelchair	
 +👨‍🦼	man_in_motorized_wheelchair	
 +🚶	person_walking walking	hike walk
 +🚶‍♀️	woman_walking	hike walk
 +🚶‍♂️	man_walking	hike walk
-+🧑‍🦯	person_with_probing_cane	
++🧑‍🦯	person_with_probing_cane		new
 +👩‍🦯	woman_with_probing_cane	
 +👨‍🦯	man_with_probing_cane	
 +🧎	person_kneeling	
@@ -484,6 +485,7 @@
 🦰	red_haired red_hair	
 🦳	white_haired white_hair	
 🦲	bald	
+#nature
 🐶	dog dog_face	pet
 🐱	cat cat_face	pet
 🐭	mouse mouse_face	
@@ -688,6 +690,7 @@
 ☂️	umbrella2	umbrella clothing rain
 🌊	ocean water_wave	
 🌫️	fog	cloud
+#food
 🍏	green_apple	fruit
 🍎	apple red_apple	fruit
 🍐	pear	fruit
@@ -814,6 +817,7 @@
 🥡	takeout_box	oyster pail
 🥢	chopsticks	
 🧂	salt	
+#activity
 ⚽	soccer soccer_ball	football
 🏀	basketball	ball hoop
 🏈	football	american ball
@@ -932,6 +936,7 @@
 🎮	video_game	controller
 🎰	slot_machine	game
 🧩	jigsaw puzzle_piece	
+#travel
 🚗	red_car automobile	
 🚕	taxi	vehicle
 🚙	blue_car	sport utility vehicle recreational
@@ -1063,6 +1068,7 @@
 🌌	milky_way	space
 🌉	bridge_at_night	
 🌁	foggy	fog
+#objects
 ⌚	watch	clock
 📱	mobile_phone	cell telephone
 📲	calling	mobile phone with arrow call cell receive telephone
@@ -1285,6 +1291,7 @@
 🔐	closed_lock_with_key	locked secure
 🔒	lock locked	closed
 🔓	unlock unlocked	lock open
+#symbols
 ❤️	heart red_heart	
 🧡	orange_heart	
 💛	yellow_heart	
@@ -1594,6 +1601,7 @@
 ♂️	male_sign	man
 ⚧	transgender_symbol		new
 ⚕️	medical_symbol	aesculapius medicine staff
+#flags
 🏳️	flag_white waving_white_flag white_flag	
 🏴	flag_black waving_black_flag black_flag	
 🏁	checkered_flag	chequered racing

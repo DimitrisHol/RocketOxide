@@ -89,7 +89,7 @@ fn frame_at(delays: &[Duration], after: Duration) -> (usize, Duration) {
 /// A stored picture, moving while the window is in front. The toolkit's own moving pictures draw the window again
 /// at the screen's rate. This one only when its next frame is due, and only while it is in view.
 /// With `cover` the box is filled, and what is too much cut off.
-fn moving(resource: Resource, pictures: Entity<Kept>, animate: bool, cover: bool) -> Canvas<()> {
+pub(crate) fn moving(resource: Resource, pictures: Entity<Kept>, animate: bool, cover: bool) -> Canvas<()> {
     canvas(|_, _, _| (), move |bounds, _, window, cx| {
         let Some(Ok(image)) = pictures.update(cx, |kept, cx| kept.load(&resource, window, cx)) else { return };
         let delays: Vec<Duration> = (0..image.frame_count()).map(|i| Duration::from(image.delay(i)).max(Duration::from_millis(20))).collect();

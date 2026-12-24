@@ -782,6 +782,21 @@ const undo = async () => {
     // Over the window: the settings.
     await w.do('key ctrl-,', 'wait 400'); const page = () => w.do('find id:settings-page').then(r => r.elements[0].bounds);
     const at = await page(), mx = Math.round(at.x + at.width / 2), my = Math.round(at.y + at.height / 3); await shot('autoscroll-settings-before'); await w.do(`click ${mx} ${my} middle`, `move ${mx} ${my + 200}`, 'wait 800'); await shot('autoscroll-settings'); check('middle: it scrolls what is over the window too', !fs.readFileSync(path.join(shots, 'autoscroll-settings.png')).equals(fs.readFileSync(path.join(shots, 'autoscroll-settings-before.png')))); await w.do('key escape', 'wait 200'); check('middle: Esc leaves the settings open', await w.has('id:settings-page') && !(await mark())); await w.do('key escape', 'wait 200');
+    // Zooming in on a picture.
+    const pics = `undo-pics-${stamp}`, room = (await call(casey, 'channels.create', { name: pics, members: [env.TESTER_USERNAME] })).channel._id; rids.push(room);
+    await upload(casey, room, 'wide.png', 'image/png', png(2400, 1600), 'A large picture');
+    await until(() => listed(pics), 15_000); await w.do('click id:chat-' + pics); await w.until('id:picture-0'); await sleep(1500); await shot('zoom-chat'); await until(async () => (await w.do('find id:picture-0')).elements?.[0]?.visible); await sleep(500); await w.do('click id:picture-0', 'wait 200'); const percent = async () => (await w.do('find id:picture-zoom')).elements?.[0]?.label;
+    await sleep(1500); check('zoom: it opens at its normal size, which is not said', await w.has('id:picture-large') && await percent() === undefined); await shot('zoom-normal');
+    await w.do('scroll 850 500 0 180', 'wait 300'); const larger = await percent(); check('zoom: the wheel makes it larger', parseInt(larger) > 150, larger); await shot('zoom-in');
+    await w.do('drag 500 400 700 500', 'wait 300'); check('zoom: dragging moves it and does not close it', await w.has('id:picture-large') && await percent() === larger); await shot('zoom-dragged');
+    await w.do('drag 300 200 1090 750', 'drag 100 100 1090 750', 'wait 300'); await shot('zoom-held');
+    await w.do('scroll 700 400 0 5000', 'wait 200'); check('zoom: 8 times is the most', await percent() === '800%', await percent());
+    await w.do('scroll 700 400 0 -5000', 'wait 200'); check('zoom: and the normal size the least', await percent() === undefined); await shot('zoom-back');
+    await w.do('scroll 700 400 0 200', 'wait 100', 'click 700 400', 'wait 200'); check('zoom: a click closes it', !(await w.has('id:picture-large')));
+    await w.do('click id:picture-0', 'wait 300'); check('zoom: the next time it is at its normal size', await w.has('id:picture-large') && await percent() === undefined); await w.do('scroll 700 400 0 200', 'key escape', 'wait 200'); check('zoom: Esc closes it', !(await w.has('id:picture-large')));
+    const moving = 'id:picture-0 within=' + (await upload(casey, room, 'blink.gif', 'image/gif', gif(240, 160, 2), 'A moving one'))._id; await until(async () => (await w.do('find ' + moving)).elements?.[0]?.visible, 15_000); await w.do('wait 800', 'click ' + moving, 'wait 300'); fs.writeFileSync(front, ''); await sleep(2000);
+    const frames = new Set(); for (let i = 0; i < 6; i++) { await shot('zoom-gif'); frames.add(fs.readFileSync(path.join(shots, 'zoom-gif.png')).toString('base64')); await sleep(130); } check('zoom: a moving GIF still moves', frames.size > 1, frames.size);
+    await w.do('scroll 700 400 0 250', 'wait 200'); await shot('zoom-gif-in'); await w.do('key escape', 'wait 200'); fs.rmSync(front);
     check('undo: server never said "too many"', !p.log.some(e => e.status === 429));
   } catch (e) { check('undo: ran to the end', false, e.message + ' ' + w.errors().slice(-400)); await shot('failure-undo').catch(() => {}); }
   await w.close(); p.close(); for (const roomId of rids) await call(casey, 'channels.delete', { roomId }).catch(() => {});

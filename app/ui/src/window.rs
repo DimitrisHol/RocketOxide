@@ -9,6 +9,7 @@ use crate::format::{short, snippet};
 use crate::icons::icon;
 use crate::looks;
 use crate::popups::{self, PopUp, Show};
+use crate::previews;
 use crate::rows::{self, Act, OnAct, Place, Row};
 use crate::settings::Settings;
 use crate::taskbar;
@@ -65,6 +66,7 @@ mod sending;
 mod thread;
 mod typing;
 mod undo;
+mod viewer;
 mod within;
 mod writing;
 
@@ -248,6 +250,7 @@ pub struct ChatWindow {
     counting: bool,
     /// A picture shown large, over everything else.
     viewing: Option<File>,
+    viewer: Entity<viewer::Viewer>,
     autoscroll: Entity<autoscroll::Autoscroll>,
 
     search: Entity<InputState>,
@@ -353,7 +356,7 @@ impl ChatWindow {
             picker: None, forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, undo: None, returning: None, read_only, trial,
-            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), autoscroll: cx.new(|cx| autoscroll::Autoscroll::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), viewer: { let this = cx.weak_entity(); cx.new(|_| viewer::Viewer::new(this)) }, autoscroll: cx.new(|cx| autoscroll::Autoscroll::new(window, cx)), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -813,6 +816,7 @@ impl ChatWindow {
             Act::React { id, emoji, on } => self.engine.send(Command::React { id: id.into(), emoji, on }),
             Act::View(file) => {
                 self.viewing = Some(file);
+                self.viewer.update(cx, |v, _| v.reset());
                 self.focus.focus(window, cx);
                 cx.notify();
             }
@@ -1077,26 +1081,6 @@ impl ChatWindow {
         Tools { act, me: self.session.clone().unwrap_or_default(), words: self.words.clone(), uid: self.me.clone().into(), stars, files: self.files.clone(), pictures: self.pictures.clone(), place, chat: chat.into(), forwards: !self.read_only, previews: options::previews(cx), own: self.own.clone(), animate: self.active }
     }
 
-    fn draw_picture(&self, file: &File, cx: &mut Context<Self>) -> impl IntoElement {
-        let light = hsla(0., 0., 1., 0.85);
-        let mut files = self.files.borrow_mut();
-        let (large, note) = match files.look(&file.path) {
-            Look::Here(p) => (Some(p), None),
-            Look::Coming => (None, Some("Loading…".into())),
-            Look::Failed(why) => (None, Some(why)),
-        };
-        // The small one stands in for it until then.
-        let shown = large.or_else(|| match file.picture.as_ref().map(|p| files.look(&p.path)) { Some(Look::Here(p)) => Some(p), _ => None });
-        let (saved, close) = (file.clone(), cx.listener(|this, _: &ClickEvent, _, cx| { this.viewing = None; cx.notify(); }));
-        v_flex().id("picture-large").test_support().absolute().inset_0().occlude().bg(hsla(0., 0., 0., 0.88)).text_color(light).on_click(close)
-            .child(h_flex().flex_none().h(unit(44.)).px_5().gap_3().child(div().font_semibold().truncate().child(file.name.clone()))
-                .children(note.map(|n: SharedString| div().text_xs().child(n))).child(div().flex_1())
-                .child(Button::new("save-picture").small().label("Save to Downloads").on_click(cx.listener(move |this, _, window, cx| { cx.stop_propagation(); this.act(Act::Download(saved.clone()), window, cx) })))
-                .child(div().text_xs().child("Esc closes")))
-            .child(div().flex_1().min_h_0().p_4().flex().items_center().justify_center()
-                .children(shown.map(|p| img(ImageSource::Resource(p)).image_cache(&self.pictures).object_fit(ObjectFit::ScaleDown).size_full())))
-    }
-
     fn draw_login(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
         let field = |name: &'static str, state: &Entity<InputState>| v_flex().gap_1().child(div().text_sm().child(name)).child(Input::new(state).id(name).aria_label(name));
@@ -1158,7 +1142,7 @@ impl ChatWindow {
                 .children(self.draw_connection(cx).filter(|_| !self.list_shown()).map(|d| div().id("connection").flex_none().pt_2().child(d).test_support()))
                 .child(h_flex().flex_1().w_full().min_h_0().items_start().children((0..self.panes.len()).filter(|i| self.on_screen(*i))
                     .map(|i| div().flex_1().h_full().min_w_0().child(self.draw_pane(i, window, cx))).collect::<Vec<_>>())))
-            .children(self.viewing.as_ref().map(|f| self.draw_picture(f, cx)))
+            .children(self.viewing.is_some().then(|| self.viewer.clone()))
             .children(self.picker.as_ref().map(|p| self.draw_picker(p, cx)))
             .children(self.forwarding.as_ref().map(|f| self.draw_forward(f, cx)))
             .children(self.page.as_ref().map(|p| self.draw_settings(p, cx)))

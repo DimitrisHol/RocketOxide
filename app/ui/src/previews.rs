@@ -9,7 +9,7 @@ use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex, tooltip::Too
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rocketoxide_core::markup::Target;
-use rocketoxide_core::model::{Link, previews};
+use rocketoxide_core::model::{Link, elsewhere, previews};
 use rocketoxide_core::web;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -27,10 +27,17 @@ pub fn draw(links: &[Link], tools: &Tools, cx: &App) -> Vec<AnyElement> {
         match image {
             // One that can't be had leaves the card, which needs no picture.
             Some(Look::Failed(_)) | None => card(i, link, None, tools, cx),
-            Some(look) if link.picture => picture(i, link, look, tools, cx),
+            Some(look) if link.picture => picture(("preview-picture", i), link, look, tools, cx),
             Some(look) => card(i, link, Some(look), tools, cx),
         }
     }).collect()
+}
+
+/// The picture of something a bot attached, from elsewhere. Nothing when it can't be had: its link is all there is then.
+pub fn attached(i: usize, link: &Link, tools: &Tools, cx: &App) -> Option<AnyElement> {
+    let id = avatars::vault(cx).filter(|_| elsewhere(&link.image, &tools.own)).and_then(|v| web::id(&v, &link.image))?;
+    let look = tools.files.borrow_mut().kept(id, &link.image);
+    (!matches!(look, Look::Failed(_))).then(|| picture(("card-picture", i), link, look, tools, cx))
 }
 
 /// A click opens the link, and what it is can be seen before.
@@ -50,7 +57,7 @@ fn fit(width: u32, height: u32) -> Option<(f32, f32)> {
     })
 }
 
-fn picture(i: usize, link: &Link, look: Look, tools: &Tools, cx: &App) -> AnyElement {
+fn picture(id: (&'static str, usize), link: &Link, look: Look, tools: &Tools, cx: &App) -> AnyElement {
     let t = cx.theme();
     let known = fit(link.width, link.height);
     let resource = match look { Look::Here(r) => Some(r), _ => None };
@@ -66,7 +73,7 @@ fn picture(i: usize, link: &Link, look: Look, tools: &Tools, cx: &App) -> AnyEle
     };
     // In a narrower chat it shrinks and keeps its shape, which only works inside a row.
     h_flex().w_full().items_start().when(known.is_none(), |d| d.h(px(tall)))
-        .child(opens(div().id(("preview-picture", i)), link, tools).relative().flex_basis(px(w)).flex_shrink_1().min_w_0().aspect_ratio(w / h).child(shown).test_support())
+        .child(opens(div().id(id), link, tools).relative().flex_basis(px(w)).flex_shrink_1().min_w_0().aspect_ratio(w / h).child(shown).test_support())
         .into_any_element()
 }
 
@@ -89,7 +96,7 @@ fn frame_at(delays: &[Duration], after: Duration) -> (usize, Duration) {
 /// A stored picture, moving while the window is in front. The toolkit's own moving pictures draw the window again
 /// at the screen's rate. This one only when its next frame is due, and only while it is in view.
 /// With `cover` the box is filled, and what is too much cut off.
-fn moving(resource: Resource, pictures: Entity<Kept>, animate: bool, cover: bool) -> Canvas<()> {
+pub fn moving(resource: Resource, pictures: Entity<Kept>, animate: bool, cover: bool) -> Canvas<()> {
     canvas(|_, _, _| (), move |bounds, _, window, cx| {
         let Some(Ok(image)) = pictures.update(cx, |kept, cx| kept.load(&resource, window, cx)) else { return };
         let delays: Vec<Duration> = (0..image.frame_count()).map(|i| Duration::from(image.delay(i)).max(Duration::from_millis(20))).collect();

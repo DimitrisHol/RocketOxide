@@ -69,6 +69,18 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 **To do next:**
 
 - [ ] **Hide the current chat with Ctrl+H, with an Undo button.** The button is a rectangle that shows for 10 seconds. A colour fills it from left to right as the time passes, and when it reaches the right edge the button disappears. Undo brings the chat back and opens it again where it was. "Hide" in the right-click menu and in the list of actions gets the same button. Hiding another chat meanwhile starts the 10 seconds again, for that chat. Ctrl+H is free, and the app can already hide a chat and bring one back, so the button and its timer are the new part.
+- [ ] **"Hide" first** in the right-click menu of a chat.
+- [ ] **Icons** for themes, shortcuts and logging out.
+- [ ] **Scrolling with the middle mouse button,** as in a browser: press it, move the mouse away from there, and the list or chat scrolls that way.
+- [ ] **An emoji selector** at the message box, with a search.
+- [ ] **The settings page:** its parts on the left with icons, and larger, with a scroll bar that shows when there is more.
+- [ ] **Several designs for pop-ups:** the first time, the page says over the designs that several can be picked and take turns, and asks for two.
+- [ ] **Text size as a number** in the settings, beside Ctrl and + or -.
+- [ ] **Switches that are off** can be seen in every theme. In Kanagawa they can't.
+- [ ] **GIFs from Giphy** show in the chat. Now there is only a link.
+- [ ] **`/giphy`** sends one.
+- [ ] **Searching a chat's whole history:** a download in the background of what is not on this PC yet, started from the search in the chat.
+- [ ] **Releases on GitHub,** so that other people can download the app.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.
 

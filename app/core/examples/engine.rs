@@ -1,5 +1,5 @@
 //! The engine without a window, for tests: commands come in on stdin, events go out as JSON lines.
-use rocketoxide_core::{avatars::Avatar, engine::{self, Command, Config, Event, Shown, Trial}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, store::Store};
+use rocketoxide_core::{avatars::Avatar, engine::{self, Command, Config, Event, Shown, Trial}, files::{Attachment, Progress as File, Sending, Source, Wanted, file_id}, model::Gif, store::Store};
 use serde_json::{Value, json};
 use std::io::BufRead;
 use std::time::{Duration, Instant};
@@ -61,6 +61,9 @@ fn main() {
                     Sending::Done => json!({"e": "uploaded", "key": key, "rid": rid}),
                     Sending::Failed(why) => json!({"e": "upload-failed", "key": key, "rid": rid, "why": why}),
                 },
+                Event::Giphy(has) => json!({"e": "giphy", "has": has}),
+                Event::Gifs { words, result, .. } => json!({"e": "gifs", "words": words, "n": result.as_ref().ok().map(Vec::len), "error": result.err()}),
+                Event::GifSent { words, result, .. } => json!({"e": "gif-sent", "words": words, "error": result.err()}),
             });
         }
     });
@@ -130,6 +133,14 @@ fn main() {
             "react" => {
                 let part: Vec<&str> = rest.split(' ').collect();
                 engine.send(Command::React { id: part[0].into(), emoji: part[1].into(), on: part[2] == "on" });
+            }
+            "giphy" => engine.send(Command::Giphy),
+            // gifs <chat> <words>, and send-gif the same with a made-up choice.
+            "gifs" | "send-gif" => {
+                let (name, words) = rest.split_once(' ').unwrap();
+                let (rid, words) = (store.rooms().unwrap().into_iter().find(|r| r.name == name).unwrap().rid, words.to_owned());
+                let gif = Gif { id: "1".into(), url: "https://example.com/1.gif".into() };
+                engine.send(if word == "gifs" { Command::FindGifs { rid, words } } else { Command::SendGif { rid, thread: None, words, gif } });
             }
             "find-people" => engine.send(Command::FindPeople(rest.into())),
             "people" => say(json!({"e": "known", "list": store.people(rest, 8).unwrap().iter().map(|p| &p.username).collect::<Vec<_>>()})),

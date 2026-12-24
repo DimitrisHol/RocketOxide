@@ -1,8 +1,8 @@
 // Runs the engine against the LOCAL test server, once normally and once per kind of trouble, all at the same time.
-// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly trial cold again files threads uploads avatars whole catchup]
+// Usage: node engine-test.js <path to the engine example> [normal error limit hang down writing readonly trial cold again files threads uploads avatars whole catchup giphy]
 const fs = require('fs'), os = require('os'), path = require('path'), { spawn, execFileSync } = require('child_process'), proxy = require('./fault-proxy.js'), samples = require('./samples.js');
 const env = Object.fromEntries(fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split(/\r?\n/).filter(l => /^[A-Z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
-env.TESTER_USERNAME = env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
+env.TESTER_USERNAME = process.env.TESTER ?? env.ENGINE_USERNAME ?? env.TESTER_USERNAME; // see add-tester.js
 const exe = process.argv[2], peek = require('./peek.js')(exe), sleep = ms => new Promise(r => setTimeout(r, ms)), results = [];
 // The checks look at the server often, so each look comes from a made-up address. Only the app itself must stay within the limit.
 const elsewhere = () => ({ 'x-real-ip': `10.${[0, 0, 0].map(() => Math.random() * 250 | 0).join('.')}` });
@@ -411,10 +411,25 @@ const avatars = async (bot, admin) => {
     fs.rmSync(data, { recursive: true, force: true });
   }
 };
+// /giphy on a server without it, as the test server is, and in read-only mode.
+const giphy = async bot => {
+  const room = await quiet(bot, 'giphy'), stamp = Date.now();
+  try {
+    let s = await start('giphy', 3277); const commands = () => s.p.log.filter(e => e.path.startsWith('commands.')).map(e => e.path);
+    s.send('login'); await s.wait('online'); await until(async () => (await s.ask('last ' + room.name, 'last')).n > 0);
+    s.send('giphy'); const has = await s.wait('giphy'); s.send('giphy'); await sleep(1500);
+    s.check('the server is asked for its commands once, and has no /giphy', has?.has === false && commands().join() === 'commands.list', commands().join());
+    s.send(`gifs ${room.name} zebra${stamp}`); const found = await s.wait('gifs'); s.check('a search says that in plain words', found?.error === 'This server has no /giphy.' && found.n === null, found?.error);
+    s.send(`send-gif ${room.name} zebra${stamp}`); const sent = await s.wait('gif-sent'); s.check('and so does sending', sent?.error === 'This server has no /giphy.', sent?.error);
+    s.check('the words are not in the request log', !fs.readFileSync(path.join(s.data, 'requests.log'), 'utf8').includes('zebra')); await s.end();
+    s = await start('giphy', 3277, { RO_READ_ONLY: '1' }); s.send('login'); await s.wait('online'); s.send('giphy'); s.send(`gifs ${room.name} zebra`); s.send(`send-gif ${room.name} zebra`); await sleep(2000);
+    s.check('read-only asks nothing of this', commands().length === 0, commands().join()); await s.end();
+  } finally { await room.end(); }
+};
 (async () => {
   const bot = await login('alex.ashford', env.BOT_PASS), admin = await login(env.ADMIN_USERNAME, env.ADMIN_PASS), t = Date.now();
   const me = await login(env.TESTER_USERNAME, env.TESTER_PASS), only = process.argv.slice(3);
-  const all = { normal: () => normal(bot, admin), again: () => again(bot), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), trial: () => trial(bot, me), cold, files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin), whole: () => whole(bot), catchup: () => catchup(bot) };
+  const all = { normal: () => normal(bot, admin), again: () => again(bot), error: () => trouble('error', 3212), limit: limited, hang: () => trouble('hang', 3215), down: () => outage(bot), writing: () => writing(bot, me), readonly: () => readonly(bot, me), trial: () => trial(bot, me), cold, files: () => files(bot, admin), threads: () => threads(bot, me, admin), uploads: () => uploads(bot, admin), avatars: () => avatars(bot, admin), whole: () => whole(bot), catchup: () => catchup(bot), giphy: () => giphy(bot) };
   await Promise.all(Object.entries(all).filter(([n]) => !only.length || only.includes(n)).map(([n, f]) => f().catch(e => check(n, 'ran to the end', false, e.message))));
   for (const r of results.sort((a, b) => a.who.localeCompare(b.who))) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.who.padEnd(7)} ${r.what}${r.detail !== '' ? `  (${r.detail})` : ''}`);
   const bad = results.filter(r => !r.ok).length; console.log(`\n${results.length - bad} passed, ${bad} failed in ${Math.round((Date.now() - t) / 1000)} s`); process.exit(bad ? 1 : 0);

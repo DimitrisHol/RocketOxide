@@ -66,6 +66,7 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 32. **Forwarding** a message to other chats, with a comment. As in the official client, everyone there sees its text and the thumbnails of its pictures, also people who can't open the chat it came from.
 33. **Downloading a file again:** once it is on the PC, the file can be opened, shown in its folder, or downloaded once more.
 34. **An emoji selector** with the smiley beside the message box, or Ctrl+E: a search, eight groups, and the ones you use most. Reactions use the same one.
+35. **GIFs from Giphy.** Pictures that apps and bots attach from elsewhere show like the previews of links, with the same switch. `/giphy` and some words show a row of GIFs above the message box, where the arrow keys pick and Enter sends. The server is asked only at Enter, at most 5 times a minute.
 
 **To do next:**
 
@@ -74,8 +75,6 @@ Version 1 only reads. The app can still be started that way, with `--read-only` 
 - [ ] **Icons** for themes, shortcuts and logging out.
 - [ ] **Scrolling with the middle mouse button,** as in a browser: press it, move the mouse away from there, and the list or chat scrolls that way.
 - [ ] **An open picture** gets bigger and smaller with the mouse wheel, towards the mouse, and can be moved around while it is larger than the window.
-- [ ] **GIFs from Giphy** show in the chat. Now there is only a link.
-- [ ] **`/giphy`** sends one.
 - [ ] **Releases on GitHub,** so that other people can download the app.
 
 **After that:** a shortcut to change your own status, such as a small list with Online, Away, Busy and Offline where the arrow keys or 1 to 4 pick and Enter applies, commands such as `/invite`, SSO, a "search on server" button, choosing chats to download completely, the overnight window.

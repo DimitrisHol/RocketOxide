@@ -104,6 +104,9 @@ impl ChatWindow {
         let Some(t) = self.here().thread.as_ref().filter(|_| !self.read_only) else { return };
         let (rid, id, composer, scroller) = (t.rid.clone(), t.id.clone(), t.composer.clone(), t.scroller.clone());
         let body = composer.read(cx).value().to_string();
+        if self.enter_gifs(Place::Thread, &body, cx) {
+            return;
+        }
         let body = arts::drawn(&body).unwrap_or(body);
         let files = self.has_files(&id);
         if body.trim().is_empty() && !files || self.refuse_command(&body, cx) {

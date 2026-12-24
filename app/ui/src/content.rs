@@ -220,10 +220,16 @@ fn forwarded(i: usize, c: &Card, text: &[Block], user: &SharedString, name: &Sha
         .child(div().min_w_0().truncate().font_semibold().child(name.clone()))
         .children(chat.map(|chat| div().min_w_0().truncate().text_color(t.muted_foreground).child(chat)))
         .test_support().on_click(move |_, window, cx| act(Act::Jump(id.clone()), window, cx));
+    // Without its picture, a message that was nothing else still says where it is.
+    let picture = pictured(c, n, tools, cx).or_else(|| {
+        let url = c.pictured().filter(|_| text.is_empty())?.image;
+        Some(rich(&linked(&url, &url), n, tools, cx))
+    });
     v_flex().id(("forwarded", i)).test_support().pl_3().py_0p5().gap_1().border_l_2().border_color(t.border)
         .child(header)
         .when(!text.is_empty(), |d| d.child(v_flex().gap_1().children(blocks(text, n, tools, cx))))
         .children(c.files.iter().enumerate().map(|(i, f)| attached(i, f, tools, cx)))
+        .children(picture)
         .into_any_element()
 }
 
@@ -255,19 +261,32 @@ pub fn quotes(c: &Content, tools: &Tools, cx: &App) -> Vec<AnyElement> {
     }).collect()
 }
 
+/// Text that is a link to this address.
+fn linked(text: &str, url: &str) -> Rich {
+    Rich { text: text.to_owned(), spans: vec![Span { range: 0..text.len(), style: Style { target: Some(Target::Link(url.to_owned())), ..Default::default() } }] }
+}
+
 /// What a bot attached.
 fn card(c: &Card, text: &[Block], n: &mut usize, tools: &Tools, cx: &App) -> AnyElement {
+    let picture = pictured(c, n, tools, cx);
     let t = cx.theme();
-    let link = |text: &str| Rich { text: text.to_owned(), spans: vec![Span { range: 0..text.len(), style: Style { target: Some(Target::Link(c.link.clone())), ..Default::default() } }] };
     *n += 1;
     v_flex().id(("card", *n)).test_support().pl_3().py_0p5().gap_0p5().border_l_2().border_color(t.border)
         .when(!c.author.is_empty(), |d| d.child(div().text_xs().font_semibold().text_color(t.muted_foreground).child(SharedString::from(c.author.clone()))))
-        .when(!c.title.is_empty() || !c.link.is_empty(), |d| {
+        // A link alone says less than the picture it leads to.
+        .when(!c.title.is_empty() || !c.link.is_empty() && picture.is_none(), |d| {
             let title = if c.title.is_empty() { &c.link } else { &c.title };
-            d.child(div().font_semibold().child(if c.link.is_empty() { SharedString::from(title.clone()).into_any_element() } else { rich(&link(title), n, tools, cx) }))
+            d.child(div().font_semibold().child(if c.link.is_empty() { SharedString::from(title.clone()).into_any_element() } else { rich(&linked(title, &c.link), n, tools, cx) }))
         })
         .when(!text.is_empty(), |d| d.child(v_flex().gap_1().children(blocks(text, n, tools, cx))))
+        .children(picture)
         .into_any_element()
+}
+
+/// Its picture from elsewhere, where previews are switched on.
+fn pictured(c: &Card, n: &mut usize, tools: &Tools, cx: &App) -> Option<AnyElement> {
+    let link = c.pictured().filter(|_| tools.previews)?;
+    previews::attached(next(n).1, &link, tools, cx)
 }
 
 /// A message in a single line, for places with little room.

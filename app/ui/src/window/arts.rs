@@ -21,6 +21,9 @@ pub(super) const ARTS: [Art; 5] = [
     art("lennyface", "( ͡° ͜ʖ ͡°)"),
 ];
 
+/// Offered among them where the server has it. What it does is in `gifs.rs`.
+const GIPHY: Art = art("giphy", "search for a GIF");
+
 /// The text to send, if it begins with one of them.
 pub(super) fn drawn(text: &str) -> Option<String> {
     let (command, rest) = text.strip_prefix('/').map(|t| t.split_once(char::is_whitespace).unwrap_or((t, "")))?;
@@ -30,9 +33,10 @@ pub(super) fn drawn(text: &str) -> Option<String> {
 }
 
 /// The ones a command could become, while it is being typed. None once it is complete, so that Enter sends it.
-pub(super) fn suggested(text: &str, cursor: usize) -> Vec<&'static Art> {
+pub(super) fn suggested(text: &str, cursor: usize, giphy: bool) -> Vec<&'static Art> {
     let Some(typed) = text.strip_prefix('/').filter(|t| cursor == text.len() && !t.contains(char::is_whitespace)) else { return vec![] };
-    if ARTS.iter().any(|a| a.command == typed) { vec![] } else { ARTS.iter().filter(|a| a.command.starts_with(typed)).collect() }
+    let all = || ARTS.iter().chain(giphy.then_some(&GIPHY));
+    if all().any(|a| a.command == typed) { vec![] } else { all().filter(|a| a.command.starts_with(typed)).collect() }
 }
 
 #[cfg(test)]
@@ -60,10 +64,12 @@ mod tests {
 
     #[test]
     fn typing_offers_them_until_one_is_complete() {
-        let offered = |t: &str| suggested(t, t.len()).iter().map(|a| a.command).collect::<Vec<_>>();
+        let offered = |t: &str| suggested(t, t.len(), false).iter().map(|a| a.command).collect::<Vec<_>>();
         assert_eq!(offered("/").len(), ARTS.len());
         assert_eq!(offered("/s"), ["shrug"]);
         assert!(["/shrug", "/shrug ", "/x", "", "a/s", "a /s"].iter().all(|t| offered(t).is_empty()));
-        assert!(suggested("/shr", 2).is_empty());
+        assert!(suggested("/shr", 2, false).is_empty());
+        assert_eq!(suggested("/g", 2, true).iter().map(|a| a.command).collect::<Vec<_>>(), ["gimme", "giphy"]);
+        assert!(suggested("/giphy", 6, true).is_empty() && suggested("/gip", 4, false).is_empty());
     }
 }

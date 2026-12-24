@@ -212,6 +212,10 @@ impl ChatWindow {
         let before = self.panes[i].names.take();
         let Some(input) = self.text_box(i, place) else { return };
         let (text, cursor) = (input.read(cx).value(), input.read(cx).cursor());
+        self.gifs_outdated(i, place, &text);
+        if text.starts_with('/') && !self.read_only && self.giphy.is_none() {
+            self.engine.send(Command::Giphy); // the engine asks the server once
+        }
         if let Some(range) = name_at(&text, cursor) {
             let typed = text[range.start + 1..range.end].to_owned();
             self.panes[i].names = Some(Names { place, range, found: self.known_names(&typed), typed: typed.clone(), chosen: 0 }).filter(|n| !n.found.is_empty() || typed.len() > 1);
@@ -221,11 +225,20 @@ impl ChatWindow {
             let found: Vec<_> = emoji::search(&typed).into_iter().filter(|e| !e.new).take(EMOJI_SHOWN).map(Name::Emoji).collect();
             self.panes[i].names = (!found.is_empty()).then_some(Names { place, range, typed, found, chosen: 0 });
         } else {
-            let found: Vec<_> = arts::suggested(&text, cursor).into_iter().map(Name::Art).collect();
+            let found: Vec<_> = arts::suggested(&text, cursor, self.giphy == Some(true) && !self.read_only).into_iter().map(Name::Art).collect();
             self.panes[i].names = (!found.is_empty()).then(|| Names { place, range: 0..cursor, typed: text.to_string(), found, chosen: 0 });
         }
         if before.is_some() || self.panes[i].names.is_some() {
             cx.notify();
+        }
+    }
+
+    /// The server has said whether it has a /giphy, which may belong in the list that is open.
+    pub(super) fn giphy_known(&mut self, has: bool, cx: &mut Context<Self>) {
+        self.giphy = Some(has);
+        let place = self.here().names.as_ref().filter(|n| matches!(n.found.first(), Some(Name::Art(_)))).map(|n| n.place);
+        if let Some(place) = place {
+            self.look_for_name(self.at, place, cx);
         }
     }
 
@@ -317,7 +330,9 @@ impl ChatWindow {
                     this.go_to_pane(i, window, cx);
                     this.write_emoji(text.clone(), window, cx);
                 }))));
-        div().id(name).relative().flex_none().px_5().pt_1().pb_1().key_context("Compose")
+        let keys = if self.chooses_gifs(i, place, cx) { "Compose Gifs" } else { "Compose" };
+        let gifs = self.draw_gifs(i, place, cx);
+        self.gif_keys(div().id(name), i, cx).relative().flex_none().px_5().pt_1().pb_1().key_context(keys)
             .on_action(cx.listener(move |this, _: &Up, window, cx| if !this.step_name(-1, cx) { this.up_or_down(place, -1, window, cx) }))
             .on_action(cx.listener(move |this, _: &Down, window, cx| if !this.step_name(1, cx) { this.up_or_down(place, 1, window, cx) }))
             .on_action(cx.listener(|this, _: &Take, window, cx| match this.here().names.as_ref().filter(|n| !n.found.is_empty()).map(|n| n.chosen) {
@@ -334,6 +349,7 @@ impl ChatWindow {
                 .child(Button::new("no-edit").ghost().xsmall().icon(IconName::Close).tooltip("Leave it as it was (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| { this.stop_editing(window, cx); })))))
             .children(self.draw_files(i, place, cx))
+            .children(gifs)
             .child(h_flex().items_end().gap_1()
                 .child(line(Button::new("choose-files").ghost().icon(icon("paperclip")).tooltip("Send files. You can also drop them here, or paste a picture.")
                     .on_click(cx.listener(move |this, _, window, cx| this.choose_files(place, window, cx)))))

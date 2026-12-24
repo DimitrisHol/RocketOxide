@@ -96,9 +96,9 @@ A line `trial = https://chat.example.com` there is for a first try on that serve
 
 The colour themes are [Omarchy](https://github.com/omacom/omarchy)'s, under its [MIT licence](app/ui/themes/LICENSE). Some colours are adjusted until they are easy to read. Most icons come with the toolkit, and the others are from [Lucide](https://lucide.dev), under its [licence](app/ui/icons/LICENSE).
 
-`/shrug`, `/tableflip`, `/unflip`, `/gimme` and `/lennyface` work as in the official client, and typing `/` shows them. Other commands are not sent.
+`/shrug`, `/tableflip`, `/unflip`, `/gimme` and `/lennyface` work as in the official client, and typing `/` shows them. `/giphy` and some words offer GIFs to choose from, where the server has the Giphy app. Other commands are not sent.
 
-Move the mouse over a message to react, answer in a thread, quote, forward, edit, delete, or copy it. Links and GIFs have a preview, which the settings can switch off. Right-click a chat in the list to hide it, and for more. Right-click a message to pin it (channels, groups and teams, if the server lets you) or star it (direct chats). The pin or bookmark button at the top of a chat lists them; click one to go to it.
+Move the mouse over a message to react, answer in a thread, quote, forward, edit, delete, or copy it. Links, GIFs and the pictures that apps and bots attach show below the message, which the settings can switch off. Right-click a chat in the list to hide it, and for more. Right-click a message to pin it (channels, groups and teams, if the server lets you) or star it (direct chats). The pin or bookmark button at the top of a chat lists them; click one to go to it.
 
 Channels, groups and teams show their announcement under the top bar and their topic beside the name. Right-click the chat to change them, or someone in the members list to change their roles, if the server lets you.
 

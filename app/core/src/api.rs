@@ -3,7 +3,7 @@
 use crate::alerts::Preferences;
 use crate::avatars::{Avatar, Told};
 use crate::gate::{Call, Gate, Outcome, Pass, Who};
-use crate::model::{Detail, Grants, Message, Person, Rights, Role, RoomInfo, Roster, Rules, Status, Subscription, time, to_iso};
+use crate::model::{Detail, Gif, Grants, Message, Person, Rights, Role, RoomInfo, Roster, Rules, Status, Subscription, time, to_iso};
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, Url, multipart};
 use serde_json::{Map, Value, json};
@@ -468,6 +468,28 @@ impl Api {
     /// The status text stays as it is.
     pub async fn set_status(&self, s: &Session, status: Status) -> Result<(), Error> {
         self.send(&s.server, Some(s), Call::SetStatus, Who::User, &[], Some(json!({ "status": status.name() })), || ()).await.map(|_| ())
+    }
+
+    /// Whether the server has a /giphy.
+    pub async fn has_giphy(&self, s: &Session) -> Result<bool, Error> {
+        let r = self.send(&s.server, Some(s), Call::Commands, Who::User, &[("count", "100".to_owned())], None, || ()).await?;
+        Ok(Gif::offered(&r))
+    }
+
+    /// The GIFs /giphy offers for these words. No words get any.
+    pub async fn gifs(&self, s: &Session, rid: &str, words: &str) -> Result<Vec<Gif>, Error> {
+        let query = [("command", "giphy".to_owned()), ("params", words.to_owned()), ("roomId", rid.to_owned())];
+        let r = self.send(&s.server, Some(s), Call::GifSearch, Who::User, &query, None, || ()).await?;
+        Ok(Gif::parse_list(&r))
+    }
+
+    /// Has the server send one of them, in the chat or in a thread there.
+    pub async fn send_gif(&self, s: &Session, rid: &str, thread: Option<&str>, words: &str, gif: &Gif) -> Result<(), Error> {
+        let mut body = json!({ "command": "giphy", "params": words, "roomId": rid, "previewItem": { "id": gif.id, "type": "image", "value": gif.url } });
+        if let Some(thread) = thread {
+            body["tmid"] = json!(thread);
+        }
+        self.send(&s.server, Some(s), Call::GifSend, Who::User, &[], Some(body), || ()).await.map(|_| ())
     }
 
     /// Up to [`PAGE`] messages, ending at `before` or at the present. Reading does not mark anything as read.

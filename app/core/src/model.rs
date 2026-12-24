@@ -401,14 +401,10 @@ impl Link {
         let gif_site = ["giphy.com", "tenor.com"].iter().any(|s| host == *s || host.ends_with(&format!(".{s}")));
         let side = |keys: &[&str]| first(keys).and_then(|n| n.parse::<u32>().ok()).filter(|_| !file).unwrap_or(0);
         let (mut width, mut height) = (side(&["ogImageWidth", "oembedThumbnailWidth"]), side(&["ogImageHeight", "oembedThumbnailHeight"]));
-        let image = image.map(|i| match smaller(&i) {
-            Some(small) => {
-                if height > SMALL_GIF {
-                    (width, height) = ((u64::from(width) * u64::from(SMALL_GIF) / u64::from(height)) as u32, SMALL_GIF);
-                }
-                small
-            }
-            None => i.into(),
+        let image = image.map(|i| {
+            let small;
+            (small, width, height) = lighter(i, width, height);
+            small
         });
         let picture = image.is_some() && (file || gif_site);
         let mut title = line(&["ogTitle", "twitterTitle", "pageTitle", "oembedTitle", "title"], 200);
@@ -426,9 +422,22 @@ impl Link {
 
 /// The links of a message that get a preview. Those to the server itself, at any of its addresses, get none.
 pub fn previews<'a>(links: &'a [Link], own: &[String]) -> impl Iterator<Item = &'a Link> {
+    links.iter().filter(|l| elsewhere(&l.url, own)).take(PREVIEWS)
+}
+
+/// Whether an address is one of another server than ours.
+pub fn elsewhere(address: &str, own: &[String]) -> bool {
     let server = |address: &str| Url::parse(address).ok().and_then(|u| Some((u.host_str()?.to_owned(), u.port())));
-    let own: Vec<_> = own.iter().filter_map(|a| server(a)).collect();
-    links.iter().filter(move |l| server(&l.url).is_some_and(|s| !own.contains(&s))).take(PREVIEWS)
+    server(address).is_some_and(|s| !own.iter().any(|a| server(a).as_ref() == Some(&s)))
+}
+
+/// The picture to fetch for one at this address, with the size it then has.
+fn lighter(image: Url, width: u32, height: u32) -> (String, u32, u32) {
+    match smaller(&image) {
+        Some(small) if height > SMALL_GIF => (small, (u64::from(width) * u64::from(SMALL_GIF) / u64::from(height)) as u32, SMALL_GIF),
+        Some(small) => (small, width, height),
+        None => (image.into(), width, height),
+    }
 }
 
 /// The smaller GIF of one at Giphy.
@@ -465,6 +474,54 @@ pub struct Card {
     /// What a quoted message had attached.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<File>,
+    /// A picture from elsewhere, such as the GIF of the Giphy app. Its path is a whole address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
+}
+
+impl Card {
+    /// Its picture from elsewhere, to be shown like the preview of a link. An older version stored no address for it,
+    /// which leaves a link that is a picture file itself.
+    pub fn pictured(&self) -> Option<Link> {
+        let (image, width, height) = match &self.picture {
+            Some(p) => (p.path.clone(), p.width, p.height),
+            None => {
+                let url = web_address(&self.link).filter(|u| {
+                    let path = u.path().to_ascii_lowercase();
+                    !path.contains("/file-upload/") && [".gif", ".png", ".jpg", ".jpeg", ".webp"].iter().any(|end| path.ends_with(end))
+                })?;
+                lighter(url, 0, 0)
+            }
+        };
+        let url = if self.link.is_empty() { image.clone() } else { self.link.clone() };
+        Some(Link { url, image, picture: true, width, height, ..Link::default() })
+    }
+}
+
+fn web_address(address: &str) -> Option<Url> {
+    Url::parse(address).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// A GIF the server offers for /giphy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gif {
+    pub id: String,
+    /// The address of its small version, which the server wants back to know what to send.
+    pub url: String,
+}
+
+impl Gif {
+    /// From the answer of `commands.preview`, which has no preview at all when there is nothing.
+    pub fn parse_list(answer: &Value) -> Vec<Self> {
+        list(&answer["preview"]["items"]).filter(|i| i["type"] == "image").filter_map(|i| {
+            Some(Self { id: text(i, "id").filter(|id| !id.is_empty())?, url: text(i, "value").filter(|v| web_address(v).is_some())? })
+        }).collect()
+    }
+
+    /// Whether the answer of `commands.list` has a /giphy that offers GIFs.
+    pub fn offered(answer: &Value) -> bool {
+        list(&answer["commands"]).any(|c| c["command"] == "giphy" && c["providesPreview"] == true)
+    }
 }
 
 /// Stands for the text of a message that the app can't decrypt.
@@ -699,8 +756,18 @@ impl Card {
         let from = if quoted.is_some() { place(&link) } else { String::new() };
         let first = |keys: &[&str]| keys.iter().find_map(|k| text(a, k).filter(|s| !s.is_empty())).unwrap_or_default();
         let link = if quoted.is_some() { String::new() } else { first(&["title_link", "author_link", "image_url", "video_url", "audio_url"]) };
-        let c = Self { quoted, author: first(&["author_name"]), title: first(&["title"]), link, text: body, from, files };
+        // What was quoted keeps its own attachments inside.
+        let picture = Self::picture_of(a).or_else(|| quoted.as_ref().and_then(|_| list(&a["attachments"]).find_map(Self::picture_of)));
+        let c = Self { quoted, author: first(&["author_name"]), title: first(&["title"]), link, text: body, from, files, picture };
         (c != Self::default()).then_some(c)
+    }
+
+    /// The server's own files are not found here: those are `File`s.
+    fn picture_of(a: &Value) -> Option<Picture> {
+        let url = text(a, "image_url").filter(|u| !u.contains("/file-upload/")).and_then(|u| web_address(&u))?;
+        let side = |k: &str| a["image_dimensions"][k].as_f64().unwrap_or(0.) as u32;
+        let (path, width, height) = lighter(url, side("width"), side("height"));
+        Some(Picture { path, width, height })
     }
 }
 
@@ -782,6 +849,55 @@ pub fn civil(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_attached_from_elsewhere_is_kept_with_its_size() {
+        // As the server stores what the Giphy app attaches.
+        let a = json!({ "author_name": "/giphy cats", "author_link": "https://giphy.com/search/cats", "author_icon": "https://example.com/giphy.png", "title": "Happy Cats GIF",
+            "image_url": "https://media1.giphy.com/media/abc/giphy.gif?cid=1&ct=g" });
+        let card = Card::parse(&a).unwrap();
+        assert_eq!((card.author.as_str(), card.title.as_str(), card.link.as_str()), ("/giphy cats", "Happy Cats GIF", "https://giphy.com/search/cats"));
+        let shown = card.pictured().unwrap();
+        assert_eq!((shown.url.as_str(), shown.image.as_str(), shown.picture, shown.width), ("https://giphy.com/search/cats", "https://media1.giphy.com/media/abc/200.gif", true, 0));
+        let sized = Card::parse(&json!({ "image_url": "https://example.com/a.png", "image_dimensions": { "width": 900, "height": 420 } })).unwrap();
+        assert_eq!(sized.pictured().map(|l| (l.url, l.width, l.height)), Some(("https://example.com/a.png".into(), 900, 420)));
+        let kept = serde_json::to_string(&sized).unwrap();
+        assert_eq!(serde_json::from_str::<Card>(&kept).unwrap(), sized);
+        for none in [json!({ "title": "t", "title_link": "https://example.com/page" }), json!({ "title": "t", "image_url": "data:image/png;base64,AAAA" }), json!({ "title": "t", "image_url": "/avatar/bo" })] {
+            assert_eq!(Card::parse(&none).unwrap().pictured(), None, "{none}");
+        }
+        // The server's own files are not for this.
+        assert!(File::parse(&json!({ "title": "a.png", "image_url": "/file-upload/1/a.png" })).is_some());
+    }
+
+    #[test]
+    fn a_quoted_message_brings_the_picture_it_had_attached() {
+        let quote = json!({ "message_link": "http://localhost:3000/channel/general?msg=abc", "author_name": "bo", "text": "",
+            "attachments": [{ "title": "Happy Cats GIF", "image_url": "https://example.com/cats.gif" }] });
+        let card = Card::parse(&quote).unwrap();
+        assert_eq!(card.pictured().map(|l| (l.url, l.image)), Some(("https://example.com/cats.gif".into(), "https://example.com/cats.gif".into())));
+    }
+
+    #[test]
+    fn a_card_stored_without_its_picture_shows_a_link_that_is_one() {
+        let stored = |link: &str| serde_json::from_value::<Card>(json!({ "title": "t", "link": link })).unwrap().pictured().map(|l| l.image);
+        assert_eq!(stored("https://media2.giphy.com/media/abc/giphy.gif?rid=giphy.gif").as_deref(), Some("https://media2.giphy.com/media/abc/200.gif"));
+        assert_eq!(stored("https://example.com/Photo.JPG").as_deref(), Some("https://example.com/Photo.JPG"));
+        for none in ["https://giphy.com/search/cats", "https://example.com/a.png.html", "http://localhost:3000/file-upload/1/a.png", "ftp://example.com/a.gif", ""] {
+            assert_eq!(stored(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn what_the_server_says_about_giphy() {
+        let item = |id: &str, kind: &str, value: &str| json!({ "id": id, "type": kind, "value": value });
+        let answer = json!({ "preview": { "i18nTitle": "Results for", "items": [item("a", "image", "https://example.com/a.gif"), item("b", "text", "words"), item("", "image", "https://example.com/c.gif"), item("d", "image", "javascript:x")] }, "success": true });
+        assert_eq!(Gif::parse_list(&answer), [Gif { id: "a".into(), url: "https://example.com/a.gif".into() }]);
+        assert!(Gif::parse_list(&json!({ "preview": null, "success": true })).is_empty());
+        let commands = |list: Value| Gif::offered(&json!({ "commands": list }));
+        assert!(commands(json!([{ "command": "gimme" }, { "command": "giphy", "providesPreview": true }])));
+        assert!(!commands(json!([{ "command": "giphy", "providesPreview": false }])) && !commands(json!([])));
+    }
     use serde_json::json;
 
     #[test]
@@ -872,8 +988,8 @@ mod tests {
         assert_eq!(m.extra.reactions, [(":tada:".to_owned(), vec!["bo".to_owned(), "al".to_owned()])]);
         assert_eq!(m.extra.cards, [
             Card { quoted: Some("abc".into()), author: "al".into(), text: "Shall we?".into(), from: "channel/y".into(), files: vec![File { name: "b.png".into(), path: "/file-upload/4/b.png".into(), size: None, picture: Some(Picture { path: "/file-upload/4/b.png".into(), width: 0, height: 0 }) }], ..Card::default() },
-            Card { title: "Build 7".into(), link: "https://ci/7".into(), text: "failed\n*Branch* main".into(), ..Card::default() }]);
-        assert!(m.extra.files.is_empty(), "pictures from elsewhere are never fetched");
+            Card { title: "Build 7".into(), link: "https://ci/7".into(), text: "failed\n*Branch* main".into(), picture: Some(Picture { path: "https://elsewhere/x.png".into(), width: 0, height: 0 }), ..Card::default() }]);
+        assert!(m.extra.files.is_empty(), "a picture from elsewhere is not a file of this server");
         assert_eq!(m.all_text(), "hi\nBuild 7\nfailed\n*Branch* main");
     }
 

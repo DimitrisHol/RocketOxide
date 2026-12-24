@@ -64,6 +64,11 @@ pub enum Call {
     MediaConfirm,
     /// A profile photo. Not part of the API either, see `avatars.rs`.
     Avatar,
+    /// The commands the server has for what starts with a slash.
+    Commands,
+    /// The GIFs a command offers, and sending the one chosen. Both have the same path.
+    GifSearch,
+    GifSend,
 }
 
 impl Call {
@@ -119,6 +124,8 @@ impl Call {
             Self::Media => "rooms.media",
             Self::MediaConfirm => "rooms.mediaConfirm",
             Self::Avatar => "avatar", // only the name in the log, too
+            Self::Commands => "commands.list",
+            Self::GifSearch | Self::GifSend => "commands.preview",
         }
     }
 
@@ -127,7 +134,7 @@ impl Call {
     }
 
     pub fn is_post(self) -> bool {
-        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Alerts | Self::Prefer | Self::Pin | Self::Unpin | Self::Star | Self::Unstar | Self::Role { .. } | Self::Topic { .. } | Self::Announcement { .. } | Self::Media | Self::MediaConfirm)
+        matches!(self, Self::Login | Self::Logout | Self::SetStatus | Self::History | Self::React | Self::Delete | Self::Show | Self::Favourite | Self::Alerts | Self::Prefer | Self::Pin | Self::Unpin | Self::Star | Self::Unstar | Self::Role { .. } | Self::Topic { .. } | Self::Announcement { .. } | Self::Media | Self::MediaConfirm | Self::GifSend)
     }
 }
 

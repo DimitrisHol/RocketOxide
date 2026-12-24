@@ -44,6 +44,7 @@ pub(super) struct Pane {
     /// The message being changed, and in which message box.
     pub(super) editing: Option<(Message, Place)>,
     pub(super) names: Option<writing::Names>,
+    pub(super) gifs: Option<gifs::Gifs>,
     /// The message being changed has to come into view, with so many lines above it if it wasn't.
     pub(super) reveal: Option<(Place, usize)>,
     /// Set while drawing, when all of that message is in view.
@@ -76,7 +77,7 @@ impl Pane {
         Self {
             open: None, messages: vec![], rows: Rc::default(), marked: None, scroller: ChatWindow::new_scroller(0, cx),
             at_latest: true, around: false, asked_older: false, no_older: false, loading: None, error: None,
-            thread: None, members: None, kept: None, within: None, composer, quoting: None, editing: None, names: None, reveal: None, seen: Rc::default(), reading: None, held: None, _typed: typed,
+            thread: None, members: None, kept: None, within: None, composer, quoting: None, editing: None, names: None, gifs: None, reveal: None, seen: Rc::default(), reading: None, held: None, _typed: typed,
         }
     }
 

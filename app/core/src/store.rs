@@ -620,7 +620,8 @@ fn put(db: &Connection, m: &Message) -> Result<()> {
         // The same for pins and stars of messages that an older version stored without them.
         let more_came = || {
             let old = extra.and_then(|e| serde_json::from_str::<Extra>(&e).ok()).unwrap_or_default();
-            !m.extra.cards.is_empty() && old.cards.is_empty() || !m.extra.links.is_empty() && old.links.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
+            let pictured = |e: &Extra| e.cards.iter().any(|c| c.picture.is_some());
+            !m.extra.cards.is_empty() && old.cards.is_empty() || pictured(&m.extra) && !pictured(&old) || !m.extra.links.is_empty() && old.links.is_empty() || m.extra.pinned && !old.pinned || !m.extra.starred.is_empty() && old.starred.is_empty()
         };
         if updated_at > m.updated_at || updated_at == m.updated_at && !more_came() {
             return Ok(()); // already have this version or a newer one
@@ -961,6 +962,19 @@ mod tests {
         assert_eq!((s.hidden().unwrap()[0].rid.as_str(), found(&s, "hello")), ("r", vec!["a".to_owned()]));
         s.show("r", true).unwrap();
         assert_eq!((s.rooms().unwrap().len(), s.hidden().unwrap().len()), (1, 0));
+    }
+
+    #[test]
+    fn a_card_stored_without_its_picture_gets_it_when_the_message_is_compared_again() {
+        let mut s = Store::in_memory().unwrap();
+        s.save_subscriptions(&[sub("r")]).unwrap();
+        let mut old = msg("a", 5, "");
+        old.extra.cards = vec![crate::model::Card { title: "Cats".into(), ..Default::default() }];
+        let mut new = old.clone();
+        new.extra.cards[0].picture = Some(crate::model::Picture { path: "https://example.com/cats.gif".into(), width: 0, height: 0 });
+        s.save_live(&old, true).unwrap();
+        s.save_live(&new, true).unwrap();
+        assert_eq!(s.message("a").unwrap().unwrap(), new);
     }
 
     #[test]

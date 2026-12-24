@@ -7,7 +7,7 @@ use crate::files::{self, Attachment, NotSent, Outbound, Progress, Sending, Stage
 use crate::gate::{Call, FILES_AT_ONCE, Gate, Who, Write};
 use crate::live::{self, Ask, DROPPED, Live};
 use crate::alerts::{Alerts, Preferences};
-use crate::model::{Detail, Grants, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
+use crate::model::{Detail, Gif, Grants, Message, Notification, Person, Rights, Role, RoomInfo, RoomKind, Roster, Rules, Status};
 use crate::store::{self, Marks, Outgoing, Room, Store};
 use crate::vault::Vault;
 use crate::web::{self, Web};
@@ -128,6 +128,12 @@ pub enum Command {
     Logout,
     /// The user's own status.
     SetStatus(Status),
+    /// Whether the server has a /giphy. Asked of it once per login, and answered with `Event::Giphy`.
+    Giphy,
+    /// The GIFs for these words, asked for with /giphy in this chat. Answered with `Event::Gifs`.
+    FindGifs { rid: String, words: String },
+    /// Sends one of them, to the chat or to a thread there. Answered with `Event::GifSent`.
+    SendGif { rid: String, thread: Option<String>, words: String, gif: Gif },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +184,11 @@ pub enum Event {
     Avatar(Avatar),
     Download { path: String, state: Progress },
     Upload { key: u32, rid: String, state: Sending },
+    Giphy(bool),
+    /// What was found for /giphy, or why nothing is shown.
+    Gifs { rid: String, words: String, result: Result<Vec<Gif>, String> },
+    /// The server sends the GIF, or why not.
+    GifSent { rid: String, thread: Option<String>, words: String, result: Result<(), String> },
 }
 
 #[derive(Clone)]
@@ -233,7 +244,7 @@ pub fn start(config: Config) -> Result<(Handle, UnboundedReceiver<Event>, Vault)
             refused: HashSet::new(), mine: Status::default(), jobs: FuturesUnordered::new(), pages: Vec::new(), generation: 0, epoch: 0, progress: (0, 0),
             marks: VecDeque::new(), writing: HashMap::new(), written: 0,
             wanted: Vec::new(), pictures: Vec::new(), web: Web::new(), no_picture: HashMap::new(), not_now: HashMap::new(),
-            rules: None, preferences_asked: false, whole_next: false, rights_asked: false, rights_ahead: false, people: HashSet::new(), threads: HashSet::new(),
+            rules: None, preferences_asked: false, commands_asked: false, whole_next: false, rights_asked: false, rights_ahead: false, people: HashSet::new(), threads: HashSet::new(),
             downloads: VecDeque::new(), downloading: None, uploads: VecDeque::new(), uploading: None,
             photos: Photos::new(own.clone()), photo: None, vault: own,
         };
@@ -275,6 +286,9 @@ enum Done {
     Kept { rid: String, star: bool, result: Result<(Vec<Message>, usize), Error> },
     /// A pin or a star was changed, or not. `before` is how the message was.
     Keep { before: Box<Message>, stored: bool, star: bool, on: bool, result: Result<(), Error> },
+    Giphy(Result<bool, Error>),
+    Gifs { rid: String, words: String, result: Result<Vec<Gif>, Error> },
+    GifSent { rid: String, thread: Option<String>, words: String, result: Result<(), Error> },
     Nothing,
 }
 
@@ -402,6 +416,8 @@ struct Engine {
     preferences_asked: bool,
     /// Whether it is the turn of a chat that the user wants to have whole.
     whole_next: bool,
+    /// The server was asked about its commands in this login.
+    commands_asked: bool,
     /// The user's rights were asked for in this login, and also without anything needing them yet.
     rights_asked: bool,
     rights_ahead: bool,
@@ -421,6 +437,15 @@ const SERVICE: &str = "RocketOxide";
 
 /// How long the stored chat list, and who may do what, are only brought up to date, before all of it is asked for again.
 const LIST_KEPT: i64 = 20 * 3_600_000;
+
+/// Why /giphy did not work, in words for the user.
+fn no_gifs(e: &Error) -> String {
+    match e {
+        Error::Rejected(why) if why.contains("does not exist") => "This server has no /giphy.".to_owned(),
+        Error::Rejected(why) => format!("The server said no: {why}"),
+        _ => e.to_string(),
+    }
+}
 
 /// Different for every build of the app.
 fn version() -> &'static str {
@@ -570,6 +595,7 @@ impl Engine {
         self.no_picture.clear();
         self.rules = None;
         self.preferences_asked = false;
+        self.commands_asked = false;
         (self.rights_asked, self.rights_ahead) = (false, false);
         self.people.clear();
         self.give_up("You were logged out before the server confirmed this.")?;
@@ -718,7 +744,7 @@ impl Engine {
                 self.store.discard_outgoing(&id)?;
                 self.tell(Event::Messages(m.rid));
             },
-            Command::Send { .. } | Command::Forward { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Alerts { .. } | Command::Prefer(_) | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } if self.read_only || self.session.is_none() => {}
+            Command::Send { .. } | Command::Forward { .. } | Command::Edit { .. } | Command::Delete(_) | Command::React { .. } | Command::Direct(_) | Command::Retry(_) | Command::Read(_) | Command::Hide(_) | Command::Favourite { .. } | Command::Alerts { .. } | Command::Prefer(_) | Command::Keep { .. } | Command::Show(_) | Command::Unread { .. } | Command::SetStatus(_) | Command::Describe { .. } | Command::Role { .. } | Command::Giphy | Command::FindGifs { .. } | Command::SendGif { .. } if self.read_only || self.session.is_none() => {}
             Command::Send { rid, body, thread, quote } => {
                 let body = body.trim_end();
                 if !body.trim().is_empty() {
@@ -1022,6 +1048,30 @@ impl Engine {
                     self.upload(key, job.rid, Sending::Failed(CANCELLED.into()));
                 }
             }
+            Command::Giphy => if let Some(s) = self.session.clone().filter(|_| !self.commands_asked && self.cannot_change().is_none()) {
+                self.commands_asked = true;
+                let api = self.api.clone();
+                self.job(async move { Done::Giphy(api.has_giphy(&s).await) });
+            }
+            Command::FindGifs { rid, words } => if let Some(s) = self.session.clone() {
+                if let Some(why) = self.cannot_change().or_else(|| self.too_soon(Call::GifSearch)) {
+                    self.tell(Event::Gifs { rid, words, result: Err(why) });
+                    return Ok(());
+                }
+                let api = self.api.clone();
+                self.job(async move { let result = api.gifs(&s, &rid, &words).await; Done::Gifs { rid, words, result } });
+            }
+            Command::SendGif { rid, thread, words, gif } => if let Some(s) = self.session.clone() {
+                if let Some(why) = self.cannot_change().or_else(|| self.too_soon(Call::GifSend)) {
+                    self.tell(Event::GifSent { rid, thread, words, result: Err(why) });
+                    return Ok(());
+                }
+                let api = self.api.clone();
+                self.job(async move {
+                    let result = api.send_gif(&s, &rid, thread.as_deref(), &words, &gif).await;
+                    Done::GifSent { rid, thread, words, result }
+                });
+            }
             Command::Resume => {
                 self.gate.resume();
                 self.not_now.clear();
@@ -1053,6 +1103,12 @@ impl Engine {
 
     fn cannot_change(&self) -> Option<String> {
         self.gate.stopped().or((!self.connected).then(|| "You are offline.".to_owned()))
+    }
+
+    /// Rather than leave the user waiting up to a minute for their turn.
+    fn too_soon(&self, call: Call) -> Option<String> {
+        let wait = self.gate.delay(call, Who::User);
+        (!wait.is_zero()).then(|| format!("The server allows only a few of these a minute. Try again in {} s.", wait.as_secs() + 1))
     }
 
     fn unchanged(&self, why: &str) -> Stored {
@@ -1419,6 +1475,26 @@ impl Engine {
                 self.tell(Event::Rooms);
                 self.unchanged(&format!("The chat is still hidden. {e}"))?;
                 self.trouble(e)?;
+            }
+            Done::Giphy(Ok(has)) => self.tell(Event::Giphy(has)),
+            // Asked again at the next slash.
+            Done::Giphy(Err(e)) => {
+                self.commands_asked = false;
+                self.trouble(e)?;
+            }
+            Done::Gifs { rid, words, result } => {
+                let failed = result.as_ref().err().cloned();
+                self.tell(Event::Gifs { rid, words, result: result.map_err(|e| no_gifs(&e)) });
+                if let Some(e) = failed {
+                    self.trouble(e)?;
+                }
+            }
+            Done::GifSent { rid, thread, words, result } => {
+                let failed = result.as_ref().err().cloned();
+                self.tell(Event::GifSent { rid, thread, words, result: result.map_err(|e| no_gifs(&e)) });
+                if let Some(e) = failed {
+                    self.trouble(e)?;
+                }
             }
             Done::Favourite { result: Ok(()), .. } => {}
             Done::Favourite { rid, on, result: Err(e) } => {

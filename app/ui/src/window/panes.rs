@@ -226,6 +226,7 @@ impl ChatWindow {
     /// Everything has another size now, so the lines on screen are measured again.
     pub(super) fn zoom(&mut self, by: Option<isize>, cx: &mut Context<Self>) {
         zoom::change(by, cx);
+        self.show_size(cx);
         self.remeasure(cx);
     }
 

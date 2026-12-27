@@ -50,6 +50,7 @@ mod alerts;
 mod arts;
 mod autoscroll;
 mod drag;
+mod fireworks;
 mod forward;
 mod gifs;
 mod home;
@@ -261,6 +262,7 @@ pub struct ChatWindow {
     viewing: Option<File>,
     viewer: Entity<viewer::Viewer>,
     autoscroll: Entity<autoscroll::Autoscroll>,
+    fireworks: Entity<fireworks::Fireworks>,
 
     search: Entity<InputState>,
     /// The search lies over the window.
@@ -365,7 +367,7 @@ impl ChatWindow {
             picker: None, smileys: Rc::default(), forwarding: None, page: None, tab: Default::default(), menu: None, menu_chat: None, unsure: None, rights: None, about: None, alerting: None, words: preferences.words.clone().into(), preferences, leaving_role: None, target: None, deleting: None, attached: HashMap::new(), uploads: vec![], last_upload: 0, finding: None, expected: None, files: Rc::new(RefCell::new(files)), pictures, asked: vec![], passing: vec![], asking: None, counting: false, giphy: None, viewing: None,
             search_store: Arc::new(Mutex::new(search_store)), search_serial: Arc::default(), found: None, chosen: 0,
             found_scroll: VirtualListScrollHandle::new(), searching: false, wrote: HashMap::new(), home_at: None, home_scroll: ScrollHandle::new(), drafts: HashMap::new(), unsaved: HashSet::new(), notice: None, undo: None, returning: None, read_only, trial,
-            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), viewer: { let this = cx.weak_entity(); cx.new(|_| viewer::Viewer::new(this)) }, autoscroll: cx.new(|cx| autoscroll::Autoscroll::new(window, cx)), timing: None, _subscriptions: subscriptions,
+            active: pretend_active().unwrap_or(window.is_window_active()), popped: HashMap::new(), pop_up_clicks, pop_up_limit: popups::Limit::default(), pop_up_number: 0, count: 0, window: handle, leaving: false, focus: cx.focus_handle(), themes: cx.new(|cx| themes::Picker::new(window, cx)), actions: cx.new(|cx| actions::List::new(window, cx)), viewer: { let this = cx.weak_entity(); cx.new(|_| viewer::Viewer::new(this)) }, autoscroll: cx.new(|cx| autoscroll::Autoscroll::new(window, cx)), fireworks: cx.new(|_| fireworks::Fireworks::default()), timing: None, _subscriptions: subscriptions,
         }
     }
 
@@ -1187,6 +1189,7 @@ impl ChatWindow {
             .children(self.searching.then(|| self.draw_search(window, cx)))
             .child(self.themes.clone())
             .child(self.actions.clone())
+            .child(self.fireworks.clone())
             .child(self.after_drawing(cx))
             // By now everything on screen has its place.
             .child({

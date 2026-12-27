@@ -58,6 +58,8 @@ pub(super) struct Page {
     beside: FocusHandle,
     /// The user was just asked to pick two designs, and is counted along.
     counting: bool,
+    /// On "Made by DD". The third one sets off the fireworks.
+    clicks: u8,
     _typing: [Subscription; 3],
 }
 
@@ -84,7 +86,7 @@ impl ChatWindow {
             let size_typing = cx.subscribe_in(&size, window, |this, _, e: &InputEvent, window, cx| if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 this.take_size(0., window, cx);
             });
-            self.page = Some(Page { text, words, were, size, scroll: ScrollHandle::new(), beside: cx.focus_handle(), counting: false, _typing: [typing, words_typing, size_typing] });
+            self.page = Some(Page { text, words, were, size, scroll: ScrollHandle::new(), beside: cx.focus_handle(), counting: false, clicks: 0, _typing: [typing, words_typing, size_typing] });
             if !self.read_only {
                 self.engine.send(Command::Preferences); // they may have been changed elsewhere
             }
@@ -283,8 +285,16 @@ impl ChatWindow {
                     }
                     cx.notify();
                 })).test_support()
-        })).child(div().flex_1()).child(v_flex().id("version").role(Role::Label).aria_label(VERSION).px_2().pb_1().text_xs().text_color(t.muted_foreground)
-            .child(concat!("Version ", env!("CARGO_PKG_VERSION"))).when(!env!("BUILT_FROM").is_empty(), |d| d.child(concat!("Build ", env!("BUILT_FROM")))).test_support());
+        })).child(div().flex_1()).child(v_flex().px_2().pb_1().text_xs().text_color(t.muted_foreground)
+            .child(v_flex().id("version").role(Role::Label).aria_label(VERSION)
+                .child(concat!("Version ", env!("CARGO_PKG_VERSION"))).when(!env!("BUILT_FROM").is_empty(), |d| d.child(concat!("Build ", env!("BUILT_FROM")))).test_support())
+            .child(div().id("made-by").role(Role::Label).aria_label("Made by DD").child("Made by DD").on_click(cx.listener(|this, _, _, cx| if let Some(page) = &mut this.page {
+                page.clicks += 1;
+                if page.clicks == 3 {
+                    page.clicks = 0;
+                    this.fireworks.update(cx, |f, cx| f.start(cx));
+                }
+            })).test_support()));
         // Only this scrolls, and the bar is always there when there is more than fits.
         let content = div().relative().w(px(PART)).min_w_0().h_full()
             .child(div().id("settings-content").size_full().overflow_y_scroll().track_scroll(&page.scroll).p_5().child(part).test_support())
